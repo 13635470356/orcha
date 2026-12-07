@@ -449,9 +449,13 @@ async function loadFormWorkflows() {
   for (const w of list) sel.append(h('option', { value: w.file, selected: w.name === prev }, `${w.name}（${scopeLabel[w.scope]}）— ${w.description}`));
   await showRoles();
 }
+function applyWfBranchDefaults(b) {
+  $('#run-branch-auto').checked = !!b?.auto;
+  $('#run-commit-unmet').checked = b?.onUnmet === 'local-commit' || !!b?.auto;
+}
 async function showRoles() {
   const box = $('#run-wf-roles'); box.innerHTML = '';
-  if (!$('#run-wf').value) return;
+  if (!$('#run-wf').value) { S.wfBranch = null; return; }
   const wfFile = $('#run-wf').value;
   const { wf } = await call('wf:load', formCwd() || S.cwd, wfFile);
   const tools = S.tools || (S.tools = await call('tools:list'));
@@ -461,10 +465,10 @@ async function showRoles() {
     box.append(h('span', { class: 'chip' + (ok ? '' : ' err'), title: ok ? '' : `${real} 未安装，会回退到主工具` }, role, ' → ', h('b', {}, real || '?')));
   }
   if (wf.branch?.auto) box.append(h('span', { class: 'chip acc', title: '该工作流默认启用需求分支' }, '🌿 默认需求分支'));
+  S.wfBranch = wf.branch || null;
   if (S.lastWfFile !== wfFile) {
     S.lastWfFile = wfFile;
-    $('#run-branch-auto').checked = !!wf.branch?.auto;
-    $('#run-commit-unmet').checked = wf.branch?.onUnmet === 'local-commit' || !!wf.branch?.auto;
+    applyWfBranchDefaults(S.wfBranch);
   }
   syncRunBranchUi();
   updateStartButton();
@@ -499,6 +503,22 @@ $('#run-branch').addEventListener('input', syncRunBranchUi);
 $('#run-commit').addEventListener('change', syncRunBranchUi);
 $('#form-toggle').addEventListener('click', () => { const c = $('#run-form').classList.toggle('collapsed'); $('#form-toggle').textContent = c ? '展开' : '收起'; });
 
+function resetRunForm() {
+  $('#run-task').value = '';
+  localStorage.removeItem('aiflow.task');
+  IN.files = []; IN.links = []; IN.dirs = [];
+  $('#inputs-file').value = '';
+  renderInputs();
+  $('#run-dry').checked = false;
+  $('#run-auto').checked = false;
+  $('#run-branch').value = '';
+  $('#run-commit').checked = false;
+  $('#run-jira').checked = false;
+  applyWfBranchDefaults(S.wfBranch);
+  syncRunBranchUi();
+  toast('已重置新建任务表单');
+}
+$('#run-reset').addEventListener('click', resetRunForm);
 $('#run-start').addEventListener('click', guard(async () => {
   const cwd = formCwd();
   if (!cwd) { $('#run-cwd-pick').click(); return; }
