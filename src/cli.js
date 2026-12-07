@@ -4,7 +4,7 @@ import { loadConfig, saveConfig, toolDef, allToolIds, listWorkflows, loadWorkflo
 import { detectAll } from './detect.js';
 import { runWorkflow, resolveTool } from './runner.js';
 import { createCliUi, c } from './ui-cli.js';
-import { computeStats } from './stats.js';
+import { computeStats, fmtTokens } from './stats.js';
 import { inspectSkills } from './skills.js';
 
 const HELP = `
@@ -167,11 +167,12 @@ export async function main(argv) {
       if (!st.total) { console.log('还没有统计数据'); break; }
       const table = (title, rows) => {
         console.log(c.bold(`\n${title}`));
-        console.log(c.dim('  名称                         次数  成功率  平均耗时   超时  追问  费用(USD)'));
+        console.log(c.dim('  名称                         次数  成功率  平均耗时   超时  追问  续接    Token总计  费用(USD)'));
         for (const a of rows)
-          console.log(`  ${a.name.padEnd(28)} ${String(a.n).padStart(4)}  ${(a.okRate * 100).toFixed(0).padStart(5)}%  ${(a.avgMs / 1000).toFixed(0).padStart(6)}s  ${String(a.timeout).padStart(5)}  ${String(a.asks).padStart(4)}  ${a.cost ? a.cost.toFixed(3) : '-'}`);
+          console.log(`  ${a.name.padEnd(28)} ${String(a.n).padStart(4)}  ${(a.okRate * 100).toFixed(0).padStart(5)}%  ${(a.avgMs / 1000).toFixed(0).padStart(6)}s  ${String(a.timeout).padStart(5)}  ${String(a.asks).padStart(4)}  ${String(a.resumed || 0).padStart(4)}  ${fmtTokens(a.tokensTotal).padStart(10)}  ${a.cost ? a.cost.toFixed(3) : '-'}`);
       };
-      console.log(c.dim(`最近 ${st.days} 天，共 ${st.total} 次调用`));
+      const tokSum = st.tokens?.total ? `，累计 Token ${fmtTokens(st.tokens.total)}（新入 ${fmtTokens(st.tokens.in)} / 缓 ${fmtTokens(st.tokens.cacheRead)} / 出 ${fmtTokens(st.tokens.out)}）` : '';
+      console.log(c.dim(`最近 ${st.days} 天，共 ${st.total} 次调用${tokSum}`));
       table('按工具', st.byTool); table('按角色 → 工具', st.byRole); table('按工作流步骤', st.byStep);
       break;
     }

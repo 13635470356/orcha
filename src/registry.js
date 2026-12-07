@@ -4,6 +4,9 @@
 //   {{PROMPT}} -> promptVia 为 "arg"/"file" 时替换为提示词（file 模式会替换为"请读取某文件"的短指令）
 //   {{DIRS}}   -> 每个额外代码目录展开一次 dirArgs（其中 {{DIR}} 换成目录路径）；没有额外目录时删除
 //                 args 里没有 {{DIRS}} 的工具拿不到目录授权，只能从提示词里得知目录
+//   {{RESUME}} -> 续接已有会话时替换为 resumeArgs（其中 {{SESSION}} 换成会话 ID）；新建会话时删除
+//                 像 codex 这种用子命令恢复的工具，改用 resumeTemplate 替代整条 args
+// stream: JSON 流解析器类型（claude-json | codex-json | agy-json | opencode-json | gemini-json | copilot-json）
 // promptVia:
 //   stdin -> 提示词通过标准输入传入（最稳，不受 Windows 命令行 8191 字符限制）
 //   file  -> 提示词写入文件，命令行只传一句"去读这个文件"（适合不支持 stdin 的工具）
@@ -18,9 +21,10 @@ export const KNOWN_TOOLS = {
     bins: ['claude'],
     winExtraPaths: ['%USERPROFILE%\\.local\\bin\\claude.exe', '%APPDATA%\\npm\\claude.cmd'],
     versionArgs: ['--version'],
-    args: ['-p', '--output-format', 'stream-json', '--verbose', '{{EDIT}}', '{{DIRS}}'],
-    stream: 'claude-json', // 解析事件流，实时显示工具调用/思考文本
+    args: ['-p', '--output-format', 'stream-json', '--verbose', '{{RESUME}}', '{{EDIT}}', '{{DIRS}}'],
+    stream: 'claude-json', // 解析事件流，实时显示工具调用/思考文本、提取会话 ID 和 Token
     promptVia: 'stdin',
+    resumeArgs: ['--resume', '{{SESSION}}'],
     // -p 模式没人能点"同意"，acceptEdits 会拒绝 git/node 等命令和工作目录外的操作，所以改代码时放开全部权限
     editArgs: ['--permission-mode', 'bypassPermissions'],
     // --add-dir 是可变参数，会吞掉后面的非选项参数，所以交互模式下放在 {{PROMPT}} 之后
@@ -37,7 +41,9 @@ export const KNOWN_TOOLS = {
     bins: ['codex'],
     winExtraPaths: ['%APPDATA%\\npm\\codex.cmd'],
     versionArgs: ['--version'],
-    args: ['exec', '{{EDIT}}', '{{DIRS}}', '--skip-git-repo-check', '-'],
+    args: ['exec', '--json', '{{EDIT}}', '{{DIRS}}', '--skip-git-repo-check', '-'],
+    resumeTemplate: ['exec', '{{DIRS}}', 'resume', '--json', '--skip-git-repo-check', '{{SESSION}}', '-'],
+    stream: 'codex-json',
     promptVia: 'stdin',
     editArgs: ['--full-auto'],
     dirArgs: ['--add-dir', '{{DIR}}'],
@@ -50,10 +56,13 @@ export const KNOWN_TOOLS = {
     bins: ['agy'],
     winExtraPaths: ['%LOCALAPPDATA%\\Programs\\antigravity-cli\\agy.exe'],
     versionArgs: ['--version'],
-    args: ['-p', '{{PROMPT}}', '{{EDIT}}'],
+    args: ['-p', '{{PROMPT}}', '--output-format', 'stream-json', '{{RESUME}}', '{{EDIT}}', '{{DIRS}}'],
+    stream: 'agy-json',
     promptVia: 'file',
+    resumeArgs: ['--resume', '{{SESSION}}'],
     editArgs: ['--mode', 'accept-edits'],
-    interactiveArgs: ['{{EDIT}}', '-i', '{{PROMPT}}'],
+    dirArgs: ['--add-dir', '{{DIR}}'],
+    interactiveArgs: ['{{EDIT}}', '-i', '{{PROMPT}}', '{{DIRS}}'],
     strengths: '前端、需求理解（Gemini 模型）',
     skillDirs: { skill: ['~/.gemini/antigravity-cli/skills', '~/.agents/skills', './.agents/skills'], plugin: ['~/.gemini/antigravity-cli/plugins'], rules: ['./GEMINI.md', './AGENTS.md'], mcp: ['~/.gemini/antigravity-cli/settings.json'] },
     note: 'agy -p 在非 TTY 下有已知卡住/吞输出问题，已用超时兜底；不行可改用 gemini',
@@ -63,8 +72,10 @@ export const KNOWN_TOOLS = {
     bins: ['gemini'],
     winExtraPaths: ['%APPDATA%\\npm\\gemini.cmd'],
     versionArgs: ['--version'],
-    args: ['{{EDIT}}'],
+    args: ['--output-format', 'stream-json', '{{RESUME}}', '{{EDIT}}'],
+    stream: 'gemini-json',
     promptVia: 'stdin',
+    resumeArgs: ['--resume', '{{SESSION}}'],
     editArgs: ['--approval-mode', 'auto_edit'],
     interactiveArgs: ['{{EDIT}}', '-i', '{{PROMPT}}'],
     strengths: '前端',
@@ -75,8 +86,10 @@ export const KNOWN_TOOLS = {
     bins: ['opencode'],
     winExtraPaths: ['%APPDATA%\\npm\\opencode.cmd'],
     versionArgs: ['--version'],
-    args: ['run', '{{PROMPT}}'],
+    args: ['run', '--format', 'json', '{{RESUME}}', '{{PROMPT}}'],
+    stream: 'opencode-json',
     promptVia: 'file',
+    resumeArgs: ['--session', '{{SESSION}}'],
     editArgs: [],
     interactiveArgs: ['--prompt', '{{PROMPT}}'],
     strengths: '多模型切换',
@@ -86,8 +99,10 @@ export const KNOWN_TOOLS = {
     name: 'Qwen Code',
     bins: ['qwen'],
     versionArgs: ['--version'],
-    args: ['-p', '{{PROMPT}}', '{{EDIT}}'],
+    args: ['-p', '{{PROMPT}}', '--output-format', 'stream-json', '{{RESUME}}', '{{EDIT}}'],
+    stream: 'claude-json',
     promptVia: 'file',
+    resumeArgs: ['--resume', '{{SESSION}}'],
     editArgs: ['--yolo'],
     interactiveArgs: ['-i', '{{PROMPT}}'],
     unverified: true,
@@ -96,8 +111,10 @@ export const KNOWN_TOOLS = {
     name: 'GitHub Copilot CLI',
     bins: ['copilot'],
     versionArgs: ['--version'],
-    args: ['-p', '{{PROMPT}}', '{{EDIT}}'],
+    args: ['-p', '{{PROMPT}}', '--output-format=json', '{{RESUME}}', '{{EDIT}}'],
+    stream: 'copilot-json',
     promptVia: 'file',
+    resumeArgs: ['--resume={{SESSION}}'],
     editArgs: ['--allow-all-tools'],
     interactiveArgs: ['-i', '{{PROMPT}}'],
     unverified: true,
@@ -106,8 +123,10 @@ export const KNOWN_TOOLS = {
     name: 'Cursor Agent',
     bins: ['cursor-agent'],
     versionArgs: ['--version'],
-    args: ['-p', '{{PROMPT}}', '{{EDIT}}'],
+    args: ['-p', '--output-format', 'stream-json', '{{RESUME}}', '{{EDIT}}', '{{PROMPT}}'],
+    stream: 'claude-json',
     promptVia: 'file',
+    resumeArgs: ['--resume', '{{SESSION}}'],
     editArgs: ['--force'],
     interactiveArgs: ['{{PROMPT}}'],
     unverified: true,

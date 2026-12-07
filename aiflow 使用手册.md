@@ -365,6 +365,7 @@ WUYE-124 未修复：缺少接口耗时数据
 | `maxAsks` | 最多追问几轮（默认 5），超过后让它按自己的推荐决定 |
 | `timeoutMin` | 超时分钟数，超时后杀掉整个进程树 |
 | `dirs` | 这一步额外需要访问的代码目录，和顶层 `dirs`、运行时代码目录合并 |
+| `session` | 可选的跨步会话组名（如 `"dev"`、`"fix"`）。同一组内、工具和工作目录一致的后续步骤会续接前序 CLI 会话；不填时跨阶段默认全新会话隔离（仅同一步内的 `[[ASK]]` 追问、输出不合格重试、拍板退回重做会自动复用会话） |
 | `output` | 仅 `interactive`：结果文件的通配路径，取本次会话中最新的一个；不写则要求子 agent 写入 aiflow 指定的文件 |
 | `promptAs` | 仅 `interactive`：`direct` 表示把提示词原样作为第一条消息（以 `/` 开头时自动如此） |
 
@@ -381,9 +382,15 @@ WUYE-124 未修复：缺少接口耗时数据
 
 后台子 agent 报错（比如 `API Error: 400`）、超时或没有输出时，aiflow 不会把报错当成结果交给下一步，而是问你：`r` 重试 · `c` 忽略，把这次输出当作结果继续 · `n` 终止。无人值守时直接终止本次运行。你的选择会记在 `run.json` 的 `log` 里。
 
-### ASK 协议（后台子 agent 向你提问）
+### ASK 协议（后台子 agent 向你提问）与会话复用
 
-aiflow 会在后台步骤的提示词末尾自动加上约定：遇到拿不准、且影响结果的问题，就停下来，只输出 `[[ASK]] … [[/ASK]]` 问题块，可以附上选项和它的推荐。aiflow 显示问题后，把你的回答附在原任务后面再发一次。并行步骤里多个子 agent 同时提问时，会排队一个一个问你。审核类步骤建议设 `"ask": false`，让它直接给结论。
+aiflow 会在后台步骤的提示词末尾自动加上约定：遇到拿不准、且影响结果的问题，就停下来，只输出 `[[ASK]] … [[/ASK]]` 问题块，可以附上选项和它的推荐。支持会话恢复的 CLI 会记录 `sessionId` 到 `run.json`：
+- **步内自动复用**：同一步内的多次 `[[ASK]]` 追问、输出不合格自动重试、拍板选 `r` 退回重做，默认直接续接原会话（只发你的回答/修改意见），避免重头读代码和重复消耗 Token。
+- **跨阶段默认隔离**：访谈、并行需求理解、方案、实现、审查等跨阶段步骤默认各自新开会话，靠落盘文档和 `git diff` 交接，防止噪音污染或审查失去独立性。
+- **跨步显式绑定**：只有在步骤上写了相同的 `"session": "<组名>"`（且工具和工作目录一致）才会跨步续接；如 `quick` 的 `impl` / `fix`、以及 `default` / `team` 的多轮 `fix`。
+- **失败兜底**：续接会话失败时自动丢弃旧会话，改用完整提示词开新会话重试一次，不影响流程执行。
+
+并行步骤里多个子 agent 始终互相隔离，同时提问时会排队一个一个问你。审核类步骤建议设 `"ask": false`，让它直接给结论。
 
 ## 工具配置
 
@@ -391,13 +398,13 @@ aiflow 会在后台步骤的提示词末尾自动加上约定：遇到拿不准�
 
 ### 内置调用方式
 
-| 工具 | 后台命令 | 改代码模式追加 | 前台交互启动 |
-| --- | --- | --- | --- |
-| claude | `claude -p --output-format stream-json --verbose` ← stdin | `--permission-mode bypassPermissions` | `claude "首条消息"` |
-| codex | `codex exec --skip-git-repo-check -` ← stdin | `--full-auto` | `codex "首条消息"` |
-| agy | `agy -p "读取提示词文件"` | `--mode accept-edits` | `agy -i "首条消息"` |
-| gemini | `gemini` ← stdin | `--approval-mode auto_edit` | `gemini -i "首条消息"` |
-| opencode | `opencode run "读取提示词文件"` | — | `opencode --prompt "首条消息"` |
+| 工具 | 后台命令 | 改代码模式追加 | 恢复会话 | 前台交互启动 |
+| --- | --- | --- | --- | --- |
+| claude | `claude -p --output-format stream-json --verbose` ← stdin | `--permission-mode bypassPermissions` | `--resume <id>` | `claude "首条消息"` |
+| codex | `codex exec --json --skip-git-repo-check -` ← stdin | `--full-auto` | `codex exec resume --json ... <id> -` | `codex "首条消息"` |
+| agy | `agy -p "读取提示词文件" --output-format stream-json` | `--mode accept-edits` | `--resume <id>` | `agy -i "首条消息"` |
+| gemini | `gemini --output-format stream-json` ← stdin | `--approval-mode auto_edit` | `--resume <id>` | `gemini -i "首条消息"` |
+| opencode | `opencode run --format json "读取提示词文件"` | — | `--session <id>` | `opencode --prompt "首条消息"` |
 
 claude 改代码时用 `bypassPermissions`：`-p` 模式下没有人点“同意”，用 `acceptEdits` 会把 git、node 等命令和工作目录外的操作全部拒绝。这个模式下 claude 可以不经确认执行任何命令（你在 Claude 设置里写的 deny 规则仍然有效），建议只在 git 仓库里使用，方便回滚。想收紧权限，可以在 `overrides` 里改 `editArgs`。
 
@@ -415,7 +422,7 @@ qwen、copilot、cursor 也在识别列表里，但它们的调用参数没有�
 }
 ```
 
-可以覆盖的字段有：`args`、`interactiveArgs`、`editArgs`、`dirArgs`、`promptVia`（`stdin` / `file` / `arg`）、`stream`、`skillDirs`、`path`（手动指定可执行文件）。占位符 `{{EDIT}}` 在 edit 模式下会替换成 `editArgs`，`{{PROMPT}}` 会替换成提示词或“读文件”指令，`{{DIRS}}` 会对每个代码目录展开一次 `dirArgs`（其中 `{{DIR}}` 换成目录）。自己改 `args` 时记得保留 `{{DIRS}}`，否则这个工具拿不到代码目录的访问授权。
+可以覆盖的字段有：`args`、`interactiveArgs`、`editArgs`、`dirArgs`、`resumeArgs`、`resumeTemplate`、`promptVia`（`stdin` / `file` / `arg`）、`stream`（`claude-json` / `codex-json` / `agy-json` / `opencode-json` / `gemini-json` / `copilot-json`）、`skillDirs`、`path`（手动指定可执行文件）。占位符 `{{EDIT}}` 在 edit 模式下会替换成 `editArgs`，`{{PROMPT}}` 会替换成提示词或“读文件”指令，`{{DIRS}}` 会对每个代码目录展开一次 `dirArgs`（其中 `{{DIR}}` 换成目录），`{{RESUME}}` 在续接会话时替换成 `resumeArgs`（其中 `{{SESSION}}` 换成会话 ID）。自己改 `args` 时记得保留 `{{DIRS}}` 和 `{{RESUME}}`。
 
 ### 同一个 CLI 配成不同模型：custom
 
@@ -438,7 +445,7 @@ qwen、copilot、cursor 也在识别列表里，但它们的调用参数没有�
 
 ## 用运行记录和统计优化工作流
 
-每次运行都会在项目的 `.aiflow\runs\<时间>\` 下留下记录：`prompts\` 是发给每个子 agent 的完整提示词，`outputs\` 是各自的结果。文件名是 `<步骤>.<工具>[.i<循环轮次>][.r<第几次调用>].md`：循环第 2 轮起带 `.i2`、`.i3`，同一步追问或失败重试带 `.r1`、`.r2`，所以各轮各次都不会互相覆盖。claude 还会留一份事件流 `*.stream.jsonl`，出现 API 报错时可以看到出错前它做了什么；默认会过滤思考计数、心跳、进度等无用事件以减小日志体积，需要完整原始流时可在“设置 → 运行与后台”里勾选“完整记录原始事件流”（对应 `config.json` 的 `fullStreamLog`）。`run.json` 记录你的每次拍板、重做意见、回答、失败处理、被跳过的步骤，以及未达标的循环（`unmet`）。所有调用还会追加到 `%USERPROFILE%\.aiflow\stats.jsonl`，供 `aiflow stats` 汇总。开启“完成后”的提交或回写时，`run.json` 还会记录 `post`（选项）和 `postResult`（结果），见上文“完成后自动提交与回写 Jira”。
+每次运行都会在项目的 `.aiflow\runs\<时间>\` 下留下记录：`prompts\` 是发给每个子 agent 的完整提示词，`outputs\` 是各自的结果。文件名是 `<步骤>.<工具>[.i<循环轮次>][.r<第几次调用>].md`：循环第 2 轮起带 `.i2`、`.i3`，同一步追问或失败重试带 `.r1`、`.r2`，所以各轮各次都不会互相覆盖。支持 JSON 事件流的 CLI（claude / codex / agy / opencode / gemini 等）都会留一份事件流 `*.stream.jsonl`，自动记录会话 ID（`sessionId`）和归一化 Token（新增未缓存输入 / 缓存命中 / 输出 / 总计），方便排查与在「统计」页、`aiflow stats` 和运行记录详情中查看；`*.stream.jsonl` 默认会过滤思考计数、心跳、进度等无用事件以减小日志体积，需要完整原始流时可在“设置 → 运行与后台”里勾选“完整记录原始事件流”（对应 `config.json` 的 `fullStreamLog`）。`run.json` 记录你的每次拍板、重做意见、回答、失败处理、被跳过的步骤，以及未达标的循环（`unmet`）。所有调用还会追加到 `%USERPROFILE%\.aiflow\stats.jsonl`，供 `aiflow stats` 汇总。开启“完成后”的提交或回写时，`run.json` 还会记录 `post`（选项）和 `postResult`（结果），见上文“完成后自动提交与回写 Jira”。
 
 根据信号调整：
 

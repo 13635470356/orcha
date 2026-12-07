@@ -126,6 +126,7 @@
           "type": "agent",
           "role": "main",
           "mode": "edit",
+          "session": "fix",
           "timeoutMin": 180,
           "when": "has('review', 'VERDICT: FAIL')",
           "prompt": [

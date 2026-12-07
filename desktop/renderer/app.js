@@ -288,6 +288,19 @@ $('#wf-new').addEventListener('click', guard(async () => {
 }));
 
 // ───────── 统计页 ─────────
+const fmtTok = (n) => {
+  if (!n || n <= 0) return '-';
+  if (n >= 100000000) return `${(n / 100000000).toFixed(2)}亿`;
+  if (n >= 1000000) return `${Math.round(n / 10000).toLocaleString()}万`;
+  if (n >= 10000) return `${(n / 10000).toFixed(1)}万`;
+  return n.toLocaleString();
+};
+const tokTitle = (t) => (t?.total ? `总计 ${t.total.toLocaleString()}（新输入 ${(t.in || 0).toLocaleString()} / 缓存 ${(t.cacheRead || 0).toLocaleString()} / 输出 ${(t.out || 0).toLocaleString()}）` : '');
+const copyText = (text, label = '已复制') => {
+  navigator.clipboard?.writeText(text).then(() => toast(`${label}：${text}`), () => toast(text));
+};
+const sessChip = (sid) => (sid ? h('span', { class: 'chip', style: 'cursor:pointer;font-family:var(--mono)', title: `点击复制会话 ID：${sid}`, onclick: (e) => { e.stopPropagation(); copyText(sid, '已复制会话 ID'); } }, `会话 ${sid.slice(0, 8)}`) : null);
+
 async function loadStats() {
   const st = await call('stats:get', Number($('#stats-days').value));
   const box = $('#stats-body'); box.innerHTML = '';
@@ -295,11 +308,14 @@ async function loadStats() {
   const table = (title, rows) => h('div', { class: 'card stats-sec' },
     h('div', { class: 'card-h' }, title),
     h('table', { class: 'tbl' },
-      h('tr', {}, ['名称', '次数', '成功率', '平均耗时', '超时', '追问', '费用 (USD)'].map((x, i) => h('th', { class: i ? 'num' : '' }, x))),
+      h('tr', {}, ['名称', '次数', '成功率', '平均耗时', '超时', '追问', '续接', 'Token 总计', '费用 (USD)'].map((x, i) => h('th', { class: i ? 'num' : '' }, x))),
       rows.map((a) => h('tr', {}, h('td', {}, a.name), h('td', { class: 'num' }, a.n),
         h('td', { class: 'num' }, h('span', { class: 'bar' }, h('i', { style: `width:${(a.okRate * 100).toFixed(0)}%;${a.okRate < 0.8 ? 'background:var(--warn)' : ''}` })), `${(a.okRate * 100).toFixed(0)}%`),
-        h('td', { class: 'num' }, fmtMs(a.avgMs)), h('td', { class: 'num' }, a.timeout), h('td', { class: 'num' }, a.asks), h('td', { class: 'num' }, a.cost ? a.cost.toFixed(3) : '-')))));
-  box.append(h('p', { class: 'sub', style: 'margin:0 0 12px' }, `最近 ${st.days} 天共 ${st.total} 次调用。费用只有 Claude 会返回；订阅账号显示的是换算值。`),
+        h('td', { class: 'num' }, fmtMs(a.avgMs)), h('td', { class: 'num' }, a.timeout), h('td', { class: 'num' }, a.asks), h('td', { class: 'num' }, a.resumed || 0),
+        h('td', { class: 'num', title: tokTitle({ in: a.tokensIn, cacheRead: a.tokensCacheRead, out: a.tokensOut, total: a.tokensTotal }) }, fmtTok(a.tokensTotal)),
+        h('td', { class: 'num' }, a.cost ? a.cost.toFixed(3) : '-')))));
+  const tokNote = st.tokens?.total ? `，累计 Token ${fmtTok(st.tokens.total)}（新输入 ${fmtTok(st.tokens.in)} / 缓存 ${fmtTok(st.tokens.cacheRead)} / 输出 ${fmtTok(st.tokens.out)}）` : '';
+  box.append(h('p', { class: 'sub', style: 'margin:0 0 12px' }, `最近 ${st.days} 天共 ${st.total} 次调用${tokNote}。悬停 Token 列可查看新输入/缓存/输出明细；费用仅返回费用的 CLI 显示。`),
     table('按工具', st.byTool), table('按角色 → 工具', st.byRole), table('按工作流步骤', st.byStep));
 }
 $('#stats-days').addEventListener('change', guard(loadStats));
@@ -650,6 +666,7 @@ class RunView {
         if (st && !st.tools.has(d.tool)) { st.tools.add(d.tool); st.sub.append(h('span', { class: 'chip' + (d.interactive ? ' you' : '') }, d.tool)); }
         const blk = h('div', { class: 'blk' },
           h('div', { class: 'blk-h' }, h('span', { class: 'step' }, st?.title || d.stepId), d.lane ? h('span', { class: 'chip acc' }, 'worktree') : null,
+            d.resumed ? h('span', { class: 'chip acc', title: d.sessionId ? `续接会话 ${d.sessionId}` : '' }, '↩ 续接会话') : null,
             d.round ? h('span', { class: 'chip you' }, `回答后第 ${d.round} 次`) : null, d.interactive ? h('span', { class: 'chip you' }, '前台') : null,
             h('span', { class: 'cmd', title: d.cmd }, d.cmd), d.promptFile ? h('button', { class: 'link', onclick: () => viewFile(d.promptFile, '输入（提示词）') }, '输入') : null),
           h('div', { class: 'blk-b' }));
@@ -667,7 +684,9 @@ class RunView {
         const p = this.panel(d.tool, d.tool);
         const blk = this.blocks.get(`${d.tool}|${d.stepId}`);
         const status = d.dryRun ? h('span', { class: 'chip' }, '预览') : d.timedOut ? h('span', { class: 'chip err' }, '超时终止') : d.ok ? h('span', { class: 'chip ok' }, '完成') : h('span', { class: 'chip err' }, '失败');
-        blk?.append(h('div', { class: 'blk-f' }, status, h('span', {}, fmtMs(d.ms || 0)), d.cost ? h('span', {}, `$${d.cost.toFixed(4)}`) : null,
+        blk?.append(h('div', { class: 'blk-f' }, status, h('span', {}, fmtMs(d.ms || 0)),
+          d.tokens?.total ? h('span', { title: tokTitle(d.tokens) }, `${fmtTok(d.tokens.total)} tok`) : null,
+          d.cost ? h('span', {}, `$${d.cost.toFixed(4)}`) : null, sessChip(d.sessionId),
           d.outFile ? h('button', { class: 'link', onclick: () => viewFile(d.outFile, '输出') }, '输出') : null));
         p.dot.className = 'dot ' + (d.ok ? 'ok' : 'err');
         break;
@@ -872,9 +891,11 @@ function callsView(run, stepIds) {
   const list = h('div', { class: 'calls' }, calls.map((c) => {
     const row = h('div', { class: 'callrow', onclick: () => show(c, row) },
       h('span', { class: 'tool' }, c.tool), h('span', { class: 'chip' }, c.title || c.stepId),
-      c.round ? h('span', { class: 'chip you' }, `回答后第 ${c.round} 次`) : null, c.interactive ? h('span', { class: 'chip you' }, '前台') : null, c.lane ? h('span', { class: 'chip acc' }, 'worktree') : null,
+      c.round ? h('span', { class: 'chip you' }, `回答后第 ${c.round} 次`) : null, c.resumed ? h('span', { class: 'chip acc' }, '↩ 续接') : null,
+      c.interactive ? h('span', { class: 'chip you' }, '前台') : null, c.lane ? h('span', { class: 'chip acc' }, 'worktree') : null,
       c.ok === undefined ? h('span', { class: 'chip acc' }, '运行中') : c.ok ? h('span', { class: 'chip ok' }, '完成') : h('span', { class: 'chip err' }, c.timedOut ? '超时' : '失败'),
-      h('span', { class: 'meta' }, c.ms != null ? fmtMs(c.ms) : '', c.cost ? ` · $${c.cost.toFixed(4)}` : ''));
+      sessChip(c.sessionId),
+      h('span', { class: 'meta', title: tokTitle(c.tokens) }, c.ms != null ? fmtMs(c.ms) : '', c.tokens?.total ? ` · ${fmtTok(c.tokens.total)} tok` : '', c.cost ? ` · $${c.cost.toFixed(4)}` : ''));
     return row;
   }));
   if (calls.length) setTimeout(() => list.firstChild?.click(), 0);
@@ -914,6 +935,15 @@ async function openRun(id) {
   const callsBox = h('div', { style: 'display:flex;flex-direction:column;gap:12px' });
   const renderCalls = () => { callsBox.innerHTML = ''; callsBox.append(...callsView(run, stepSel.value ? [stepSel.value] : stepIds).filter(Boolean)); };
   stepSel.addEventListener('change', renderCalls);
+  // 汇总本次运行各 CLI 的 Token 消耗
+  const runTok = { in: 0, cacheRead: 0, out: 0, total: 0 };
+  const byCli = new Map();
+  for (const c of run.calls || []) {
+    if (!c.tokens?.total) continue;
+    runTok.in += c.tokens.in || 0; runTok.cacheRead += c.tokens.cacheRead || 0; runTok.out += c.tokens.out || 0; runTok.total += c.tokens.total || 0;
+    byCli.set(c.tool, (byCli.get(c.tool) || 0) + c.tokens.total);
+  }
+  const tokSummary = runTok.total ? `${fmtTok(runTok.total)}（${[...byCli.entries()].map(([t, n]) => `${t} ${fmtTok(n)}`).join(' · ')}）` : null;
   box.append(
     h('div', { class: 'row between' }, h('h2', {}, '运行详情', h('span', { class: `st-badge ${run.status}` }, statusLabel[run.status] || run.status)),
       h('div', { class: 'wf-actions' }, h('button', { class: 'btn', onclick: () => call('os:openPath', run.dir) }, '打开记录目录'),
@@ -921,7 +951,9 @@ async function openRun(id) {
         ['failed', 'stopped', 'running'].includes(run.status) ? h('button', { class: 'btn primary', onclick: guard(() => openResume(run)) }, '继续执行') : null,
         h('button', { class: 'btn', onclick: () => { $('#run-task').value = run.task; localStorage.setItem('aiflow.task', run.task); $('#run-cwd').value = S.cwd; go('run'); } }, '用这个需求再跑一次'))),
     h('div', { class: 'kv' }, h('div', {}, '工作流'), h('div', {}, run.workflow), h('div', {}, '开始'), h('div', {}, run.startedAt ? new Date(run.startedAt).toLocaleString() : '-'),
-      h('div', {}, '结束'), h('div', {}, run.endedAt ? new Date(run.endedAt).toLocaleString() : '-'), run.error ? h('div', {}, '错误') : null, run.error ? h('div', { style: 'color:var(--err)' }, run.error) : null),
+      h('div', {}, '结束'), h('div', {}, run.endedAt ? new Date(run.endedAt).toLocaleString() : '-'),
+      tokSummary ? h('div', {}, 'Token') : null, tokSummary ? h('div', { title: tokTitle(runTok) }, tokSummary) : null,
+      run.error ? h('div', {}, '错误') : null, run.error ? h('div', { style: 'color:var(--err)' }, run.error) : null),
     h('div', {}, h('div', { class: 'section-t' }, '需求'), h('div', { class: 'md-box', style: 'min-height:0;max-height:180px' }, md(run.task))),
     h('div', {}, h('div', { class: 'section-t' }, `成果（${run.artifacts.length}）`), h('div', { class: 'arts' }, run.artifacts.length ? run.artifacts.map(artifactCard) : h('div', { class: 'empty', style: 'padding:12px' }, '没有产出物'))),
     h('div', {}, h('div', { class: 'row between', style: 'margin-bottom:8px' }, h('div', { class: 'section-t', style: 'margin:0' }, `每一步的输入和输出（${run.calls.length} 次调用）`), stepSel), callsBox));

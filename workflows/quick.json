@@ -12,6 +12,7 @@
       "type": "agent",
       "role": "dev",
       "mode": "edit",
+      "session": "dev",
       "timeoutMin": 360,
       "prompt": [
         "完成以下改动，保持改动最小，完成后列出改动文件和说明：",
@@ -38,6 +39,7 @@
           "type": "agent",
           "role": "dev",
           "mode": "edit",
+          "session": "dev",
           "when": "has('review', 'VERDICT: FAIL')",
           "prompt": [
             "按以下审核意见修复：",

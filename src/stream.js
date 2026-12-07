@@ -1,0 +1,307 @@
+// 各 CLI JSON 事件流解析与 Token 归一化（零依赖）。
+// 统一向 runner.js 填充 state：
+//   sessionId: string | null     本轮拿到的会话 / 对话 / 线程 ID
+//   result: string               最终回复文本
+//   cost: number | null          费用（美元，工具返回才有）
+//   isError: boolean             事件流里是否显式报错
+//   errorText: string            流内错误说明
+//   tokens: { in, cacheRead, out, total } | null        本次调用的归一化 Token
+//   cumTokens: { in, cacheRead, out, total } | null     累计口径（codex/agy 跨 --resume 续接时用于算增量）
+
+/** 构造归一化 Token 对象：in = 未缓存输入（含 cache_creation），cacheRead = 缓存读，out = 输出（含推理） */
+export function makeTokens(inUncached = 0, cacheRead = 0, out = 0) {
+  const i = Math.max(0, Math.round(Number(inUncached) || 0));
+  const c = Math.max(0, Math.round(Number(cacheRead) || 0));
+  const o = Math.max(0, Math.round(Number(out) || 0));
+  const total = i + c + o;
+  return total > 0 ? { in: i, cacheRead: c, out: o, total } : null;
+}
+
+/** 合并两份 Token */
+export function addTokens(a, b) {
+  if (!a) return b || null;
+  if (!b) return a;
+  return makeTokens(a.in + b.in, a.cacheRead + b.cacheRead, a.out + b.out);
+}
+
+/** 累计值相减得到本次增量（防止 codex / agy 恢复会话时重复计算前几轮 Token） */
+export function diffTokens(cur, prev) {
+  if (!cur) return null;
+  if (!prev) return cur;
+  return makeTokens(cur.in - prev.in, cur.cacheRead - prev.cacheRead, cur.out - prev.out);
+}
+
+/** 写 *.stream.jsonl 时默认跳过的无用流事件（思考计数、心跳、纯进度等）；开启 fullStreamLog 后全部记录 */
+export function isNoisyStreamEvent(line) {
+  let ev;
+  try { ev = JSON.parse(line); } catch { return false; }
+  if (!ev || typeof ev !== 'object') return false;
+  // claude / gemini / cursor 族
+  if (ev.type === 'tool_progress' || ev.type === 'stream_event') return true;
+  if (ev.type === 'system' && (ev.subtype === 'thinking_tokens' || ev.subtype === 'task_progress')) return true;
+  // agy：逐字增量推送太多，保留 DONE / result / init 即可
+  if (ev.event === 'step_update' && ev.step_update?.state === 'ACTIVE' && ev.step_update?.text_delta != null) return true;
+  return false;
+}
+
+function summarizeInput(inp = {}) {
+  if (typeof inp === 'string') return inp.length > 160 ? inp.slice(0, 157) + '...' : inp;
+  const v = inp.file_path || inp.path || inp.command || inp.cmd || inp.pattern || inp.url || inp.description || inp.skill || inp.prompt || inp.query;
+  const s = v ? String(v) : JSON.stringify(inp);
+  return s.length > 160 ? s.slice(0, 157) + '...' : s;
+}
+
+/** Claude Code（同时兼容 Cursor / Qwen 等相似 stream-json） */
+function claudeHandler(ui, tool, stepId, state) {
+  let lastText = '';
+  return (stream, line) => {
+    if (stream === 'stderr') return ui.event('tool-line', { tool, stepId, stream, text: line });
+    let ev;
+    try { ev = JSON.parse(line); } catch { if (line.trim()) ui.event('tool-line', { tool, stepId, stream, text: line }); return; }
+    if (ev.session_id && !state.sessionId) state.sessionId = ev.session_id;
+    if (ev.type === 'system' && ev.subtype === 'init') {
+      const n = (x) => (Array.isArray(x) ? x.length : 0);
+      ui.event('tool-meta', { tool, stepId, text: `模型 ${ev.model || '?'} · 工具 ${n(ev.tools)} · MCP ${n(ev.mcp_servers)} · 斜杠命令/skill ${n(ev.slash_commands) + n(ev.skills)} · 插件 ${n(ev.plugins)}` });
+    } else if (ev.type === 'assistant') {
+      const blocks = ev.message?.content;
+      if (Array.isArray(blocks)) {
+        const texts = [];
+        for (const b of blocks) {
+          if (b.type === 'text' && b.text.trim()) { texts.push(b.text); ui.event('tool-line', { tool, stepId, stream: 'stdout', text: b.text }); }
+          if (b.type === 'tool_use') ui.event('tool-use', { tool, stepId, name: b.name, detail: summarizeInput(b.input) });
+        }
+        if (texts.length) lastText = texts.join('\n');
+      } else if (typeof ev.message?.content === 'string' && ev.message.content.trim()) {
+        lastText = ev.message.content;
+        ui.event('tool-line', { tool, stepId, stream: 'stdout', text: ev.message.content });
+      }
+    } else if (ev.type === 'tool_call' && ev.subtype === 'started') {
+      ui.event('tool-use', { tool, stepId, name: ev.tool_call?.name || ev.name || 'tool', detail: summarizeInput(ev.tool_call?.args || ev.args) });
+    } else if (ev.type === 'result') {
+      state.result = ev.result ?? lastText;
+      state.cost = ev.total_cost_usd ?? ev.cost_usd ?? state.cost ?? null;
+      state.isError = !!ev.is_error;
+      if (state.isError && ev.result) state.errorText = String(ev.result);
+      // 优先汇总 modelUsage（包含内部子代理）；没有再回退到 result.usage
+      const mus = ev.modelUsage && typeof ev.modelUsage === 'object' ? Object.values(ev.modelUsage) : [];
+      if (mus.length) {
+        let i = 0, c = 0, o = 0;
+        for (const m of mus) {
+          i += (m.inputTokens || 0) + (m.cacheCreationInputTokens || 0);
+          c += m.cacheReadInputTokens || 0;
+          o += m.outputTokens || 0;
+        }
+        state.tokens = makeTokens(i, c, o);
+      } else if (ev.usage) {
+        const u = ev.usage;
+        state.tokens = makeTokens((u.input_tokens || 0) + (u.cache_creation_input_tokens || 0), u.cache_read_input_tokens || 0, u.output_tokens || 0);
+      }
+    }
+  };
+}
+
+/** Codex CLI（codex exec --json / codex exec resume --json） */
+function codexHandler(ui, tool, stepId, state, prevCum) {
+  const texts = [];
+  return (stream, line) => {
+    if (stream === 'stderr') return ui.event('tool-line', { tool, stepId, stream, text: line });
+    let ev;
+    try { ev = JSON.parse(line); } catch { if (line.trim()) ui.event('tool-line', { tool, stepId, stream, text: line }); return; }
+    if (ev.type === 'thread.started' && ev.thread_id) {
+      state.sessionId = ev.thread_id;
+    } else if (ev.type === 'item.started' && ev.item) {
+      const it = ev.item;
+      if (it.type === 'command_execution') ui.event('tool-use', { tool, stepId, name: 'shell', detail: summarizeInput(it.command) });
+      else if (it.type === 'mcp_tool_call') ui.event('tool-use', { tool, stepId, name: `${it.server || 'mcp'}:${it.tool || ''}`, detail: summarizeInput(it.arguments) });
+      else if (it.type === 'file_change') ui.event('tool-use', { tool, stepId, name: 'edit', detail: summarizeInput(it.changes?.[0]?.path || '') });
+    } else if (ev.type === 'item.completed' && ev.item) {
+      const it = ev.item;
+      if (it.type === 'agent_message' && it.text) {
+        texts.push(it.text);
+        state.result = texts.join('\n\n');
+        ui.event('tool-line', { tool, stepId, stream: 'stdout', text: it.text });
+      }
+    } else if (ev.type === 'turn.completed' && ev.usage) {
+      // codex 的 turn.completed.usage 是整个线程的累计值，且 input_tokens 包含 cached_input_tokens
+      const u = ev.usage;
+      const cacheRead = u.cached_input_tokens || 0;
+      const inUncached = Math.max(0, (u.input_tokens || 0) - cacheRead) + (u.cache_write_input_tokens || 0);
+      const out = u.output_tokens || 0;
+      state.cumTokens = makeTokens(inUncached, cacheRead, out);
+      state.tokens = diffTokens(state.cumTokens, prevCum);
+    } else if (ev.type === 'turn.failed' || ev.type === 'error') {
+      state.isError = true;
+      state.errorText = ev.error?.message || ev.message || 'codex 执行失败';
+      ui.event('tool-line', { tool, stepId, stream: 'stderr', text: state.errorText });
+    }
+  };
+}
+
+/** Antigravity CLI（agy -p --output-format stream-json） */
+function agyHandler(ui, tool, stepId, state, prevCum) {
+  let stepTokens = null;
+  let deltaBuf = '';
+  const flushBuf = () => {
+    if (!deltaBuf) return;
+    if (deltaBuf.trim()) ui.event('tool-line', { tool, stepId, stream: 'stdout', text: deltaBuf });
+    deltaBuf = '';
+  };
+  return (stream, line) => {
+    if (stream === 'stderr') return ui.event('tool-line', { tool, stepId, stream, text: line });
+    let ev;
+    try { ev = JSON.parse(line); } catch { if (line.trim()) ui.event('tool-line', { tool, stepId, stream, text: line }); return; }
+    const cid = ev.conversation_id || ev.step_update?.conversation_id || ev.result?.conversation_id;
+    if (cid && !state.sessionId) state.sessionId = cid;
+    if (ev.event === 'init' && ev.init) {
+      const n = Array.isArray(ev.init.tools) ? ev.init.tools.length : 0;
+      ui.event('tool-meta', { tool, stepId, text: `权限 ${ev.init.permission_mode || '-'} · 工具 ${n}` });
+    } else if (ev.event === 'step_update' && ev.step_update) {
+      const su = ev.step_update;
+      if (su.step_type === 'agent_response') {
+        if (su.text_delta) {
+          deltaBuf += su.text_delta;
+          if (deltaBuf.includes('\n')) flushBuf();
+        }
+        if (su.state === 'DONE') flushBuf();
+      } else if (su.state === 'ACTIVE' && (su.tool_name || (su.step_type && !['user_input', 'system_message', 'thinking'].includes(su.step_type)))) {
+        flushBuf();
+        ui.event('tool-use', { tool, stepId, name: su.tool_name || su.step_type, detail: summarizeInput(su.tool_input || su.summary || '') });
+      }
+      // agy 每个 DONE 步骤的 usage 是本步独立增量，累加即可得到本次调用的精确消耗
+      if (su.state === 'DONE' && su.usage) {
+        const u = su.usage;
+        stepTokens = addTokens(stepTokens, makeTokens(u.input_tokens || 0, u.cache_read_tokens || u.cached_input_tokens || 0, u.output_tokens || 0));
+      }
+    } else if (ev.event === 'result' && ev.result) {
+      flushBuf();
+      const r = ev.result;
+      if (r.response != null) state.result = String(r.response);
+      if (r.status && r.status !== 'SUCCESS') {
+        state.isError = true;
+        state.errorText = r.error || r.message || `status=${r.status}`;
+      }
+      if (r.usage) {
+        const u = r.usage;
+        state.cumTokens = makeTokens(u.input_tokens || 0, u.cache_read_tokens || u.cached_input_tokens || 0, u.output_tokens || 0);
+      }
+      // 优先用本次 step_update 累加值（避免续接会话时重复计算），没有再按累计差值算
+      state.tokens = stepTokens || diffTokens(state.cumTokens, prevCum);
+    }
+  };
+}
+
+/** OpenCode CLI（opencode run --format json） */
+function opencodeHandler(ui, tool, stepId, state) {
+  const texts = [];
+  let sumCost = 0, hasCost = false;
+  return (stream, line) => {
+    if (stream === 'stderr') return ui.event('tool-line', { tool, stepId, stream, text: line });
+    let ev;
+    try { ev = JSON.parse(line); } catch { if (line.trim()) ui.event('tool-line', { tool, stepId, stream, text: line }); return; }
+    const sid = ev.sessionID || ev.session_id || ev.part?.sessionID;
+    if (sid && !state.sessionId) state.sessionId = sid;
+    if (ev.type === 'text' && ev.part?.text) {
+      texts.push(ev.part.text);
+      state.result = texts.join('');
+      ui.event('tool-line', { tool, stepId, stream: 'stdout', text: ev.part.text });
+    } else if (ev.type === 'tool_use' && ev.part) {
+      ui.event('tool-use', { tool, stepId, name: ev.part.tool || 'tool', detail: summarizeInput(ev.part.state?.input || ev.part.input) });
+    } else if (ev.type === 'step_finish' && ev.part) {
+      const t = ev.part.tokens;
+      if (t) {
+        const i = (t.input || 0) + (t.cache?.write || 0);
+        const c = t.cache?.read || 0;
+        const o = (t.output || 0) + (t.reasoning || 0);
+        state.tokens = addTokens(state.tokens, makeTokens(i, c, o));
+      }
+      if (typeof ev.part.cost === 'number') { sumCost += ev.part.cost; hasCost = true; state.cost = sumCost; }
+    } else if (ev.type === 'error') {
+      state.isError = true;
+      state.errorText = ev.error?.message || ev.message || 'opencode 执行失败';
+      ui.event('tool-line', { tool, stepId, stream: 'stderr', text: state.errorText });
+    }
+  };
+}
+
+/** Gemini CLI（gemini --output-format stream-json） */
+function geminiHandler(ui, tool, stepId, state) {
+  const texts = [];
+  return (stream, line) => {
+    if (stream === 'stderr') return ui.event('tool-line', { tool, stepId, stream, text: line });
+    let ev;
+    try { ev = JSON.parse(line); } catch { if (line.trim()) ui.event('tool-line', { tool, stepId, stream, text: line }); return; }
+    if (ev.session_id && !state.sessionId) state.sessionId = ev.session_id;
+    if (ev.type === 'init' && ev.model) {
+      ui.event('tool-meta', { tool, stepId, text: `模型 ${ev.model}` });
+    } else if (ev.type === 'message' && ev.role === 'assistant' && ev.content) {
+      texts.push(ev.content);
+      state.result = texts.join('');
+      ui.event('tool-line', { tool, stepId, stream: 'stdout', text: ev.content });
+    } else if (ev.type === 'tool_use') {
+      ui.event('tool-use', { tool, stepId, name: ev.tool_name || ev.name || 'tool', detail: summarizeInput(ev.parameters || ev.input) });
+    } else if (ev.type === 'result') {
+      if (ev.response != null && !state.result) state.result = String(ev.response);
+      if (ev.status && ev.status !== 'success') { state.isError = true; state.errorText = ev.error?.message || String(ev.status); }
+      const s = ev.stats || ev.usage;
+      if (s) {
+        const c = s.cached || s.cache_read_input_tokens || s.cached_input_tokens || 0;
+        const rawIn = s.input_tokens ?? s.input ?? 0;
+        const i = s.cached != null ? Math.max(0, rawIn - c) : rawIn;
+        const o = s.output_tokens ?? s.output ?? 0;
+        state.tokens = makeTokens(i, c, o);
+      }
+    } else if (ev.type === 'error') {
+      state.isError = true;
+      state.errorText = ev.message || ev.error?.message || 'gemini 执行失败';
+    }
+  };
+}
+
+/** GitHub Copilot CLI（copilot --output-format=json，按文档预配并容错） */
+function copilotHandler(ui, tool, stepId, state) {
+  const texts = [];
+  return (stream, line) => {
+    if (stream === 'stderr') return ui.event('tool-line', { tool, stepId, stream, text: line });
+    let ev;
+    try { ev = JSON.parse(line); } catch { if (line.trim()) ui.event('tool-line', { tool, stepId, stream, text: line }); return; }
+    const sid = ev.sessionId || ev.session_id || ev.data?.sessionId;
+    if (sid && !state.sessionId) state.sessionId = sid;
+    const text = ev.data?.content || ev.content || (ev.type === 'result' ? ev.result : null);
+    if ((ev.type === 'assistant.message' || ev.type === 'message' || ev.type === 'result') && typeof text === 'string' && text) {
+      texts.push(text);
+      state.result = texts.join('\n');
+      ui.event('tool-line', { tool, stepId, stream: 'stdout', text });
+    } else if (ev.type === 'tool.execution_start' || ev.type === 'tool_use') {
+      ui.event('tool-use', { tool, stepId, name: ev.data?.toolName || ev.name || 'tool', detail: summarizeInput(ev.data?.arguments || ev.input) });
+    }
+    const u = ev.usage || ev.data?.usage;
+    if (u) {
+      const c = u.cache_read_input_tokens || u.cached_input_tokens || 0;
+      state.tokens = addTokens(state.tokens, makeTokens(u.input_tokens || 0, c, u.output_tokens || 0));
+    }
+    if (ev.type === 'error' || ev.is_error) {
+      state.isError = true;
+      state.errorText = ev.message || ev.error?.message || ev.data?.message || 'copilot 执行失败';
+    }
+  };
+}
+
+const HANDLERS = {
+  'claude-json': claudeHandler,
+  'codex-json': codexHandler,
+  'agy-json': agyHandler,
+  'opencode-json': opencodeHandler,
+  'gemini-json': geminiHandler,
+  'copilot-json': copilotHandler,
+};
+
+export function hasStreamParser(streamType) {
+  return Boolean(streamType && HANDLERS[streamType]);
+}
+
+/** 创建对应工具的流事件处理器；未知或未配置 stream 时返回普通逐行输出处理器 */
+export function createStreamHandler(streamType, ui, tool, stepId, state, prevCum = null) {
+  const fn = HANDLERS[streamType];
+  if (fn) return fn(ui, tool, stepId, state, prevCum);
+  return (stream, text) => ui.event('tool-line', { tool, stepId, stream, text });
+}

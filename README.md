@@ -155,13 +155,13 @@ aiflow wf init default     # 复制到 项目/.aiflow/workflows/default.json
 
 内置调用方式（`src/registry.js`）：
 
-| 工具 | 非交互命令 | 可改代码模式追加 |
-|------|-----------|------------------|
-| claude | `claude -p` ← stdin | `--permission-mode bypassPermissions` |
-| codex | `codex exec --skip-git-repo-check -` ← stdin | `--full-auto` |
-| agy | `agy -p "去读提示词文件"` | `--mode accept-edits` |
-| gemini | `gemini` ← stdin | `--approval-mode auto_edit` |
-| opencode | `opencode run "去读提示词文件"` | — |
+| 工具 | 非交互命令 | 可改代码模式追加 | 恢复会话 |
+|------|-----------|------------------|----------|
+| claude | `claude -p --output-format stream-json --verbose` ← stdin | `--permission-mode bypassPermissions` | `--resume <id>` |
+| codex | `codex exec --json --skip-git-repo-check -` ← stdin | `--full-auto` | `codex exec resume --json ... <id> -` |
+| agy | `agy -p "去读提示词文件" --output-format stream-json` | `--mode accept-edits` | `--resume <id>` |
+| gemini | `gemini --output-format stream-json` ← stdin | `--approval-mode auto_edit` | `--resume <id>` |
+| opencode | `opencode run --format json "去读提示词文件"` | — | `--session <id>` |
 
 各 CLI 版本更新可能改参数，可在 `~/.aiflow/config.json` 覆盖，或加自定义工具：
 

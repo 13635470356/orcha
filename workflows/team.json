@@ -83,6 +83,7 @@
           "id": "plan",
           "title": "Planner：实施方案",
           "role": "lead",
+          "session": "planner",
           "expect": { "includes": "# 实施方案", "minChars": 800 },
           "prompt": [
             "你是 Planner。根据 docs/aiflow/SPEC.md（需求规格）、需求素材和项目代码，输出《实施方案》（Markdown），第一行必须是：# 实施方案",
@@ -309,6 +310,7 @@
           "title": "Claude 修复高危问题",
           "role": "lead",
           "mode": "edit",
+          "session": "fix",
           "when": "has('review', 'VERDICT: FAIL')",
           "use": ["superpowers:receiving-code-review"],
           "prompt": [

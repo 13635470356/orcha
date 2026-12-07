@@ -14,8 +14,9 @@
 //   parallel 两种用法：
 //     roles/tools + prompt           多个工具做同一件事（只读，交叉验证）
 //     steps + isolation:"worktree"   多个不同的步骤同时做，各自在独立 git worktree 里改代码，完成后合并回工作区
-// 通用字段：id, title, when, role|tool, prompt, mode(read|edit), timeoutMin, ask, maxAsks, use, args, dirs（额外代码目录）, artifact（产出物名称）
+// 通用字段：id, title, when, role|tool, prompt, mode(read|edit), timeoutMin, ask, maxAsks, use, args, dirs（额外代码目录）, artifact（产出物名称）, session（跨步会话组名）
 //   expect: { includes, minChars } 后台步骤的输出校验，不合格自动重跑一次（防止把进度说明当成交付物）
+//   session: 同名会话组内，工具和工作目录一致的后续步骤自动续接前序会话；未填时仅步内（追问/重做/不合格重试）复用，跨阶段默认隔离
 // 工作流字段 autoAfter: 顶层步骤 id。这一步通过后进入"自动执行阶段"：不再提问、不再拍板，一律按默认处理并记录
 // 额外代码目录 = 工作流 dirs + 运行时 inputs.dirs + 步骤 dirs：通过工具的 dirArgs 授权访问，并写进提示词
 import fs from 'node:fs';
@@ -25,6 +26,9 @@ import { runStreaming, gitChanged } from './proc.js';
 import * as G from './git.js';
 import { prepareInputs, hasAutoLinks } from './inputs.js';
 import { checkPostOptions, runPostActions } from './postrun.js';
+import { createStreamHandler, hasStreamParser, isNoisyStreamEvent } from './stream.js';
+
+export { isNoisyStreamEvent };
 
 // ───────── 模板与条件 ─────────
 function render(tpl, ctx) {
@@ -81,13 +85,25 @@ export function resolveTool(ref, wf, cfg, warn) {
   return id;
 }
 
-function fillArgs(template, def, mode, promptArg, dirs = []) {
+/** 工具配置是否支持按会话 ID 恢复 */
+export function canResume(def) {
+  if (!def) return false;
+  if (Array.isArray(def.resumeTemplate) && def.resumeTemplate.length) return true;
+  return Array.isArray(def.args) && def.args.includes('{{RESUME}}') && Array.isArray(def.resumeArgs) && def.resumeArgs.length > 0;
+}
+
+function fillArgs(template, def, mode, promptArg, dirs = [], sessionId = null) {
+  const tpl = sessionId && Array.isArray(def.resumeTemplate) ? def.resumeTemplate : template;
   const args = [];
-  for (const a of template) {
+  for (const a of tpl) {
     if (a === '{{EDIT}}') { if (mode === 'edit') args.push(...(def.editArgs || [])); }
     else if (a === '{{PROMPT}}') args.push(promptArg);
     else if (a === '{{DIRS}}') { for (const d of dirs) args.push(...(def.dirArgs || []).map((x) => (x === '{{DIR}}' ? d : x))); }
-    else args.push(a);
+    else if (a === '{{RESUME}}') {
+      if (sessionId && def.resumeArgs?.length) args.push(...def.resumeArgs.map((x) => x.replaceAll('{{SESSION}}', sessionId)));
+    } else if (typeof a === 'string' && a.includes('{{SESSION}}')) {
+      if (sessionId) args.push(a.replaceAll('{{SESSION}}', sessionId));
+    } else args.push(a);
   }
   return args;
 }
@@ -146,6 +162,7 @@ function saveRun(env) {
       calls: env.calls, artifacts: env.artifacts, log: env.log,
       // 以下供"继续执行"恢复现场：下一个要跑的顶层步骤、步骤结果、运行前快照、运行前已有的改动
       autoApprove: env.autoApprove, post: env.post, postResult: env.postResult, next: env.next, ctx: env.ctx, baselines: env.baselines, pid: process.pid,
+      sessions: env.sessions && Object.keys(env.sessions).length ? env.sessions : undefined,
       preDirty: env.preDirty.size ? Object.fromEntries(env.preDirty) : undefined,
     }, null, 2));
   } catch { /* 忽略 */ }
@@ -163,41 +180,6 @@ function artifactFromOutput(env, step, text) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, text ?? '');
   addArtifact(env, { title: step.artifact, file, stepId: step.id });
-}
-
-// ───────── Claude 事件流解析：让你看到子 agent 在做什么 ─────────
-function summarizeInput(inp = {}) {
-  const v = inp.file_path || inp.path || inp.command || inp.pattern || inp.url || inp.description || inp.skill || inp.prompt;
-  const s = v ? String(v) : JSON.stringify(inp);
-  return s.length > 160 ? s.slice(0, 157) + '...' : s;
-}
-/** 写 stream.jsonl 时默认跳过的无用流事件（逐 token 思考计数、心跳、进度等）；开启 fullStreamLog 后全部记录 */
-export function isNoisyStreamEvent(line) {
-  let ev;
-  try { ev = JSON.parse(line); } catch { return false; }
-  return ev?.type === 'tool_progress' || ev?.type === 'stream_event'
-    || (ev?.type === 'system' && (ev.subtype === 'thinking_tokens' || ev.subtype === 'task_progress'));
-}
-
-function claudeStreamHandler(ui, tool, stepId, state) {
-  return (stream, line) => {
-    if (stream === 'stderr') return ui.event('tool-line', { tool, stepId, stream, text: line });
-    let ev;
-    try { ev = JSON.parse(line); } catch { if (line.trim()) ui.event('tool-line', { tool, stepId, stream, text: line }); return; }
-    if (ev.type === 'system' && ev.subtype === 'init') {
-      const n = (x) => (Array.isArray(x) ? x.length : 0);
-      ui.event('tool-meta', { tool, stepId, text: `模型 ${ev.model || '?'} · 工具 ${n(ev.tools)} · MCP ${n(ev.mcp_servers)} · 斜杠命令/skill ${n(ev.slash_commands) + n(ev.skills)} · 插件 ${n(ev.plugins)}` });
-    } else if (ev.type === 'assistant') {
-      for (const b of ev.message?.content || []) {
-        if (b.type === 'text' && b.text.trim()) ui.event('tool-line', { tool, stepId, stream: 'stdout', text: b.text });
-        if (b.type === 'tool_use') ui.event('tool-use', { tool, stepId, name: b.name, detail: summarizeInput(b.input) });
-      }
-    } else if (ev.type === 'result') {
-      state.result = ev.result ?? '';
-      state.cost = ev.total_cost_usd;
-      state.isError = ev.is_error;
-    }
-  };
 }
 
 // ───────── 后台子 agent（含 ASK 升级协议） ─────────
@@ -257,27 +239,31 @@ async function callOnce(toolId, prompt, env, info) {
     env.dirWarned.add(toolId);
     ui.event('info', { level: 'warn', text: `${toolId} 不支持授权额外代码目录，只能从提示词得知目录，可能无权访问` });
   }
-  const args = [...fillArgs(def.args, def, info.mode, def.promptVia === 'arg' ? prompt : instr, dirs), ...(info.extraArgs || [])];
+  const resumeSess = info.resumeSession?.id ? info.resumeSession : null;
+  const args = [...fillArgs(def.args, def, info.mode, def.promptVia === 'arg' ? prompt : instr, dirs, resumeSess?.id || null), ...(info.extraArgs || [])];
   const stdin = def.promptVia === 'stdin' ? prompt : null;
 
-  const call = { stepId: info.stepId, title: info.title, tool: toolId, iter: info.iter || null, round: info.round || 0, promptFile, lane: env.laneDir ? relPath(env.rootCwd, env.laneDir) : null, startedAt: new Date().toISOString() };
+  const call = {
+    stepId: info.stepId, title: info.title, tool: toolId, iter: info.iter || null, round: info.round || 0,
+    promptFile, lane: env.laneDir ? relPath(env.rootCwd, env.laneDir) : null, startedAt: new Date().toISOString(),
+    resumed: !!resumeSess, sessionGroup: info.sessionGroup || null,
+  };
   env.calls.push(call); saveRun(env);
-  ui.event('tool-start', { tool: toolId, stepId: info.stepId, lane: call.lane, round: info.round, cmd: `${path.basename(exe)} ${short(args)}${stdin != null ? '  < 提示词(stdin)' : ''}`, promptFile });
+  ui.event('tool-start', { tool: toolId, stepId: info.stepId, lane: call.lane, round: info.round, resumed: call.resumed, sessionId: resumeSess?.id || null, cmd: `${path.basename(exe)} ${short(args)}${stdin != null ? '  < 提示词(stdin)' : ''}`, promptFile });
   if (dryRun) {
     Object.assign(call, { ok: true, ms: 0, dryRun: true }); saveRun(env);
     ui.event('tool-done', { tool: toolId, stepId: info.stepId, ok: true, ms: 0, dryRun: true });
-    return { out: `[dry-run] ${toolId} 输出占位`, ok: true, err: '' };
+    return { out: `[dry-run] ${toolId} 输出占位`, ok: true, err: '', sessionId: null, cumTokens: null };
   }
 
   const state = {};
+  const hasParser = hasStreamParser(def.stream);
   fs.mkdirSync(path.join(runDir, 'outputs'), { recursive: true });
-  // claude 的事件流留档，出错时（如 API 400）可以看到出错前做了什么；默认过滤思考计数、心跳等无用事件
-  const streamFile = def.stream === 'claude-json' ? path.join(runDir, 'outputs', `${base}.stream.jsonl`) : null;
+  // 支持 JSON 事件流的 CLI 留档 *.stream.jsonl；默认过滤思考计数、心跳等无用事件
+  const streamFile = hasParser ? path.join(runDir, 'outputs', `${base}.stream.jsonl`) : null;
   const rawLog = streamFile ? fs.createWriteStream(streamFile) : null;
   const fullStreamLog = !!cfg.fullStreamLog;
-  const handle = def.stream === 'claude-json'
-    ? claudeStreamHandler(ui, toolId, info.stepId, state)
-    : (stream, text) => ui.event('tool-line', { tool: toolId, stepId: info.stepId, stream, text });
+  const handle = createStreamHandler(def.stream, ui, toolId, info.stepId, state, resumeSess?.cumTokens || null);
   const onLine = rawLog
     ? (stream, line) => {
       if (stream === 'stderr') rawLog.write(JSON.stringify({ aiflow_stderr: line }) + '\n');
@@ -292,15 +278,21 @@ async function callOnce(toolId, prompt, env, info) {
   }).finally(() => rawLog && new Promise((r) => rawLog.end(r)));
   if (env.signal?.aborted) throw new Error('已停止');
   const ms = Date.now() - t0;
-  const out = (def.stream === 'claude-json' ? state.result ?? '' : res.stdout).trim();
+  const out = (hasParser ? state.result ?? '' : res.stdout).trim();
   const outFile = path.join(runDir, 'outputs', `${base}.md`);
   fs.writeFileSync(outFile, out);
   const ok = !res.timedOut && res.code === 0 && !state.isError && !!out;
-  Object.assign(call, { outFile, streamFile, ok, ms, cost: state.cost ?? null, timedOut: res.timedOut }); saveRun(env);
-  ui.event('tool-done', { tool: toolId, stepId: info.stepId, ok, ms, code: res.code, timedOut: res.timedOut, cost: state.cost, outFile });
-  recordStat({ workflow: env.wfName, step: info.stepId, role: info.role, tool: toolId, kind: 'headless', mode: info.mode, round: info.round || 0, ms, ok, code: res.code, timedOut: res.timedOut, outChars: out.length, costUsd: state.cost ?? null });
-  const err = res.timedOut ? '超时' : state.isError ? out : (res.stderr || '').trim() || (res.code !== 0 ? `退出码 ${res.code}` : '');
-  return { out, ok, err };
+  const sessionId = state.sessionId || resumeSess?.id || null;
+  Object.assign(call, { outFile, streamFile, ok, ms, cost: state.cost ?? null, tokens: state.tokens ?? null, sessionId, timedOut: res.timedOut }); saveRun(env);
+  ui.event('tool-done', { tool: toolId, stepId: info.stepId, ok, ms, code: res.code, timedOut: res.timedOut, cost: state.cost ?? null, tokens: state.tokens ?? null, sessionId, resumed: call.resumed, outFile });
+  recordStat({
+    workflow: env.wfName, step: info.stepId, role: info.role, tool: toolId, kind: 'headless', mode: info.mode, round: info.round || 0, ms, ok, code: res.code, timedOut: res.timedOut, outChars: out.length,
+    costUsd: state.cost ?? null,
+    tokensIn: state.tokens?.in ?? null, tokensCacheRead: state.tokens?.cacheRead ?? null, tokensOut: state.tokens?.out ?? null, tokensTotal: state.tokens?.total ?? null,
+    resumed: call.resumed,
+  });
+  const err = res.timedOut ? '超时' : state.isError ? (state.errorText || out || (res.stderr || '').trim()) : (res.stderr || '').trim() || (res.code !== 0 ? `退出码 ${res.code}` : '');
+  return { out, ok, err, sessionId, cumTokens: state.cumTokens || resumeSess?.cumTokens || null };
 }
 
 // 并行子 agent 同时提问时，排队一个一个问你
@@ -321,14 +313,71 @@ function postRules(env, info) {
 }
 
 async function callTool(toolId, basePrompt, env, info) {
+  const def = toolDef(env.cfg, toolId);
+  const resumable = canResume(def);
   const useAsk = !env.quiet && (info.ask ?? env.wf.askUser ?? true);
   const dirs = info.dirs || env.dirs;
-  const prompt = basePrompt + dirsNote(dirs, env) + postRules(env, info) + HEADLESS_RULES + (env.quiet ? QUIET_RULES : useAsk ? ASK_PROTOCOL : '');
+  const suffix = HEADLESS_RULES + (env.quiet ? QUIET_RULES : useAsk ? ASK_PROTOCOL : '');
+  const fullPrompt = basePrompt + dirsNote(dirs, env) + postRules(env, info) + suffix;
+  const stepKey = `step:${info.stepId}:${toolId}`;
+  const groupKey = info.sessionGroup ? `group:${info.sessionGroup}` : null;
+  const cwdId = dirKey(env.cwd);
+  env.sessions ||= {};
+
+  // 初始可续接会话：仅限「显式跨步绑定 session 组」或「同一步被拍板打回重做」；跨阶段默认全新会话
+  const matchSess = (k) => {
+    const s = k && env.sessions[k];
+    return s && s.id && s.tool === toolId && s.cwd === cwdId ? s : null;
+  };
+  let curSess = resumable ? (matchSess(groupKey) || (info.isRedo ? matchSess(stepKey) : null)) : null;
+  const saveSess = (sessionId, cumTokens) => {
+    if (!sessionId) return;
+    curSess = { id: sessionId, tool: toolId, cwd: cwdId, cumTokens: cumTokens || null };
+    env.sessions[stepKey] = curSess;
+    if (groupKey) env.sessions[groupKey] = curSess;
+    saveRun(env);
+  };
+  const dropSess = () => {
+    curSess = null;
+    delete env.sessions[stepKey];
+    if (groupKey) delete env.sessions[groupKey];
+    saveRun(env);
+  };
+
   const qa = [];
-  // 两种自动重跑各一次：输出不合格（带提醒重跑）、自动执行阶段的执行失败
-  let retry = 0, retriedBad = false, retriedFail = false, note = '';
+  // 两种自动重跑各一次：输出不合格（带提醒重跑）、自动执行阶段的执行失败；另加一次续接失败兜底
+  let retry = 0, retriedBad = false, retriedFail = false, resumeFallbackTried = false;
+  let note = '', badReason = '', modeHint = info.isRedo ? 'redo' : 'start';
   for (let round = 0; ; round++) {
-    const { out, ok: ran, err } = await callOnce(toolId, prompt + note + (qa.length ? `\n\n【需求方已回答的问题】\n${qa.join('\n\n')}` : ''), env, { ...info, dirs, round, retry });
+    const useResume = resumable && !!curSess?.id;
+    let sendPrompt;
+    if (!useResume) {
+      sendPrompt = fullPrompt + note + (qa.length ? `\n\n【需求方已回答的问题】\n${qa.join('\n\n')}` : '');
+    } else if (modeHint === 'ask') {
+      sendPrompt = `【需求方已回答的问题】\n${qa[qa.length - 1]}\n\n请基于以上回答继续完成当前任务，输出完整交付物。${suffix}`;
+    } else if (modeHint === 'bad') {
+      sendPrompt = `【注意】你上一次的最终回复不合格（${badReason}）。请直接输出完整的交付物本身。${HEADLESS_RULES}`;
+    } else if (modeHint === 'redo' && info.redoFeedback) {
+      sendPrompt = `需求方对上一版提出了以下修改意见，请在此基础上修订并输出完整结果：\n\n${info.redoFeedback}${postRules(env, info)}${suffix}`;
+    } else {
+      // 跨步显式绑定（如 quick 的 fix 续接 impl）或无修改意见的重做：发送本步自己的提示词
+      sendPrompt = fullPrompt;
+    }
+
+    const { out, ok: ran, err, sessionId, cumTokens } = await callOnce(toolId, sendPrompt, env, {
+      ...info, dirs, round, retry, resumeSession: useResume ? curSess : null,
+    });
+    if (ran && sessionId) saveSess(sessionId, cumTokens);
+
+    // 续接已有会话失败时，自动丢弃坏会话并用完整提示词开新会话重试一次，绝不让流程挂掉
+    if (!ran && useResume && !resumeFallbackTried) {
+      resumeFallbackTried = true;
+      dropSess();
+      env.ui.event('info', { level: 'warn', text: `[${toolId}] 续接会话失败（${(err || '未知错误').slice(0, 160)}），改用新会话重新执行` });
+      env.log.push({ step: info.stepId, tool: toolId, failed: err || '续接会话失败', decision: 'resume-fallback', at: new Date().toISOString() });
+      retry++; round--; continue;
+    }
+
     const asked = useAsk && out.match(/\[\[ASK\]\]([\s\S]*?)(\[\[\/ASK\]\]|$)/);
     // 输出校验：提问不算交付物，不校验
     const bad = ran && !asked ? checkExpect(info.expect, out) : '';
@@ -337,9 +386,11 @@ async function callTool(toolId, basePrompt, env, info) {
       // 子 agent 失败（报错/超时/无输出/输出不合格）不能把它当成结果继续往下传
       const why = bad || (err || out || '无输出').slice(-300);
       env.ui.event('info', { level: 'err', text: `[${toolId}] ${bad ? '输出不合格' : '执行失败'}：${why}` });
+      // 进程异常/超时不保留坏会话，格式不合格则保留会话以便续接纠偏
+      if (!ran) curSess = null;
       if (bad ? !retriedBad : env.quiet && !retriedFail) {
-        if (bad) { retriedBad = true; note = `\n\n【注意】你上一次的最终回复不合格（${bad}）。这次必须在最终回复里输出完整的交付物本身。`; }
-        else retriedFail = true;
+        if (bad) { retriedBad = true; badReason = bad; modeHint = 'bad'; note = `\n\n【注意】你上一次的最终回复不合格（${bad}）。这次必须在最终回复里输出完整的交付物本身。`; }
+        else { retriedFail = true; modeHint = 'start'; }
         env.log.push({ step: info.stepId, tool: toolId, failed: why, decision: 'auto-retry', at: new Date().toISOString() });
         retry++; round--; continue;
       }
@@ -351,11 +402,12 @@ async function callTool(toolId, basePrompt, env, info) {
       env.log.push({ step: info.stepId, tool: toolId, failed: why, decision: a, at: new Date().toISOString() });
       saveRun(env);
       if (a === 'n') throw new Error('已被你终止');
-      if (a === 'r') { retry++; round--; continue; }
+      if (a === 'r') { if (bad) { badReason = bad; modeHint = 'bad'; } else { modeHint = 'start'; } retry++; round--; continue; }
       return out;
     }
     if (!asked) return out;
     const questions = asked[1].trim();
+    modeHint = 'ask';
     if (env.autoApprove || round >= (info.maxAsks ?? 5)) {
       qa.push('需求方让你按自己的推荐方案决定，不要再提问。');
       env.ui.event('info', { level: 'dim', text: `[${toolId}] 有提问，按它的推荐继续` });
@@ -592,7 +644,9 @@ async function runOne(step, ctx, env, depth, inLane = false, siblings = null) {
     if (!(await checkWhen(step, ctx, env))) { env.log.push({ step: step.id, skipped: true }); return; }
   }
   const warn = (t) => ui.event('info', { level: 'warn', text: t });
+  const isRedo = ctx.redoTo === step.id;
   const info = { stepId: step.id, title: step.title || step.id, role: step.role, mode: step.mode || 'read', timeoutMin: step.timeoutMin, ask: step.ask, maxAsks: step.maxAsks, extraArgs: step.args, expect: step.expect,
+    sessionGroup: step.session || null, isRedo, redoFeedback: isRedo ? ctx.feedback : '',
     iter: ctx.iter, iterTag: iterTag(ctx), dirs: uniqDirs([...env.dirs, ...resolveDirs(step.dirs, env.rootCwd, ctx)]) };
 
   if (type === 'agent') {
@@ -607,7 +661,7 @@ async function runOne(step, ctx, env, depth, inLane = false, siblings = null) {
     const refs = step.roles || step.tools;
     const ids = [...new Set(refs.map((r) => resolveTool(r, env.wf, env.cfg, warn)))];
     const prompt = stepPrompt(step, ctx);
-    const settled = await Promise.allSettled(ids.map((id, k) => callTool(id, prompt, env, { ...info, role: refs[k] })));
+    const settled = await Promise.allSettled(ids.map((id, k) => callTool(id, prompt, env, { ...info, role: refs[k], sessionGroup: null })));
     const bad = settled.find((x) => x.status === 'rejected');
     if (bad) throw bad.reason;
     const outs = settled.map((x) => x.value);
@@ -831,7 +885,7 @@ export async function runWorkflow(wf, { task, inputs, cfg, cwd, ui, dryRun = fal
   fs.mkdirSync(runDir, { recursive: true });
   const wfName = wf.name || path.basename(wf.__file || 'wf', '.json');
   const env = { wf, wfName, cfg, cwd, rootCwd: cwd, runDir, dryRun, autoApprove, signal, cli, ui, task, post: { commit: !!post.commit, jira: !!post.jira }, inputs: [], log: [], calls: [], artifacts: [], askQ: { p: Promise.resolve() }, startedAt: new Date().toISOString(), status: 'running',
-    dirs: [], preDirty: new Map(), dirWarned: new Set(), unmet: [], fileTag: '', baselines: [] };
+    dirs: [], preDirty: new Map(), dirWarned: new Set(), unmet: [], fileTag: '', baselines: [], sessions: {} };
   const ctx = plan ? plan.ctx : { task, feedback: '', runDir: relPath(cwd, runDir), steps: {} };
   env.ctx = ctx;
   if (plan) {
@@ -839,7 +893,7 @@ export async function runWorkflow(wf, { task, inputs, cfg, cwd, ui, dryRun = fal
     Object.assign(env, { task: r.task, startedAt: r.startedAt, inputs: r.inputs || [], log: r.log || [], calls: r.calls || [], artifacts: r.artifacts || [],
       dirs: r.dirs || [], unmet: r.unmet || [], preDirty: new Map(Object.entries(r.preDirty || {})),
       // 先沿用原值，续跑在进入步骤前就失败时也不会把它们弄丢
-      next: plan.step.id, baselines: r.baselines || [] });
+      next: plan.step.id, baselines: r.baselines || [], sessions: r.sessions ? structuredClone(r.sessions) : {} });
     // 续跑产生的提示词/输出文件带 .c<第几次续跑>，不覆盖原来的
     env.fileTag = `.c${env.log.filter((l) => l.resumed).length + 1}`;
     env.log.push({ resumed: true, from: plan.step.id, adopted: !!resume.adopt, autoApprove, at: new Date().toISOString() });

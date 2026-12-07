@@ -2,6 +2,7 @@
 import readline from 'node:readline';
 import path from 'node:path';
 import { runInteractive, openInEditor } from './proc.js';
+import { fmtTokens } from './stats.js';
 
 export const c = {
   dim: (s) => `\x1b[2m${s}\x1b[0m`,
@@ -52,12 +53,17 @@ export function createCliUi() {
         }
         case 'tool-start':
           if (d.interactive) console.log(c.bold(c.cyan(`\n▶ 进入 ${d.tool} 交互模式`)) + c.dim('（和直接使用一样；完成后输入 /exit 回到 aiflow）'));
+          if (d.resumed && d.sessionId) console.log(`${tag(d.tool)} ${c.dim(`↩ 续接会话 ${d.sessionId.slice(0, 12)}`)}`);
           console.log(`${tag(d.tool)} ${c.dim(d.cmd)}`); break;
         case 'tool-line': for (const l of d.text.split('\n')) console.log(`${tag(d.tool)} ${d.stream === 'stderr' ? c.dim(l) : l}`); break;
         case 'tool-use': console.log(`${tag(d.tool)} ${c.magenta('🔧 ' + d.name)} ${c.dim(d.detail)}`); break;
         case 'tool-meta': console.log(`${tag(d.tool)} ${c.dim(d.text)}`); break;
-        case 'tool-done':
-          console.log(`${tag(d.tool)} ${d.timedOut ? c.red('超时终止') : d.ok ? c.green('完成') : c.red('失败' + (d.code != null ? ' 退出码 ' + d.code : ''))} ${c.dim((d.ms / 1000).toFixed(0) + 's' + (d.cost ? ` · $${d.cost.toFixed(4)}` : ''))}`); break;
+        case 'tool-done': {
+          const tok = d.tokens?.total ? ` · ${fmtTokens(d.tokens.total)} tok` : '';
+          const sid = d.sessionId ? ` · 会话 ${d.sessionId.slice(0, 8)}` : '';
+          console.log(`${tag(d.tool)} ${d.timedOut ? c.red('超时终止') : d.ok ? c.green('完成') : c.red('失败' + (d.code != null ? ' 退出码 ' + d.code : ''))} ${c.dim((d.ms / 1000).toFixed(0) + 's' + tok + (d.cost ? ` · $${d.cost.toFixed(4)}` : '') + sid)}`);
+          break;
+        }
         case 'artifact': console.log(c.green(`${pad()}📄 产出物「${d.title}」：${path.relative(process.cwd(), d.file)}`)); break;
         case 'done': if (d.unmet) console.log(c.yellow('\n⚠ 有循环到最大轮数仍未满足结束条件，本次运行标记为"完成（未达标）"'));
           console.log(c.green(c.bold(`\n✔ 工作流完成。全部提示词/输出在 ${path.relative(process.cwd(), d.runDir)}，用 aiflow stats 查看工具表现`))); break;
