@@ -3,6 +3,11 @@
   "description": "知人善任 + OMC 三段式：深度访谈出需求规格（你直接对话）→ 共识方案（Claude 出方案/设计稿/接口约定，Gemini 独立方案和体验审查，Claude 架构审查，GPT 对抗审核，最多 3 轮）→ 你拍板（可退回改方案或改需求）→ 自动执行，不再打扰：Claude 用 ralph 写后端、Gemini 写前端（并行）→ Claude 验收 → GPT 审查修复 → 自动检查 → 汇报",
   "askUser": true,
   "autoAfter": "gate-plan",
+  "branch": {
+    "auto": true,
+    "prefix": "feature/",
+    "onUnmet": "local-commit"
+  },
   "roles": {
     "lead": "claude",
     "creative": "agy",
@@ -92,6 +97,7 @@
             "如果本需求不涉及前端界面，在标题下单独写一行：无前端改动。",
             "Gemini 的独立方案只作参考：逐条甄别，采纳真正更好的，文末附\"## 采纳说明\"表格：条目 | 采纳自（Claude / Gemini / 合并）| 没采纳的为什么。",
             "如果下面有上一版方案和审查意见，就在上一版基础上逐条处理【必须修改】，文末附\"## 审查意见处理\"：意见 | 处理（已改 / 不认同及理由）。不要修改任何文件。",
+            "如需建议需求分支名，可在文末单独一行输出：[[BRANCH]]feature/<需求编号或简短描述>[[/BRANCH]]（可选，不写则由 aiflow 自动生成）。",
             "",
             "需求：{{task}}",
             "",

@@ -61,20 +61,23 @@ aiflow run quick --task "..." --dir D:\code\web --dir D:\code\server   # 代码�
   - 等我拍板：到点开始，遇到拍板弹窗 + 系统通知，等你处理。
 - 定时任务需要 aiflow 在运行：桌面版关闭窗口会留在托盘继续执行，可在设置里打开"开机自动启动"。也可以不开界面，在命令行运行 `aiflow scheduler`（全部按无人值守执行）。
 - 同一台电脑上只有一个 aiflow 进程负责调度（锁文件 `~/.aiflow/scheduler.lock`），不会重复执行。aiflow 没开着而错过的执行：10 分钟内补跑，更久的跳过并记录为"错过"。
-- 命令行：`aiflow schedule list`、`aiflow schedule add --name 名称 --task "需求" --workflow quick --cwd 项目 --weekdays 09:00 [--wait] [--commit] [--jira]`、`aiflow schedule rm|enable|disable <id>`。
+- 命令行：`aiflow schedule list`、`aiflow schedule add --name 名称 --task "需求" --workflow quick --cwd 项目 --weekdays 09:00 [--wait] [--branch [名称] | --no-branch] [--commit] [--jira]`、`aiflow schedule rm|enable|disable <id>`。
 
-## 完成后自动提交与回写 Jira
+## 需求分支、完成后自动提交与回写 Jira
 
-工作流状态为“完成”时，可以勾选两项：
+运行任务时可以按需开启需求分支、完成后提交和回写 Jira（`team` / `default` 工作流默认开启需求分支；`quick` 默认不开启以兼容现有修 bug 流程）：
 
-- **完成后自动提交、拉取、推送**（`--commit`）：只提交本次运行改动的文件，按仓库分别处理（代码目录本身不是仓库时，处理它下面有新改动的子仓库）。保护分支（默认 `master,main`）只本地提交，不推送。
+- **自动创建需求分支**（`--branch [名称]` / `--no-branch`）：仓库停在保护分支（默认 `master,main`）时，自动从当前提交派生需求分支（默认 `feature/<编号>-<摘要>`，不丢工作区改动）。单仓库在进入改代码步骤前即切换；多仓库上级目录在结束时仅对**实际有改动**的子仓库按需派生，不给无关仓库建空分支。方案步骤支持输出 `[[BRANCH]]分支名[[/BRANCH]]`，并在拍板弹窗确认/修改。
+- **完成后自动提交、拉取、推送**（`--commit`）：只提交本次运行改动的文件，按仓库分别处理（代码目录本身不是仓库时，处理它下面有新改动的子仓库）。保护分支未建新分支时只本地提交，不推送；循环到上限变成「完成（未达标）」时，支持在需求分支**仅做本地提交**（不推送、不回写 Jira）。
 - **完成后回写 Jira**（`--jira`）：把需求里的 Jira 编号，以及子 agent 在 `[[JIRA]]` 清单里标为“已修复”的编号对应的单子，写入原因分析、影响的服务和备注，并流转状态。需先在“设置 → 完成后自动提交 / 回写 Jira”里填写 Jira 地址、账号和项目前缀（字段 id 和状态名已有默认值）。
+- **记录页一键收尾**：对于已结束、未达标、失败或中途停止的运行记录，可在桌面/网页版「记录」页点击**「建分支 / 提交」**，批量为有未提交改动的仓库统一创建需求分支并选择仅本地提交或推送。
 
 ```powershell
+aiflow run team --task "需求：WUYERE-15670 合同按月递增" --commit
 aiflow run quick --task "WUYE-123 列表分页错误" --commit --jira
 ```
 
-两项也可在运行页、定时任务和继续执行的弹窗里勾选。运行失败、已停止、循环到上限仍未通过，或使用 `--dry-run` 时不执行。详见《aiflow 使用手册》。
+各项也可在运行页、定时任务和继续执行的弹窗里勾选。使用 `--dry-run` 时不执行任何 git 写操作。详见《aiflow 使用手册》。
 
 ## 需求素材、产出物与运行记录
 

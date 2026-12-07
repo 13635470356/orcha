@@ -452,14 +452,32 @@ async function loadFormWorkflows() {
 async function showRoles() {
   const box = $('#run-wf-roles'); box.innerHTML = '';
   if (!$('#run-wf').value) return;
-  const { wf } = await call('wf:load', formCwd() || S.cwd, $('#run-wf').value);
+  const wfFile = $('#run-wf').value;
+  const { wf } = await call('wf:load', formCwd() || S.cwd, wfFile);
   const tools = S.tools || (S.tools = await call('tools:list'));
   for (const [role, tool] of Object.entries(wf.roles || {})) {
     const real = tool === '@main' ? tools.main : tool;
     const ok = tools.tools.find((t) => t.id === real)?.detected;
     box.append(h('span', { class: 'chip' + (ok ? '' : ' err'), title: ok ? '' : `${real} 未安装，会回退到主工具` }, role, ' → ', h('b', {}, real || '?')));
   }
+  if (wf.branch?.auto) box.append(h('span', { class: 'chip acc', title: '该工作流默认启用需求分支' }, '🌿 默认需求分支'));
+  if (S.lastWfFile !== wfFile) {
+    S.lastWfFile = wfFile;
+    $('#run-branch-auto').checked = !!wf.branch?.auto;
+    $('#run-commit-unmet').checked = wf.branch?.onUnmet === 'local-commit' || !!wf.branch?.auto;
+  }
+  syncRunBranchUi();
   updateStartButton();
+}
+function syncRunBranchUi() {
+  const showBranch = $('#run-branch-auto').checked || !!$('#run-branch').value.trim();
+  $('#run-branch-row').hidden = !showBranch;
+  $('#run-commit-unmet-wrap').hidden = !$('#run-commit').checked;
+}
+function formPost() {
+  const branch = $('#run-branch').value.trim();
+  const autoBranch = $('#run-branch-auto').checked || !!branch;
+  return { commit: $('#run-commit').checked, jira: $('#run-jira').checked, autoBranch, ...(branch ? { branch } : {}), commitUnmet: $('#run-commit-unmet').checked };
 }
 function updateStartButton() {
   const cwd = formCwd().toLowerCase().replace(/[\\/]+$/, '');
@@ -476,13 +494,16 @@ $('#run-cwd-pick').addEventListener('click', guard(async () => {
 }));
 $('#run-task').value = localStorage.getItem('aiflow.task') || '';
 $('#run-task').addEventListener('input', () => localStorage.setItem('aiflow.task', $('#run-task').value));
+$('#run-branch-auto').addEventListener('change', syncRunBranchUi);
+$('#run-branch').addEventListener('input', syncRunBranchUi);
+$('#run-commit').addEventListener('change', syncRunBranchUi);
 $('#form-toggle').addEventListener('click', () => { const c = $('#run-form').classList.toggle('collapsed'); $('#form-toggle').textContent = c ? '展开' : '收起'; });
 
 $('#run-start').addEventListener('click', guard(async () => {
   const cwd = formCwd();
   if (!cwd) { $('#run-cwd-pick').click(); return; }
   await call('project:use', cwd);
-  const job = await call('run:start', { cwd, file: $('#run-wf').value, task: $('#run-task').value, inputs: { files: IN.files.map((f) => f.path), links: IN.links, dirs: IN.dirs }, dryRun: $('#run-dry').checked, autoApprove: $('#run-auto').checked, post: { commit: $('#run-commit').checked, jira: $('#run-jira').checked } });
+  const job = await call('run:start', { cwd, file: $('#run-wf').value, task: $('#run-task').value, inputs: { files: IN.files.map((f) => f.path), links: IN.links, dirs: IN.dirs }, dryRun: $('#run-dry').checked, autoApprove: $('#run-auto').checked, post: formPost() });
   onJob(job);
   selectJob(job.id);
   toast(job.status === 'queued' ? `已加入队列：${job.queuedReason}` : '任务已开始');
@@ -490,7 +511,7 @@ $('#run-start').addEventListener('click', guard(async () => {
 $('#run-schedule').addEventListener('click', guard(() => openScheduleEditor({
   cwd: formCwd(), workflow: $('#run-wf').value, task: $('#run-task').value,
   inputs: { files: IN.files.map((f) => f.path), links: [...IN.links], dirs: [...IN.dirs] }, approval: $('#run-auto').checked ? 'auto' : 'wait',
-  post: { commit: $('#run-commit').checked, jira: $('#run-jira').checked },
+  post: formPost(),
 })));
 
 // 任务列表
@@ -513,7 +534,7 @@ function renderJobs() {
     box.append(h('div', { class: 'job' + (SEL === j.id ? ' sel' : ''), onclick: () => selectJob(j.id) },
       h('div', { class: 'l1' }, h('span', { class: 'pj' }, j.project), j.source === 'schedule' ? h('span', { class: 'chip acc', title: j.scheduleName }, '⏰ 定时') : null, h('span', { class: `js ${j.status}${j.unmet ? ' unmet' : ''}` }, jobStatusText(j))),
       h('div', { class: 'tk', title: j.task }, j.task),
-      h('div', { class: 'mt' }, h('span', {}, j.workflowName), j.autoApprove ? h('span', {}, '无人值守') : null, j.post?.commit ? h('span', {}, '自动提交') : null, j.post?.jira ? h('span', {}, '回写Jira') : null, j.queuedReason && j.status === 'queued' ? h('span', {}, j.queuedReason) : null, j.error ? h('span', { style: 'color:var(--err)' }, j.error.slice(0, 60)) : null)));
+      h('div', { class: 'mt' }, h('span', {}, j.workflowName), j.autoApprove ? h('span', {}, '无人值守') : null, (j.post?.branch || j.post?.autoBranch) ? h('span', {}, `🌿 ${j.post.branch || '需求分支'}`) : null, j.post?.commit ? h('span', {}, '自动提交') : null, j.post?.jira ? h('span', {}, '回写Jira') : null, j.queuedReason && j.status === 'queued' ? h('span', {}, j.queuedReason) : null, j.error ? h('span', { style: 'color:var(--err)' }, j.error.slice(0, 60)) : null)));
   }
   const active = list.filter((j) => ['running', 'waiting'].includes(j.status)).length;
   const queued = list.filter((j) => j.status === 'queued').length;
@@ -721,6 +742,7 @@ async function loadSchedules() {
     box.append(h('div', { class: 'card sc' + (x.enabled ? '' : ' off') }, sw,
       h('div', { style: 'min-width:0' },
         h('div', { class: 'nm' }, x.name, h('span', { class: 'chip acc' }, x.whenText), h('span', { class: 'chip' + (x.approval === 'wait' ? ' you' : '') }, x.approval === 'wait' ? '等我拍板' : '无人值守'),
+          (x.post?.branch || x.post?.autoBranch) ? h('span', { class: 'chip' }, `🌿 ${x.post.branch || '需求分支'}`) : null,
           x.post?.commit ? h('span', { class: 'chip' }, '自动提交') : null, x.post?.jira ? h('span', { class: 'chip' }, '回写Jira') : null,
           x.lastStatus ? h('span', { class: `st-badge ${x.lastStatus === 'missed' ? 'stopped' : x.lastStatus}` }, `上次：${schedStatus[x.lastStatus] || x.lastStatus}`) : null),
         h('div', { class: 'ds' }, h('span', {}, `📁 ${x.project}`), h('span', {}, `⇄ ${baseName(x.workflow).replace(/\.json$/, '')}`), h('span', {}, `下次：${x.enabled ? fmtTime(x.nextRun) : '已停用'}`)),
@@ -743,14 +765,36 @@ A.on('sched:changed', () => { if (S.page === 'schedules') loadSchedules(); });
 A.on('sched:log', () => { if (S.page === 'schedules') loadSchedules(); });
 $('#sched-new').addEventListener('click', () => openScheduleEditor({ cwd: S.cwd }));
 
-/** “完成后”两个复选框：返回容器和读取当前值的函数 */
-function makePostBox(post = {}) {
+/** “完成后”分支/提交/回写复选框：返回容器和读取当前值的函数 */
+function makePostBox(post = {}, wfBranch = null) {
+  const autoOn = post.autoBranch !== undefined ? !!post.autoBranch : (Boolean(post.branch) || !!wfBranch?.auto);
+  const autoBranch = h('input', { type: 'checkbox', checked: autoOn });
+  const branchInp = h('input', { type: 'text', value: post.branch || '', class: 'mono', placeholder: '可选：指定需求分支名（留空自动生成 feature/编号-摘要）' });
+  const branchRow = h('div', { style: 'padding-left:22px', hidden: !autoOn && !post.branch }, branchInp);
   const commit = h('input', { type: 'checkbox', checked: !!post.commit });
+  const commitUnmet = h('input', { type: 'checkbox', checked: post.commitUnmet !== undefined ? !!post.commitUnmet : (wfBranch?.onUnmet === 'local-commit' || autoOn) });
+  const unmetWrap = h('label', { class: 'check', style: 'padding-left:22px', hidden: !post.commit }, commitUnmet, ' 未达标（done-unmet）时也在需求分支仅本地提交（不推送）');
   const jira = h('input', { type: 'checkbox', checked: !!post.jira });
+  const sync = () => {
+    branchRow.hidden = !autoBranch.checked && !branchInp.value.trim();
+    unmetWrap.hidden = !commit.checked;
+  };
+  autoBranch.addEventListener('change', sync);
+  branchInp.addEventListener('input', sync);
+  commit.addEventListener('change', sync);
   const box = h('div', { style: 'display:flex;flex-direction:column;gap:8px' },
-    h('label', { class: 'check' }, commit, ' 完成后自动提交、拉取、推送（保护分支只本地提交）'),
+    h('label', { class: 'check' }, autoBranch, ' 自动创建需求分支（停在保护分支时自动派生）'),
+    branchRow,
+    h('label', { class: 'check' }, commit, ' 完成后自动提交、拉取、推送（保护分支未建新分支时只本地提交）'),
+    unmetWrap,
     h('label', { class: 'check' }, jira, ' 完成后回写 Jira（需求里有编号时）'));
-  return { box, get: () => ({ commit: commit.checked, jira: jira.checked }) };
+  return {
+    box,
+    get: () => {
+      const b = branchInp.value.trim();
+      return { commit: commit.checked, jira: jira.checked, autoBranch: autoBranch.checked || !!b, ...(b ? { branch: b } : {}), commitUnmet: commitUnmet.checked };
+    },
+  };
 }
 
 async function openScheduleEditor(x = {}) {
@@ -947,11 +991,13 @@ async function openRun(id) {
   box.append(
     h('div', { class: 'row between' }, h('h2', {}, '运行详情', h('span', { class: `st-badge ${run.status}` }, statusLabel[run.status] || run.status)),
       h('div', { class: 'wf-actions' }, h('button', { class: 'btn', onclick: () => call('os:openPath', run.dir) }, '打开记录目录'),
+        h('button', { class: 'btn', onclick: guard(() => openManualPost(run)) }, '建分支 / 提交'),
         // "运行中"可能是程序被直接关掉后留下的，能否继续由后端判断
         ['failed', 'stopped', 'running'].includes(run.status) ? h('button', { class: 'btn primary', onclick: guard(() => openResume(run)) }, '继续执行') : null,
         h('button', { class: 'btn', onclick: () => { $('#run-task').value = run.task; localStorage.setItem('aiflow.task', run.task); $('#run-cwd').value = S.cwd; go('run'); } }, '用这个需求再跑一次'))),
     h('div', { class: 'kv' }, h('div', {}, '工作流'), h('div', {}, run.workflow), h('div', {}, '开始'), h('div', {}, run.startedAt ? new Date(run.startedAt).toLocaleString() : '-'),
       h('div', {}, '结束'), h('div', {}, run.endedAt ? new Date(run.endedAt).toLocaleString() : '-'),
+      (run.targetBranch || run.postResult?.branch) ? h('div', {}, '需求分支') : null, (run.targetBranch || run.postResult?.branch) ? h('div', { class: 'mono' }, run.targetBranch || run.postResult?.branch) : null,
       tokSummary ? h('div', {}, 'Token') : null, tokSummary ? h('div', { title: tokTitle(runTok) }, tokSummary) : null,
       run.error ? h('div', {}, '错误') : null, run.error ? h('div', { style: 'color:var(--err)' }, run.error) : null),
     h('div', {}, h('div', { class: 'section-t' }, '需求'), h('div', { class: 'md-box', style: 'min-height:0;max-height:180px' }, md(run.task))),
@@ -973,7 +1019,7 @@ async function openResume(run) {
     render();
     return box;
   };
-  const postBox = makePostBox(info.post);
+  const postBox = makePostBox({ ...info.post, branch: info.post?.branch || info.targetBranch || '' }, info.wfBranch);
   const stepName = `第 ${info.index + 1}/${info.total} 步"${info.step.title}"`;
   const adoptBox = info.adopt ? [h('div', { class: 'section-t' }, '失败的这一步'), radios([
     [false, '重新执行这一步', `从${stepName}开始重新执行。`],
@@ -992,6 +1038,57 @@ async function openResume(run) {
         onJob(job); go('run'); selectJob(job.id);
         toast(job.status === 'queued' ? `已加入队列：${job.queuedReason}` : '已继续执行');
       }) }, '继续执行')],
+  });
+}
+/** 记录页一键收尾：为有未提交改动的仓库批量创建/切换需求分支并可选提交推送 */
+async function openManualPost(run) {
+  const cwd = S.cwd;
+  const info = await call('runs:postInfo', cwd, run.id);
+  const st = { mode: 'local', selected: new Set(info.repos.map((r) => r.dir)) };
+  const branchInp = h('input', { type: 'text', value: info.suggestedBranch || '', class: 'mono', placeholder: '例如：feature/WUYERE-15670-按月递增' });
+  const modeBox = h('div', { class: 'radio' });
+  const renderMode = () => {
+    modeBox.innerHTML = '';
+    for (const [k, t, d] of [
+      ['local', '建分支并仅本地提交（推荐）', '对选中仓库创建/切换到目标需求分支并本地提交，不推送，方便你复核后再推。'],
+      ['push', '建分支、提交并推送', '创建/切换到目标需求分支、本地提交后直接推送到远端。'],
+      ['branch-only', '仅切到需求分支（不提交）', '只把选中仓库从当前分支安全切到目标需求分支，改动保留在工作区。'],
+    ]) {
+      modeBox.append(h('label', { class: st.mode === k ? 'on' : '', onclick: () => { st.mode = k; renderMode(); } },
+        h('input', { type: 'radio', name: 'mp-mode', checked: st.mode === k }), h('div', {}, h('b', {}, t), h('small', {}, d))));
+    }
+  };
+  renderMode();
+  const repoBox = info.repos.length
+    ? h('div', { style: 'display:flex;flex-direction:column;gap:8px;max-height:240px;overflow:auto;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--panel-2)' },
+      info.repos.map((r) => {
+        const cb = h('input', { type: 'checkbox', checked: true, onchange: () => { if (cb.checked) st.selected.add(r.dir); else st.selected.delete(r.dir); runBtn.disabled = !st.selected.size; } });
+        return h('label', { class: 'check', style: 'margin:0;align-items:flex-start' }, cb,
+          h('div', { style: 'display:flex;flex-wrap:wrap;gap:6px;align-items:center' },
+            h('b', {}, r.name),
+            h('span', { class: 'chip' + (r.isProtected ? ' err' : '') }, r.branch || '(分离HEAD)', r.isProtected ? ' · 保护分支' : ''),
+            h('span', { class: 'chip ok' }, `${r.filesCount} 个改动文件`),
+            r.skippedCount ? h('span', { class: 'chip' }, `跳过 ${r.skippedCount} 个旧改动`) : null));
+      }))
+    : h('div', { class: 'empty', style: 'padding:16px' }, '当前没有检测到未提交的代码改动（可能已经提交过，或没有关联 git 仓库）。');
+  const runBtn = h('button', { class: 'btn primary', disabled: !info.repos.length, onclick: guard(async () => {
+    runBtn.disabled = true; runBtn.textContent = '执行中…';
+    try {
+      const res = await call('run:post', { cwd, runId: run.id, branch: branchInp.value.trim(), mode: st.mode, dirs: [...st.selected] });
+      m.close();
+      toast(res.failed ? '部分仓库处理失败，请查看成果「提交与 Jira 回写」' : '建分支 / 提交收尾完成', res.failed);
+      await openRun(run.id);
+    } finally { runBtn.disabled = false; runBtn.textContent = '执行收尾'; }
+  }) }, '执行收尾');
+  const m = openModal({
+    title: '建分支 / 提交收尾', wide: true,
+    body: [
+      info.legacyScan ? h('p', { class: 'hint', style: 'color:var(--warn)' }, '这条运行记录缺少运行前快照（旧记录或快照已清理），以下列出当前存在未提交改动的仓库，请确认勾选后再执行。') : null,
+      h('label', { class: 'field' }, h('span', {}, '目标需求分支名'), branchInp, h('small', {}, '停在保护分支或按此处指定名统一创建/切换，同提交派生不丢工作区改动。')),
+      h('div', { class: 'field' }, h('span', {}, '操作方式'), modeBox),
+      h('div', { class: 'field' }, h('span', {}, `涉及仓库（${info.repos.length}）`), repoBox),
+    ],
+    footer: [h('button', { class: 'btn', onclick: () => m.close() }, '取消'), runBtn],
   });
 }
 $('#history-refresh').addEventListener('click', guard(loadHistory));
@@ -1073,10 +1170,15 @@ function showApprove(id, p) {
     if (fbBox.hidden) { fbBox.hidden = false; fb.focus(); if (redo.length > 1) redoBtn.hidden = true; else redoBtn.textContent = '发送意见并重做'; return; }
     sendBtns[0].click();
   } }, '提意见重做') : null;
-  const approveBtn = h('button', { class: 'btn you', onclick: () => respond(id, edited ? { decision: 'e', content: ta.value } : { decision: 'y' }) }, '通过');
+  const brInp = p.branch ? h('input', { type: 'text', value: p.branch, class: 'mono grow', placeholder: '留空按默认生成' }) : null;
+  const brBox = brInp ? h('div', { class: 'row', style: 'gap:8px;align-items:center;padding:8px 12px;background:var(--panel-2);border:1px solid var(--line);border-radius:8px' },
+    h('span', { style: 'font-size:12.5px;color:var(--text-2);font-weight:600;white-space:nowrap' }, '🌿 需求分支'),
+    brInp,
+    h('small', { style: 'color:var(--text-3);white-space:nowrap' }, '通过后自动创建/切换')) : null;
+  const approveBtn = h('button', { class: 'btn you', onclick: () => respond(id, { ...(edited ? { decision: 'e', content: ta.value } : { decision: 'y' }), ...(brInp ? { branch: brInp.value.trim() } : {}) }) }, '通过');
   return openModal({
     title: `拍板：${p.title}`, icon: youIcon('✋'), wide: true, closable: false,
-    body: [h('div', { class: 'row between' }, h('p', { class: 'hint' }, editable ? '可以直接通过、在"编辑"里改完再通过，或者提意见让 AI 重做。' : '可以直接通过，或者提意见并选择退回到哪一步重做。'), seg), viewBox, ta, fbBox],
+    body: [h('div', { class: 'row between' }, h('p', { class: 'hint' }, editable ? '可以直接通过、在"编辑"里改完再通过，或者提意见让 AI 重做。' : '可以直接通过，或者提意见并选择退回到哪一步重做。'), seg), viewBox, ta, brBox, fbBox],
     footer: [h('div', { class: 'left' }, h('button', { class: 'btn danger', onclick: async () => { const ok = await dialog({ title: '终止整个工作流？', buttons: [{ label: '取消', value: false }, { label: '终止', value: true, cls: 'primary' }] }); if (ok) respond(id, { decision: 'n' }); } }, '终止')), redoBtn, approveBtn],
   });
 }

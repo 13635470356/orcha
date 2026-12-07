@@ -89,7 +89,12 @@
               <div class="opts">
                 <label class="check"><input type="checkbox" id="run-dry"> 只预览每步的调用命令（不执行）</label>
                 <label class="check"><input type="checkbox" id="run-auto"> 无人值守（自动通过拍板，跳过需要对话的步骤）</label>
-                <label class="check"><input type="checkbox" id="run-commit"> 完成后自动提交、拉取、推送（保护分支只本地提交）</label>
+                <label class="check"><input type="checkbox" id="run-branch-auto"> 自动创建需求分支（停在保护分支时自动派生，默认 feature/编号-摘要）</label>
+                <div class="row" id="run-branch-row" hidden style="gap:8px;align-items:center;padding-left:22px">
+                  <input type="text" id="run-branch" class="grow mono" placeholder="可选：指定分支名，如 feature/WUYERE-15670-按月递增（留空自动生成）">
+                </div>
+                <label class="check"><input type="checkbox" id="run-commit"> 完成后自动提交、拉取、推送（保护分支未建新分支时只本地提交）</label>
+                <label class="check" id="run-commit-unmet-wrap" hidden style="padding-left:22px"><input type="checkbox" id="run-commit-unmet" checked> 循环未达标（done-unmet）时也在需求分支仅做本地提交（不推送、不回写 Jira）</label>
                 <label class="check"><input type="checkbox" id="run-jira"> 完成后回写 Jira（需求里有编号时：原因分析/影响的服务/备注，状态改为已解决，推送成功后改为开发联测）</label>
               </div>
               <div class="btns">

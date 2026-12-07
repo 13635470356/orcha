@@ -35,9 +35,13 @@ export class JobManager {
     const cfg = loadConfig();
     if (!cfg.main) throw new Error('还没有主工具，请先检测工具并设置');
     const wf = loadWorkflow(cwd, workflow); // 先校验工作流存在
+    const cleanPost = { commit: !!post?.commit, jira: !!post?.jira };
+    if (post?.autoBranch !== undefined) cleanPost.autoBranch = !!post.autoBranch;
+    if (typeof post?.branch === 'string' && post.branch.trim()) cleanPost.branch = post.branch.trim();
+    if (post?.commitUnmet !== undefined) cleanPost.commitUnmet = !!post.commitUnmet;
     const job = {
       id: crypto.randomBytes(4).toString('hex'), cwd, workflow: wf.__file, workflowName: wf.name || path.basename(wf.__file, '.json'),
-      task, inputs, dryRun, autoApprove, post: { commit: !!post?.commit, jira: !!post?.jira }, source, scheduleId, scheduleName, resume,
+      task, inputs, dryRun, autoApprove, post: cleanPost, source, scheduleId, scheduleName, resume,
       status: 'queued', createdAt: new Date().toISOString(), queuedReason: '',
     };
     this.jobs.set(job.id, job);

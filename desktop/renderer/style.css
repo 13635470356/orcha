@@ -237,6 +237,8 @@ textarea { resize: vertical; line-height: 1.5; }
 .wf-detail > .row.between > div:first-child { flex: 1; min-width: 0; }
 .wf-actions { flex: none; max-width: 52%; justify-content: flex-end; }
 .run-form .btns { margin-left: auto; }
+.run-form .opts { display: flex; flex-direction: column; gap: 6px; flex: 1; min-width: 0; }
+.run-form .row.between { align-items: flex-end; gap: 16px; }
 
 /* 需求素材 */
 .dropzone { border: 1.5px dashed var(--line); border-radius: 10px; padding: 10px; display: flex; flex-direction: column; gap: 8px; transition: border-color .15s, background .15s; }

@@ -25,7 +25,7 @@ import { toolDef, HOME_DIR } from './config.js';
 import { runStreaming, gitChanged } from './proc.js';
 import * as G from './git.js';
 import { prepareInputs, hasAutoLinks } from './inputs.js';
-import { checkPostOptions, runPostActions } from './postrun.js';
+import { checkPostOptions, runPostActions, resolveBranchPlan, shouldCommitOnUnmet, prepareBranchesForBaselines } from './postrun.js';
 import { createStreamHandler, hasStreamParser, isNoisyStreamEvent } from './stream.js';
 
 export { isNoisyStreamEvent };
@@ -161,7 +161,9 @@ function saveRun(env) {
       startedAt: env.startedAt, endedAt: env.endedAt, status: env.status, error: env.error,
       calls: env.calls, artifacts: env.artifacts, log: env.log,
       // 以下供"继续执行"恢复现场：下一个要跑的顶层步骤、步骤结果、运行前快照、运行前已有的改动
-      autoApprove: env.autoApprove, post: env.post, postResult: env.postResult, next: env.next, ctx: env.ctx, baselines: env.baselines, pid: process.pid,
+      autoApprove: env.autoApprove, post: env.post, postResult: env.postResult,
+      targetBranch: env.targetBranch || undefined, branchOverride: env.branchOverride || undefined, branchPrepared: env.branchPrepared || undefined,
+      next: env.next, ctx: env.ctx, baselines: env.baselines, pid: process.pid,
       sessions: env.sessions && Object.keys(env.sessions).length ? env.sessions : undefined,
       preDirty: env.preDirty.size ? Object.fromEntries(env.preDirty) : undefined,
     }, null, 2));
@@ -298,11 +300,14 @@ async function callOnce(toolId, prompt, env, info) {
 // 并行子 agent 同时提问时，排队一个一个问你
 function withLock(env, fn) { const r = env.askQ.p.then(fn); env.askQ.p = r.catch(() => {}); return r; }
 
-/** 勾选了完成后提交 / 回写 Jira 时，告诉改代码的子 agent：别自己做，并用 [[JIRA]] 清单交代处理了哪些单子（postrun.js 读取） */
+/** 勾选了需求分支 / 完成后提交 / 回写 Jira 时，告诉改代码的子 agent：别自己做，并用 [[JIRA]] 清单交代处理了哪些单子（postrun.js 读取） */
 function postRules(env, info) {
   const { commit, jira } = env.post || {};
-  if (env.dryRun || info.mode !== 'edit' || info.stepId === '_post' || !(commit || jira)) return '';
-  const lines = ['', '', '---', '【完成后的收尾】工作流结束后会自动' + [commit && '提交并推送本次改动', jira && '回写 Jira 并流转状态'].filter(Boolean).join('、') + '：'];
+  const bp = resolveBranchPlan(env);
+  if (env.dryRun || info.mode !== 'edit' || info.stepId === '_post' || !(commit || jira || bp.enabled)) return '';
+  const actions = [bp.enabled && '管理需求分支', commit && '提交并推送本次改动', jira && '回写 Jira 并流转状态'].filter(Boolean).join('、');
+  const lines = ['', '', '---', `【完成后的收尾】工作流由 aiflow 统一${actions}：`];
+  if (bp.enabled) lines.push(`- 不要自己切换或新建 git 分支（aiflow 会统一管理需求分支${bp.branch ? `：${bp.branch}` : ''}）；`);
   if (commit) lines.push('- 不要自己 git commit / push；');
   if (jira) lines.push(
     '- 不要自己回写或流转 Jira；',
@@ -634,6 +639,35 @@ function findStep(steps, id) {
   return null;
 }
 
+/** 判断步骤本身（或并行子步骤）是否会修改代码 */
+function stepEditsCode(step) {
+  if (step.mode === 'edit') return true;
+  return step.type === 'parallel' && Array.isArray(step.steps) && step.steps.some((s) => s.mode === 'edit');
+}
+
+/** 首次进入改代码步骤前：锁定需求分支名，并为非惰性仓库提前切分支，避免中途中断污染主干 */
+function ensureBranchesBeforeEdit(env) {
+  if (env.branchPrepared) return;
+  const plan = resolveBranchPlan(env);
+  if (!plan.enabled) return;
+  env.branchPrepared = true;
+  env.targetBranch = plan.branch;
+  if (env.dryRun) {
+    env.ui.event('info', { level: 'info', text: `[dry-run] 计划需求分支：${plan.branch}` });
+    saveRun(env);
+    return;
+  }
+  const res = prepareBranchesForBaselines(env, { onlyNonLazy: true });
+  for (const r of res) {
+    if (r.error) env.ui.event('info', { level: 'warn', text: `[分支] ${r.repo}：${r.error}` });
+    else if (r.switched) env.ui.event('info', { level: 'ok', text: `[分支] ${r.repo}：${r.fromBranch} → ${r.branch}（已${r.created ? '创建并切换' : '切换'}）` });
+    else if (r.keptNonProtected) env.ui.event('info', { level: 'info', text: `[分支] ${r.repo} 已在非保护分支 ${r.branch}，保持不变` });
+  }
+  const lazyCount = (env.baselines || []).filter((b) => b.lazy).length;
+  if (lazyCount) env.ui.event('info', { level: 'info', text: `[分支] 已确定需求分支 ${plan.branch}；代码目录下 ${lazyCount} 个子仓库将在结束时仅对有改动的仓库按需派生` });
+  saveRun(env);
+}
+
 /** 执行单个步骤。返回 { jump } 表示跳回到同层某一步（拍板时选择重做） */
 async function runOne(step, ctx, env, depth, inLane = false, siblings = null) {
   const { ui } = env;
@@ -642,6 +676,7 @@ async function runOne(step, ctx, env, depth, inLane = false, siblings = null) {
   if (!inLane) {
     ui.event('step', { stepId: step.id, title: step.title || step.id, type, depth, iter: ctx.iter });
     if (!(await checkWhen(step, ctx, env))) { env.log.push({ step: step.id, skipped: true }); return; }
+    if (stepEditsCode(step)) ensureBranchesBeforeEdit(env);
   }
   const warn = (t) => ui.event('info', { level: 'warn', text: t });
   const isRedo = ctx.redoTo === step.id;
@@ -684,8 +719,14 @@ async function runOne(step, ctx, env, depth, inLane = false, siblings = null) {
     fs.writeFileSync(file, content);
     // 退回点：redo 列表（可多选一）；没写时退回到被审步骤
     const redo = step.redo || (multi ? [] : [{ to: one, label: '重做' }]);
+    const bp = !env.branchPrepared ? resolveBranchPlan(env) : null;
+    const suggestedBranch = bp?.enabled ? bp.branch : '';
     const res = unattended(env) ? { decision: 'y' }
-      : await ui.approve({ stepId: step.id, title: step.title || step.id, review: one, content, file, editable: !multi, redo: redo.map(({ to, label }) => ({ to, label })) });
+      : await ui.approve({
+        stepId: step.id, title: step.title || step.id, review: one, content, file, editable: !multi,
+        redo: redo.map(({ to, label }) => ({ to, label })),
+        ...(suggestedBranch ? { branch: suggestedBranch } : {}),
+      });
     if (res.decision === 'n') { done('failed'); throw new Error('已被你终止'); }
     if (res.decision === 'e' && !multi) {
       const edited = res.content ?? fs.readFileSync(file, 'utf8');
@@ -706,9 +747,18 @@ async function runOne(step, ctx, env, depth, inLane = false, siblings = null) {
       done('redo');
       return { jump: back };
     }
+    if (suggestedBranch && typeof res.branch === 'string') {
+      const chosen = res.branch.trim();
+      if (chosen && chosen !== suggestedBranch) {
+        env.branchOverride = chosen;
+        env.post.branch = chosen;
+        env.targetBranch = chosen;
+        ui.event('info', { level: 'info', text: `需求分支已确认为：${chosen}` });
+      }
+    }
     ctx.feedback = '';
     ctx.redoTo = '';
-    env.log.push({ step: step.id, decision: res.decision === 'e' ? 'edited' : 'approved', at: new Date().toISOString() });
+    env.log.push({ step: step.id, decision: res.decision === 'e' ? 'edited' : 'approved', ...(env.branchOverride ? { branch: env.branchOverride } : {}), at: new Date().toISOString() });
     saveRun(env);
   } else if (type === 'write') {
     const dest = path.resolve(env.cwd, render(step.to, ctx));
@@ -814,21 +864,22 @@ export function planResume(runDir, wf) {
 }
 
 /** 完成后的收尾动作：失败只记录和提示，不改变工作流的完成状态 */
-async function runPost(env) {
-  env.ui.event('step', { stepId: '_post', title: '提交 / 回写 Jira', type: 'post', depth: 0 });
+async function runPost(env, postOpts = {}) {
+  const title = postOpts.branchOnly ? '创建需求分支' : (resolveBranchPlan(env).enabled ? '分支 / 提交 / 回写 Jira' : '提交 / 回写 Jira');
+  env.ui.event('step', { stepId: '_post', title, type: 'post', depth: 0 });
   // 起草用工作流 roles.main（没有则主工具）；每个编号单独的提示词/输出文件，互不覆盖
   const tool = resolveTool('main', env.wf, env.cfg);
   const draft = (prompt, key) => callTool(tool, prompt, env, { stepId: '_post', title: `起草 Jira 回写 ${key}`, mode: 'read', ask: false, role: 'main', iterTag: `.${key}` });
   let failed = false;
   try {
-    env.postResult = await runPostActions(env, draft);
+    env.postResult = await runPostActions(env, draft, postOpts);
     addArtifact(env, { title: '提交与 Jira 回写', file: path.join(env.runDir, 'post.md'), stepId: '_post' });
     failed = env.postResult.incomplete || [...env.postResult.commit, ...env.postResult.jira].some((r) => r.error);
   } catch (e) {
     if (env.signal?.aborted) throw e;
     failed = true;
     env.postResult = { error: e.message };
-    env.ui.event('info', { level: 'err', text: `提交 / 回写 Jira 出错：${e.message}` });
+    env.ui.event('info', { level: 'err', text: `${title}出错：${e.message}` });
   }
   env.ui.event('step-done', { stepId: '_post', status: failed ? 'failed' : 'done' });
   saveRun(env);
@@ -848,7 +899,7 @@ function takeBaselines(env, wf, ctx, { recordDirty = true, partial = false } = {
     return name;
   };
   const cwdRoot = repoRoot(cwd);
-  if (cwdRoot) { G.ensureExcluded(cwd); seen.add(dirKey(cwdRoot)); baselines.push({ dir: cwd, name: '', base: G.snapshot(cwd, 'aiflow: 运行前'), partial }); }
+  if (cwdRoot) { G.ensureExcluded(cwd); seen.add(dirKey(cwdRoot)); baselines.push({ dir: cwd, name: '', base: G.snapshot(cwd, 'aiflow: 运行前'), branch: G.getCurrentBranch(cwd), partial }); }
   for (const d of allDirs) {
     const root = repoRoot(d);
     if (!root) {
@@ -866,16 +917,24 @@ function takeBaselines(env, wf, ctx, { recordDirty = true, partial = false } = {
     if (recordDirty) env.preDirty.set(dirKey(d), G.git(d, ['status', '--porcelain', '--', '.']).out.split('\n').filter(Boolean));
     if (seen.has(dirKey(root))) continue;   // 同一个仓库只拍一次快照
     seen.add(dirKey(root));
-    baselines.push({ dir: root, name: uniqName(root), base: G.snapshot(root, 'aiflow: 运行前'), partial });
+    baselines.push({ dir: root, name: uniqName(root), base: G.snapshot(root, 'aiflow: 运行前'), branch: G.getCurrentBranch(root), partial });
   }
   return baselines;
+}
+
+function normalizePost(post = {}) {
+  const out = { commit: !!post?.commit, jira: !!post?.jira };
+  if (post?.autoBranch !== undefined) out.autoBranch = !!post.autoBranch;
+  if (typeof post?.branch === 'string' && post.branch.trim()) out.branch = post.branch.trim();
+  if (post?.commitUnmet !== undefined) out.commitUnmet = !!post.commitUnmet;
+  return out;
 }
 
 /**
  * 运行工作流。返回 { ok, runDir, error? }
  * inputs: { files: [路径], links: [网址] } 需求素材，会整理到 runDir/inputs 并附在需求后面
  * resume: { runId, adopt } 继续执行一条失败/停止的运行记录（写回原记录目录）；adopt 表示采用失败步骤已有的输出，从下一步继续
- * post: { commit, jira } 完成后自动提交/拉取/推送、回写 Jira（见 postrun.js），只在状态为 done 时执行
+ * post: { commit, jira, autoBranch?, branch?, commitUnmet? } 需求分支与完成后自动提交/拉取/推送、回写 Jira（见 postrun.js）
  */
 export async function runWorkflow(wf, { task, inputs, cfg, cwd, ui, dryRun = false, autoApprove = false, signal, cli = false, resume = null, post = {} }) {
   if (!cfg.main) throw new Error('还没设置主工具');
@@ -884,8 +943,8 @@ export async function runWorkflow(wf, { task, inputs, cfg, cwd, ui, dryRun = fal
   const plan = resume ? planResume(runDir, wf) : null;
   fs.mkdirSync(runDir, { recursive: true });
   const wfName = wf.name || path.basename(wf.__file || 'wf', '.json');
-  const env = { wf, wfName, cfg, cwd, rootCwd: cwd, runDir, dryRun, autoApprove, signal, cli, ui, task, post: { commit: !!post.commit, jira: !!post.jira }, inputs: [], log: [], calls: [], artifacts: [], askQ: { p: Promise.resolve() }, startedAt: new Date().toISOString(), status: 'running',
-    dirs: [], preDirty: new Map(), dirWarned: new Set(), unmet: [], fileTag: '', baselines: [], sessions: {} };
+  const env = { wf, wfName, cfg, cwd, rootCwd: cwd, runDir, dryRun, autoApprove, signal, cli, ui, task, post: normalizePost(post), inputs: [], log: [], calls: [], artifacts: [], askQ: { p: Promise.resolve() }, startedAt: new Date().toISOString(), status: 'running',
+    dirs: [], preDirty: new Map(), dirWarned: new Set(), unmet: [], fileTag: '', baselines: [], sessions: {}, targetBranch: '', branchOverride: '', branchPrepared: false };
   const ctx = plan ? plan.ctx : { task, feedback: '', runDir: relPath(cwd, runDir), steps: {} };
   env.ctx = ctx;
   if (plan) {
@@ -893,7 +952,18 @@ export async function runWorkflow(wf, { task, inputs, cfg, cwd, ui, dryRun = fal
     Object.assign(env, { task: r.task, startedAt: r.startedAt, inputs: r.inputs || [], log: r.log || [], calls: r.calls || [], artifacts: r.artifacts || [],
       dirs: r.dirs || [], unmet: r.unmet || [], preDirty: new Map(Object.entries(r.preDirty || {})),
       // 先沿用原值，续跑在进入步骤前就失败时也不会把它们弄丢
-      next: plan.step.id, baselines: r.baselines || [], sessions: r.sessions ? structuredClone(r.sessions) : {} });
+      next: plan.step.id, baselines: r.baselines || [], sessions: r.sessions ? structuredClone(r.sessions) : {},
+      targetBranch: r.targetBranch || '', branchOverride: r.branchOverride || '', branchPrepared: !!r.branchPrepared });
+    if (env.post.autoBranch === false && !env.post.branch) {
+      env.branchOverride = '';
+      env.targetBranch = '';
+      env.branchPrepared = false;
+    } else if (env.post.branch && env.post.branch !== env.targetBranch) {
+      env.branchOverride = env.post.branch;
+      env.branchPrepared = false;
+    } else if (!env.post.branch && env.targetBranch && !env.branchOverride) {
+      env.branchOverride = env.targetBranch;
+    }
     // 续跑产生的提示词/输出文件带 .c<第几次续跑>，不覆盖原来的
     env.fileTag = `.c${env.log.filter((l) => l.resumed).length + 1}`;
     env.log.push({ resumed: true, from: plan.step.id, adopted: !!resume.adopt, autoApprove, at: new Date().toISOString() });
@@ -912,7 +982,11 @@ export async function runWorkflow(wf, { task, inputs, cfg, cwd, ui, dryRun = fal
         env.baselines = takeBaselines(env, wf, ctx, { recordDirty: false, partial: true });
         ui.event('info', { level: 'warn', text: '这条记录没有保存运行前快照，代码变更只记录继续执行这部分，另存为 changes*.resumed.diff' });
       } else {
-        env.baselines = old.map((b) => (alive(b) ? b : { ...b, base: G.snapshot(b.dir, 'aiflow: 运行前'), partial: true }));
+        env.baselines = old.map((b) => {
+          const item = alive(b) ? { ...b } : { ...b, base: G.snapshot(b.dir, 'aiflow: 运行前'), partial: true };
+          if (item.lazy && !item.base) delete item.unchanged;
+          return item;
+        });
         for (const b of env.baselines.filter((x) => x.partial)) ui.event('info', { level: 'warn', text: `${b.dir} 的运行前快照已不存在，代码变更只记录继续执行这部分` });
       }
       ui.event('info', { level: 'info', text: `从第 ${plan.index + 1} 步"${plan.step.title}"继续执行（共 ${wf.steps.length} 步）` });
@@ -943,8 +1017,23 @@ export async function runWorkflow(wf, { task, inputs, cfg, cwd, ui, dryRun = fal
     }
     await runSteps(wf.steps, ctx, env, 0, start);
     env.status = env.unmet.length ? 'done-unmet' : 'done';
-    if (env.status === 'done' && !dryRun && (env.post.commit || env.post.jira)) await runPost(env);
-    else if (env.status === 'done-unmet' && !dryRun && (env.post.commit || env.post.jira)) ui.event('info', { level: 'warn', text: '没有达到结束条件，不自动提交、不回写 Jira' });
+    const bpEnd = resolveBranchPlan(env);
+    if (!dryRun) {
+      if (env.status === 'done' && (bpEnd.enabled || env.post.commit || env.post.jira)) {
+        await runPost(env);
+      } else if (env.status === 'done-unmet') {
+        if (shouldCommitOnUnmet(env)) {
+          const unmetNote = bpEnd.enabled
+            ? '没有达到结束条件，已在需求分支仅做本地提交（不推送、不回写 Jira）'
+            : '没有达到结束条件，仅做本地提交（不推送、不回写 Jira）';
+          await runPost(env, { localOnly: true, skipJira: true, unmetNote });
+        } else if (bpEnd.enabled) {
+          await runPost(env, { branchOnly: true, skipJira: true, unmetNote: '没有达到结束条件，已将有改动的仓库切至需求分支（未提交、不推送、不回写 Jira）' });
+        } else if (env.post.commit || env.post.jira) {
+          ui.event('info', { level: 'warn', text: '没有达到结束条件，不自动提交、不回写 Jira' });
+        }
+      }
+    }
     ui.event('done',{ runDir, unmet: env.unmet.length > 0 });
     return { ok: true, runDir, unmet: env.unmet.length > 0 };
   } catch (e) {

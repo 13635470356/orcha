@@ -16,6 +16,7 @@ import crypto from 'node:crypto';
 import { JobManager } from '../src/jobs.js';
 import * as S from '../src/schedule.js';
 import { JIRA_DEFAULTS } from '../src/jira.js';
+import { inspectRunPost, executeManualPost } from '../src/postrun.js';
 
 export function createApi({ send, platform = {}, scheduler = true, owner = 'desktop' }) {
   const pending = new Map(); // 请求 id → { resolve, reject, jobId }
@@ -195,7 +196,18 @@ export function createApi({ send, platform = {}, scheduler = true, owner = 'desk
       // 旧记录没存拍板方式：如果是定时任务跑出来的，按定时任务的设置
       const sched = scheduleOfRun(dir);
       const autoApprove = p.run.autoApprove ?? (sched ? sched.approval !== 'wait' : false);
-      return { step: p.step, index: p.index, total: wf.steps.length, adopt: p.adopt, autoApprove, post: p.run.post || sched?.post || {} };
+      return { step: p.step, index: p.index, total: wf.steps.length, adopt: p.adopt, autoApprove, post: p.run.post || sched?.post || {}, wfBranch: wf.branch || null, targetBranch: p.run.targetBranch || '' };
+    },
+    'runs:postInfo': (cwd, id) => {
+      const dir = path.join(cwd, '.aiflow', 'runs', path.basename(id));
+      return inspectRunPost(dir, loadConfig());
+    },
+    'run:post': async ({ cwd, runId, branch, mode, dirs }) => {
+      const dir = path.join(cwd, '.aiflow', 'runs', path.basename(runId));
+      if (jobs.list().some((j) => ['queued', 'running', 'waiting'].includes(j.status) && j.runDir && samePath(j.runDir, dir))) {
+        throw new Error('这条记录正在运行中，请等它结束后再操作');
+      }
+      return executeManualPost(dir, { cfg: loadConfig(), branch, mode, selectedDirs: dirs });
     },
     'os:pickFolder': async () => (platform.pickFolder ? platform.pickFolder() : { unsupported: true }),
     'os:openPath': async (p) => { await platform.openPath?.(p); return true; },

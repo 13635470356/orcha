@@ -70,21 +70,30 @@ export function createCliUi() {
         case 'error': console.error(c.red(`\n✘ ${d.message}`)); break;
       }
     },
-    async approve({ content, file, editable = true, redo = [] }) {
+    async approve({ content, file, editable = true, redo = [], branch = '' }) {
       console.log(`\n${content || '(无内容)'}\n`);
       console.log(c.yellow(`内容已保存：${path.relative(process.cwd(), file)}`));
-      const keys = ['y', ...(editable ? ['e'] : []), ...(redo.length ? ['r'] : []), 'n'];
-      const label = ['[y]通过', editable && '[e]手动编辑后通过', redo.length && '[r]提意见让AI重做', '[n]终止'].filter(Boolean).join(' / ');
-      const d = await pick(c.bold(`拍板？ ${label} > `), keys);
-      if (d === 'e') { inputPause(); openInEditor(file); return { decision: 'e' }; }
-      if (d === 'r') {
-        // 有多个退回点时先选退回到哪里
-        const to = redo.length > 1
-          ? redo[Number(await pick(c.bold(`退回到哪里？ ${redo.map((x, k) => `[${k + 1}]${x.label}`).join(' / ')} > `), redo.map((_, k) => String(k + 1)))) - 1].to
-          : redo[0].to;
-        return { decision: 'r', to, feedback: await ask('你的修改意见：') };
+      let curBranch = branch;
+      for (;;) {
+        if (curBranch) console.log(c.cyan(`需求分支：${curBranch}`));
+        const keys = ['y', ...(editable ? ['e'] : []), ...(redo.length ? ['r'] : []), ...(branch ? ['b'] : []), 'n'];
+        const label = ['[y]通过', editable && '[e]手动编辑后通过', redo.length && '[r]提意见让AI重做', branch && '[b]修改分支名', '[n]终止'].filter(Boolean).join(' / ');
+        const d = await pick(c.bold(`拍板？ ${label} > `), keys);
+        if (d === 'b') {
+          const next = (await ask(`新分支名（留空保持 ${curBranch}）> `)).trim();
+          if (next) curBranch = next;
+          continue;
+        }
+        if (d === 'e') { inputPause(); openInEditor(file); return { decision: 'e', ...(curBranch ? { branch: curBranch } : {}) }; }
+        if (d === 'r') {
+          // 有多个退回点时先选退回到哪里
+          const to = redo.length > 1
+            ? redo[Number(await pick(c.bold(`退回到哪里？ ${redo.map((x, k) => `[${k + 1}]${x.label}`).join(' / ')} > `), redo.map((_, k) => String(k + 1)))) - 1].to
+            : redo[0].to;
+          return { decision: 'r', to, feedback: await ask('你的修改意见：') };
+        }
+        return { decision: d, ...(curBranch ? { branch: curBranch } : {}) };
       }
-      return { decision: d };
     },
     async answer({ tool, stepId, questions }) {
       console.log(c.yellow(`\n${tag(tool)} 需要你拍板（${stepId}）：`) + `\n${questions}\n`);
