@@ -2,7 +2,7 @@
 chcp 65001 >nul
 setlocal
 cd /d "%~dp0"
-title aiflow - 构建桌面版
+title orcha - 构建桌面版
 
 where node >nul 2>nul
 if errorlevel 1 (
@@ -37,7 +37,7 @@ if errorlevel 1 (
 
 echo.
 echo 完成！安装包在 release 文件夹：
-echo   aiflow-*-x64-nsis.exe      安装版（推荐，会创建桌面快捷方式）
-echo   aiflow-*-x64-portable.exe  便携版（双击即用，不安装）
+echo   orcha-*-x64-nsis.exe      安装版（推荐，会创建桌面快捷方式）
+echo   orcha-*-x64-portable.exe  便携版（双击即用，不安装）
 start "" "%~dp0release"
 pause

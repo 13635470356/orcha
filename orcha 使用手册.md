@@ -1,17 +1,17 @@
-# aiflow 使用手册
+# orcha 使用手册
 
 Nov 23, 2026 · @Morgan Lee
 
 ## 核心概念：主控 + 子 agent
 
-aiflow 是主控 agent，负责按工作流调度；它调用的每个 AI CLI（claude、agy、codex……）都是一个子 agent。子 agent 是真实的 CLI 进程，在你的项目目录里运行，所以会加载它自己的 skill、插件、MCP 和规则文件。
+orcha 是主控 agent，负责按工作流调度；它调用的每个 AI CLI（claude、agy、codex……）都是一个子 agent。子 agent 是真实的 CLI 进程，在你的项目目录里运行，所以会加载它自己的 skill、插件、MCP 和规则文件。
 
 子 agent 有两种运行方式：
 
 | 方式 | 步骤类型 | 你看到什么 | 怎么拍板 |
 | --- | --- | --- | --- |
-| 前台（交互） | `interactive` | 完整 TUI，和直接运行 `claude` / `agy` 一模一样，斜杠命令、skill、提问都可用 | 直接在 TUI 里和它对话；完成后输入 `/exit` 回到 aiflow |
-| 后台（自动） | `agent` / `parallel` | 实时输出；Claude 还会显示它调用的工具、Skill、费用 | 它拿不准时输出 `[[ASK]]` 问题，aiflow 停下来问你，你的回答再交还给它 |
+| 前台（交互） | `interactive` | 完整 TUI，和直接运行 `claude` / `agy` 一模一样，斜杠命令、skill、提问都可用 | 直接在 TUI 里和它对话；完成后输入 `/exit` 回到 orcha |
+| 后台（自动） | `agent` / `parallel` | 实时输出；Claude 还会显示它调用的工具、Skill、费用 | 它拿不准时输出 `[[ASK]]` 问题，orcha 停下来问你，你的回答再交还给它 |
 
 此外还有主控自己的拍板点（`approve` 步骤）：方案、审核结论等关键产出都要你通过、手改或提意见重做。
 
@@ -19,30 +19,30 @@ aiflow 是主控 agent，负责按工作流调度；它调用的每个 AI CLI（
 
 ## Windows 11 安装与首次使用
 
-前提：Node.js 18 或更新版本；各 AI CLI 已安装，并且在交互模式下登录过一次。aiflow 使用它们缓存的凭据。
+前提：Node.js 18 或更新版本；各 AI CLI 已安装，并且在交互模式下登录过一次。orcha 使用它们缓存的凭据。
 
-1. 把 aiflow.zip 解压到固定目录，如 `D:\tools\aiflow`。
-2. 在 PowerShell 中运行 `cd D:\tools\aiflow`，然后运行 `npm link`。之后任意目录都能用 `aiflow`。
-3. 运行 `aiflow detect` 扫描工具，会自动选主工具；用 `aiflow main claude` 可以改。
-4. 进入项目目录，先运行 `aiflow run default --task "需求" --dry-run`，确认每步的调用命令，再去掉 `--dry-run` 正式运行。
+1. 把 orcha.zip 解压到固定目录，如 `D:\tools\orcha`。
+2. 在 PowerShell 中运行 `cd D:\tools\orcha`，然后运行 `npm link`。之后任意目录都能用 `orcha`。
+3. 运行 `orcha detect` 扫描工具，会自动选主工具；用 `orcha main claude` 可以改。
+4. 进入项目目录，先运行 `orcha run default --task "需求" --dry-run`，确认每步的调用命令，再去掉 `--dry-run` 正式运行。
 
 Windows 上可能遇到的问题：
 
-- PowerShell 提示“禁止运行脚本”：执行一次 `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`，或者用 `aiflow.cmd`。
+- PowerShell 提示“禁止运行脚本”：执行一次 `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`，或者用 `orcha.cmd`。
 - 中文乱码：用 Windows Terminal；老式 CMD 先执行 `chcp 65001`。
-- 不想全局安装：直接运行 `node D:\tools\aiflow\bin\aiflow.js <命令>`。
+- 不想全局安装：直接运行 `node D:\tools\orcha\bin\orcha.js <命令>`。
 - 拍板时选 `e` 默认用记事本打开。想用 VS Code：`$env:EDITOR="code --wait"`。
 - 建议在 git 仓库里运行：审核步骤靠 `git diff` 看改动，出问题也方便回滚。
 
 ## 桌面版（Windows 11）
 
-桌面版和命令行用的是同一个引擎、同一份配置（`%USERPROFILE%\.aiflow\`）和同样的工作流文件，两边可以混着用。
+桌面版和命令行用的是同一个引擎、同一份配置（`%USERPROFILE%\.orcha\`）和同样的工作流文件，两边可以混着用。
 
 | 方式 | 怎么做 | 适合 |
 | --- | --- | --- |
 | 安装包 | 双击 `build-desktop.bat`，完成后在 `release\` 里运行 `*-nsis.exe`（安装版）或 `*-portable.exe`（便携版） | 日常使用；会创建桌面快捷方式 |
 | 直接运行 | 双击 `run-desktop.bat` | 自己改了代码想马上试 |
-| 网页版 | 双击 `web-ui.bat`，或运行 `aiflow ui` | 不想装 Electron；界面完全相同 |
+| 网页版 | 双击 `web-ui.bat`，或运行 `orcha ui` | 不想装 Electron；界面完全相同 |
 
 第一次构建要下载 Electron（约 100MB）和打包工具，脚本会问你是否使用国内镜像。打包时如果提示 "Cannot create symbolic link"，在 Windows 设置里打开“开发者模式”，或者用管理员身份运行脚本。
 
@@ -51,15 +51,15 @@ Windows 上可能遇到的问题：
 - **运行**：选工作流、写需求、开始。左边是步骤时间线，紫色表示在等你；右边每个子 agent 一个日志标签页，实时显示输出和 🔧 工具/Skill 调用，每段都能打开它收到的提示词和它的输出。
 - **工作流**：用下拉框换角色的工具，点步骤看提示词；改步骤用“编辑 JSON”。内置工作流保存时会另存到项目或用户目录。
 - **工具**：检测、设主工具、查看每个 CLI 装了哪些 skill / 命令 / 插件 / MCP。
-- **统计** 与 **设置**：同命令行的 `aiflow stats` 和 config.json。
+- **统计** 与 **设置**：同命令行的 `orcha stats` 和 config.json。
 
-需要你参与时会弹窗：拍板方案（可以直接在弹窗里编辑再通过）、回答子 agent 的问题、确认是否执行某一步。窗口不在前台时，任务栏会闪烁并发系统通知。前台子 agent 会在一个新的终端窗口里打开真实的 claude 或 agy；你在那个窗口里对话，输入 `/exit` 关闭后 aiflow 自动继续。如果窗口没有自己关闭，点“我已完成，继续”。
+需要你参与时会弹窗：拍板方案（可以直接在弹窗里编辑再通过）、回答子 agent 的问题、确认是否执行某一步。窗口不在前台时，任务栏会闪烁并发系统通知。前台子 agent 会在一个新的终端窗口里打开真实的 claude 或 agy；你在那个窗口里对话，输入 `/exit` 关闭后 orcha 自动继续。如果窗口没有自己关闭，点“我已完成，继续”。
 
 ## 需求素材、产出物与运行记录
 
 运行时可以附上需求素材，所有子 agent 都会先读素材再干活。桌面版在“需求”下方添加文件或链接，也可以直接拖进去；命令行用 `--file 文件` 和 `--link 网址`，都可以重复多次。
 
-| 素材 | aiflow 怎么处理 |
+| 素材 | orcha 怎么处理 |
 | --- | --- |
 | Word / PPT / Excel | 复制一份，并转成同名 `.md` 文字（文件里的图片不提取） |
 | PDF / 图片 / 文本 | 原样复制，子 agent 用自己的 Read 工具查看 |
@@ -71,12 +71,12 @@ Windows 上可能遇到的问题：
 
 直连失败或超时（比如需要走代理的网络）时，会改用系统自带的 curl 再试一次。curl 会读取 `HTTPS_PROXY` / `NO_PROXY` 代理设置，Node 自带的请求不会。
 
-取不到的链接（没配令牌、需要登录、网络不通）不会让流程失败：链接会写进素材清单，并要求子 agent 用它自己的 MCP（比如 Figma、Atlassian MCP）去访问。注意 Claude 的官方 Figma 插件走 OAuth 登录，不读取 `FIGMA_ACCESS_TOKEN`，需要在交互式 claude 里运行 `/mcp` 登录一次；设置了环境变量时，素材清单会提示子 agent 改用令牌调 Figma REST API。素材保存在 `.aiflow\runs\<时间>\inputs\`，清单是这个目录里的 `INDEX.md`。令牌只保存在本机的 config.json 里。
+取不到的链接（没配令牌、需要登录、网络不通）不会让流程失败：链接会写进素材清单，并要求子 agent 用它自己的 MCP（比如 Figma、Atlassian MCP）去访问。注意 Claude 的官方 Figma 插件走 OAuth 登录，不读取 `FIGMA_ACCESS_TOKEN`，需要在交互式 claude 里运行 `/mcp` 登录一次；设置了环境变量时，素材清单会提示子 agent 改用令牌调 Figma REST API。素材保存在 `.orcha\runs\<时间>\inputs\`，清单是这个目录里的 `INDEX.md`。令牌只保存在本机的 config.json 里。
 
 每次运行结束后会得到这些产出物，桌面版在“📄 成果”标签页和“记录”页里查看：
 
-- **需求规格 / 需求定稿**：`docs/aiflow/SPEC.md`。
-- **实施方案**：`docs/aiflow/PLAN.md`；team 工作流还有**设计稿** `docs/aiflow/DESIGN.md`、**接口约定** `docs/aiflow/API.md`，以及执行阶段按默认处理的问题清单 `docs/aiflow/ISSUES.md`。
+- **需求规格 / 需求定稿**：`docs/orcha/SPEC.md`。
+- **实施方案**：`docs/orcha/PLAN.md`；team 工作流还有**设计稿** `docs/orcha/DESIGN.md`、**接口约定** `docs/orcha/API.md`，以及执行阶段按默认处理的问题清单 `docs/orcha/ISSUES.md`。
 - **代码检查报告**：最后一轮审核的结果。
 - **代码变更**：和运行前的工作区对比得到的完整 diff，不包含你运行前就有的改动；只在 git 仓库里生成。
 - **提交与 Jira 回写**：开启“完成后”的提交或回写时生成，见“完成后自动提交与回写 Jira”。
@@ -110,11 +110,11 @@ Windows 上可能遇到的问题：
 `default` 和 `team` 工作流里，后端和前端两个实现步骤会同时运行，各自在独立的 git worktree 里改代码，互不干扰：
 
 1. 给当前工作区拍一个快照。快照包含你未提交的改动和新文件，但不动你的分支和暂存区。
-2. 每个子步骤在 `.aiflow/worktrees/` 下的独立副本里开发，需求素材也会带进去。子步骤产生的 OMC 状态目录 `.omc/` 不会被合并回来。
+2. 每个子步骤在 `.orcha/worktrees/` 下的独立副本里开发，需求素材也会带进去。子步骤产生的 OMC 状态目录 `.omc/` 不会被合并回来。
 3. 都完成后，在一个单独的集成副本里依次合并。遇到冲突会弹窗让你选：让主工具解决、自己手动解决（可以点“打开文件夹”），或终止。
 4. 合并结果以未提交改动的形式应用回你的工作区，临时副本和分支自动删除。
 
-因为两边看不到彼此的代码，实施方案步骤会要求把接口定义写完整、把前后端要改的文件分开，尽量避免冲突。如果项目不是 git 仓库，会改为依次执行。`.aiflow/` 会自动加入本地忽略列表 `.git/info/exclude`，不会被提交。
+因为两边看不到彼此的代码，实施方案步骤会要求把接口定义写完整、把前后端要改的文件分开，尽量避免冲突。如果项目不是 git 仓库，会改为依次执行。`.orcha/` 会自动加入本地忽略列表 `.git/info/exclude`，不会被提交。
 
 自己写并行组时，用 `{"type": "parallel", "isolation": "worktree", "steps": [ ... ]}`，组里只能放 `agent` 步骤。
 
@@ -138,34 +138,34 @@ Windows 上可能遇到的问题：
 | 等我拍板 | 到点开始执行；遇到拍板和提问会弹窗，并发系统通知等你处理 |
 | 完成后 | 可选自动提交、回写 Jira，随任务保存，见“完成后自动提交与回写 Jira” |
 
-定时任务只在 aiflow 运行时才会执行：
+定时任务只在 orcha 运行时才会执行：
 
 - **桌面版**：有定时任务或有任务在跑时，关闭窗口会留在托盘继续执行，从托盘菜单才能真正退出。在“设置 → 运行与后台”里打开“开机自动启动”，开机后会直接在托盘里运行。
-- **命令行**：运行 `aiflow scheduler`，没有界面，所有定时任务都按无人值守执行。
-- 同一台电脑上只有一个 aiflow 进程负责调度，不会重复执行。
-- aiflow 当时没开着而错过的执行：落后 10 分钟以内会补跑，更久的跳过，并在历史里记为“错过”。
+- **命令行**：运行 `orcha scheduler`，没有界面，所有定时任务都按无人值守执行。
+- 同一台电脑上只有一个 orcha 进程负责调度，不会重复执行。
+- orcha 当时没开着而错过的执行：落后 10 分钟以内会补跑，更久的跳过，并在历史里记为“错过”。
 
 命令行管理定时任务：
 
 ```
-aiflow schedule list
-aiflow schedule add --name "工作日巡检" --cwd D:\code\app --workflow quick --task "检查并修复 lint" --weekdays 09:00
-aiflow schedule add ... --daily 21:00 | --every 3 | --at 2026-11-25T09:00 | --cron "0 9 * * 1-5"   加 --wait 表示等我拍板；加 --branch [名称] / --commit / --jira 表示自动建需求分支 / 提交 / 回写 Jira
-aiflow schedule rm|enable|disable <id>
+orcha schedule list
+orcha schedule add --name "工作日巡检" --cwd D:\code\app --workflow quick --task "检查并修复 lint" --weekdays 09:00
+orcha schedule add ... --daily 21:00 | --every 3 | --at 2026-11-25T09:00 | --cron "0 9 * * 1-5"   加 --wait 表示等我拍板；加 --branch [名称] / --commit / --jira 表示自动建需求分支 / 提交 / 回写 Jira
+orcha schedule rm|enable|disable <id>
 ```
 
 ## 需求分支、完成后自动提交与回写 Jira
 
-aiflow 支持统一管理需求分支、完成后自动提交推送和回写 Jira，三项可独立组合。内置 `team` 与 `default` 工作流默认启用需求分支（`quick` 默认不启用，保持现有修 bug 流程兼容）。
+orcha 支持统一管理需求分支、完成后自动提交推送和回写 Jira，三项可独立组合。内置 `team` 与 `default` 工作流默认启用需求分支（`quick` 默认不启用，保持现有修 bug 流程兼容）。
 
 ### 怎么开
 
 | 位置 | 操作 |
 | --- | --- |
 | 运行页 | 任务区复选框：“自动创建需求分支”（可选填分支名）、“完成后自动提交、拉取、推送”（可选“未达标时仅本地提交”）、“完成后回写 Jira” |
-| 定时任务 | 新建或编辑定时任务的弹窗里有同样选项，随任务保存；`aiflow scheduler` 按保存的设置执行 |
+| 定时任务 | 新建或编辑定时任务的弹窗里有同样选项，随任务保存；`orcha scheduler` 按保存的设置执行 |
 | 继续执行 | 续跑弹窗里有同样选项，默认沿用原运行的分支与收尾设置 |
-| 命令行 | `aiflow run <工作流> --task "需求" [--branch [名称] \| --no-branch] [--commit] [--commit-unmet \| --no-commit-unmet] [--jira]` |
+| 命令行 | `orcha run <工作流> --task "需求" [--branch [名称] \| --no-branch] [--commit] [--commit-unmet \| --no-commit-unmet] [--jira]` |
 | 记录页手动收尾 | 「记录」页详情点“建分支 / 提交”：对已结束、未达标、失败或中途停止的记录一键为改动仓库建需求分支、本地提交或推送 |
 
 ### 需求分支规则
@@ -205,7 +205,7 @@ WUYE-124 未修复：缺少接口耗时数据
 
 每个 git 仓库（项目目录、每个代码目录，以及代码目录下有新改动的子仓库）分别处理：
 
-- **提交哪些文件**：只提交本次运行改动的文件，与运行前的快照对比得到。任意层级的 `.aiflow/`、`.omc/` 目录都不提交。文件名按字面匹配（`pages/[id].vue` 不会被当成通配符）。
+- **提交哪些文件**：只提交本次运行改动的文件，与运行前的快照对比得到。任意层级的 `.orcha/`、`.omc/` 目录都不提交。文件名按字面匹配（`pages/[id].vue` 不会被当成通配符）。
 - **运行前已有改动的文件**：跳过并告警，避免把你之前的改动带进提交。建议运行前先提交自己的改动。
 - **暂存区有清单外的文件**：该仓库不提交。
 - **提交身份**：使用你自己的 git 身份，不跳过 hook。hook 失败时撤销本次暂存，改动仍留在工作区。
@@ -254,7 +254,7 @@ WUYE-124 未修复：缺少接口耗时数据
 
 1. 读取 Jira 单子。
 2. 主工具只读起草四段内容：【问题原因】【解决方案】【影响范围】【预防措施】，以及备注。依据是需求、各步骤的输出和代码 diff。
-3. “影响的服务”由 aiflow 实测生成，每行一条：`仓库名 分支名`。
+3. “影响的服务”由 orcha 实测生成，每行一条：`仓库名 分支名`。
 4. 敏感信息拦截：内容含手机号、内网 IP、账号口令，或出现了 Jira 单子描述中的账号，命中则不回写这个单子。
 5. 写入“原因分析”和“影响的服务”两个字段，添加备注评论，流转到“回写后状态”，然后回读校验。写入前的旧值备份到运行记录的 `jira/` 目录。单子已处于“回写后状态”或“推送后状态”（如返工修复）时不流转，不会被拉回。
 6. 开启自动提交，且所有仓库都推送成功时，再流转到“推送后状态”；否则停在“回写后状态”。这一步失败时，`post.md` 会注明内容已回写，不要整单重跑，以免重复添加评论。
@@ -278,28 +278,28 @@ WUYE-124 未修复：缺少接口耗时数据
 
 | 命令 | 作用 |
 | --- | --- |
-| `aiflow detect` | 扫描本机 AI CLI，记录路径和版本 |
-| `aiflow tools` | 查看已检测的工具，★ 为主工具 |
-| `aiflow main <工具id>` | 设置主工具 |
-| `aiflow skills [工具id]` | 列出各工具已装的 skill、斜杠命令、子代理、插件、规则文件、MCP 配置 |
-| `aiflow ask "问题" [--tool agy]` | 用主工具或指定工具快速问一句 |
-| `aiflow wf list` | 列出可用工作流 |
-| `aiflow wf show <名称>` | 查看工作流的角色分工、步骤、条件和循环 |
-| `aiflow wf init [名称]` | 把内置工作流复制到项目 `.aiflow\workflows\` 便于自定义 |
-| `aiflow run <工作流> --task "需求"` | 运行工作流；也可用 `--task-file 需求.md` |
+| `orcha detect` | 扫描本机 AI CLI，记录路径和版本 |
+| `orcha tools` | 查看已检测的工具，★ 为主工具 |
+| `orcha main <工具id>` | 设置主工具 |
+| `orcha skills [工具id]` | 列出各工具已装的 skill、斜杠命令、子代理、插件、规则文件、MCP 配置 |
+| `orcha ask "问题" [--tool agy]` | 用主工具或指定工具快速问一句 |
+| `orcha wf list` | 列出可用工作流 |
+| `orcha wf show <名称>` | 查看工作流的角色分工、步骤、条件和循环 |
+| `orcha wf init [名称]` | 把内置工作流复制到项目 `.orcha\workflows\` 便于自定义 |
+| `orcha run <工作流> --task "需求"` | 运行工作流；也可用 `--task-file 需求.md` |
 | `... --dry-run` | 只打印每步会怎么调用，不执行 |
 | `... --dir 代码目录` | 项目文件夹之外、子 agent 需要读写的代码目录，可重复多次 |
 | `... --yes` | 所有拍板点自动通过，子 agent 提问按它的推荐处理；子 agent 执行失败时直接终止 |
 | `... --branch [名称]` | 停在保护分支时自动创建/切换到需求分支（不填名称自动生成 `feature/编号-摘要`）；`--no-branch` 关闭工作流默认建分支 |
 | `... --commit` | 工作流完成后自动提交、拉取、推送（保护分支未建新分支时只本地提交；加 `--commit-unmet` / `--no-commit-unmet` 控制未达标时是否仅本地提交） |
 | `... --jira` | 工作流完成后回写需求里的 Jira 编号（原因分析、影响的服务、备注，并流转状态） |
-| `aiflow stats [--days 30]` | 各工具/角色/步骤的次数、成功率、耗时、超时、追问、费用 |
+| `orcha stats [--days 30]` | 各工具/角色/步骤的次数、成功率、耗时、超时、追问、费用 |
 
 拍板时的按键：`y` 通过 · `e` 手动编辑后通过 · `r` 写意见让 AI 重做 · `n` 终止。子 agent 提问时，直接输入回答；输入 `auto` 让它按自己的推荐决定。
 
 ## 子 agent 使用各自的 skill / 插件 / MCP
 
-子 agent 会自动使用各自的 skill、插件和 MCP，aiflow 不需要也不会替代它们。aiflow 只是在项目目录里启动真实的 CLI，每个 CLI 会按自己的规则加载全局和项目级配置。
+子 agent 会自动使用各自的 skill、插件和 MCP，orcha 不需要也不会替代它们。orcha 只是在项目目录里启动真实的 CLI，每个 CLI 会按自己的规则加载全局和项目级配置。
 
 | 工具 | 会加载的能力（主要位置） |
 | --- | --- |
@@ -308,44 +308,44 @@ WUYE-124 未修复：缺少接口耗时数据
 | agy | Antigravity CLI 的插件、skill 和 MCP（`~/.gemini/antigravity-cli/`）、`GEMINI.md` / `AGENTS.md` |
 | gemini | `~/.gemini/extensions`、`~/.gemini/commands`、`GEMINI.md`、`settings.json` 中的 MCP |
 
-这些路径是 `aiflow skills` 扫描的地方，属于尽力而为。CLI 版本变化后如有不对，可以在配置的 `overrides.<工具>.skillDirs` 里改。
+这些路径是 `orcha skills` 扫描的地方，属于尽力而为。CLI 版本变化后如有不对，可以在配置的 `overrides.<工具>.skillDirs` 里改。
 
 三种用法，按控制力度从弱到强：
 
 1. **自动触发**：什么都不配。子 agent 会根据任务自己决定是否用某个 skill，和你平时直接使用时一样。
-2. **`use` 字段点名**：在步骤里写 `"use": ["deep-interview", "用 frontend-design skill 做界面"]`。aiflow 会在提示词末尾加一段“建议用到以下能力；其他已安装的能力照常按需使用”，不会限制或关掉别的 skill。前台、后台都有效。
+2. **`use` 字段点名**：在步骤里写 `"use": ["deep-interview", "用 frontend-design skill 做界面"]`。orcha 会在提示词末尾加一段“建议用到以下能力；其他已安装的能力照常按需使用”，不会限制或关掉别的 skill。前台、后台都有效。
 3. **斜杠命令开头**：`prompt` 以 `/` 开头时（如 `/deep-interview {{task}}`），`interactive` 步骤会原样作为第一条消息发给 CLI；后台 claude 步骤（提示词走 stdin）同样会直接进入那个 skill，team 工作流的后端步骤就是用 `/oh-my-claudecode:ralph` 开头。
 
 还可以用步骤的 `args` 字段给这一步追加 CLI 参数，比如只在前端步骤挂一个浏览器 MCP：`"args": ["--mcp-config", ".mcp.frontend.json"]`（参数名以各 CLI 的 `--help` 为准）。
 
 需要知道的限制：后台模式下，那些靠“弹出选项问你”来推进的 skill（比如深度访谈）没法把问题直接弹给你。这类 skill 请放在 `interactive` 步骤里用；后台步骤的问题走 `[[ASK]]` 协议交给你。后台运行 Claude 时，第一行会显示它加载了多少工具、MCP、skill 和插件，之后每次调用 Skill 或工具都会实时打印 `🔧 Skill xxx`，可以确认它确实用上了。
 
-后台模式一轮结束进程就退出，等不到后台任务的结果。所以 aiflow 启动后台 claude 时会设置 `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`（子代理一律前台等待返回），并给所有后台步骤的提示词加上“最终回复必须是完整交付物本身”的约定。
+后台模式一轮结束进程就退出，等不到后台任务的结果。所以 orcha 启动后台 claude 时会设置 `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`（子代理一律前台等待返回），并给所有后台步骤的提示词加上“最终回复必须是完整交付物本身”的约定。
 
 ## 内置工作流
 
-内置三个工作流：`default` 走完整流程，需求定稿和实施方案各拍板一次，前后端在独立 worktree 里并行开发；`team` 把 oh-my-claudecode 的“深度访谈 → 共识方案 → ralph 执行”三段融进多工具分工；`quick` 用于小改动。用 `aiflow wf show <名称>` 可以看到当前的分工。
+内置三个工作流：`default` 走完整流程，需求定稿和实施方案各拍板一次，前后端在独立 worktree 里并行开发；`team` 把 oh-my-claudecode 的“深度访谈 → 共识方案 → ralph 执行”三段融进多工具分工；`quick` 用于小改动。用 `orcha wf show <名称>` 可以看到当前的分工。
 
 &#91;embedded content: default 工作流 · 4 个拍板点，前后端 worktree 并行，含审核循环\]
 
 内置工作流的审核循环按“确认 → 修复 → 审核”排列：第 1 轮只做审核（修复和确认因为还没有审核结论被跳过），之后每轮先按上一轮的审核意见修复，再重新审核。这样最后一次修复也一定会被审核，不会出现“改好了但没人复审，仍记为未达标”的情况。审核结论为 PASS 时循环结束；default 最多修复 3 次（`max: 4`），quick / team 最多修复 2 次（`max: 3`），仍未通过会问你再来一轮、接受现状还是终止（team 在自动执行阶段直接接受现状）。审核提示词要求只把能从代码确认的问题判为 FAIL，需要真实接口数据、浏览器实操等本次无法验证的事项列在【无法验证的风险】里，不影响结论。
 
 - **team**（需要你的 Claude Code 装了 OMC）：
-  1. **需求规格**：以 `/oh-my-claudecode:deep-interview {{task}}` 打开 Claude，你直接对话，访谈结果从 `.omc/specs/` 收集，保存为 `docs/aiflow/SPEC.md`。无人值守时跳过访谈，由 Claude 根据需求和素材写规格并列出它的假设。
+  1. **需求规格**：以 `/oh-my-claudecode:deep-interview {{task}}` 打开 Claude，你直接对话，访谈结果从 `.omc/specs/` 收集，保存为 `docs/orcha/SPEC.md`。无人值守时跳过访谈，由 Claude 根据需求和素材写规格并列出它的假设。
   2. **共识方案**（仿 ralplan，最多 3 轮）：Gemini 先独立出一份方案；每轮 Planner（Claude）写或修订实施方案、前端设计稿、前后端接口约定，Architect（Claude）做架构审查和反方论证，Gemini 审交互和文案，Critic（GPT）做对抗审核，给出 `VERDICT: APPROVE` 才结束。
   3. **你拍板**：一次看方案、设计稿、接口约定和 Critic 结论。提意见时选退回到哪里：“改方案 / 设计稿 / 接口约定”会带着意见重跑共识循环；“需求理解有偏差”会先按意见修订 SPEC.md，再重跑共识循环。重做的结果都会再经 Critic 审核才回到你这里。
-  4. **自动执行**（拍板通过后不再打扰你）：Claude 以 `/oh-my-claudecode:ralph` 写后端，Gemini 写前端，在独立 worktree 里并行；然后 Claude 验收、GPT 审查和修复、自动检查、交付汇报。执行中遇到的问题按默认处理，记录在 `docs/aiflow/ISSUES.md`，汇报里单列。
+  4. **自动执行**（拍板通过后不再打扰你）：Claude 以 `/oh-my-claudecode:ralph` 写后端，Gemini 写前端，在独立 worktree 里并行；然后 Claude 验收、GPT 审查和修复、自动检查、交付汇报。执行中遇到的问题按默认处理，记录在 `docs/orcha/ISSUES.md`，汇报里单列。
 - **quick**：claude 实现 → codex 审核 → 你确认，不做访谈和方案。
-- 自定义：`aiflow wf init default` 复制到项目里，改 `roles` 换人，改 `steps` 换流程。
+- 自定义：`orcha wf init default` 复制到项目里，改 `roles` 换人，改 `steps` 换流程。
 
 ## 工作流 JSON 参考
 
-一个工作流就是一个 JSON 文件：`roles` 决定谁干哪类活，`steps` 决定做什么。查找顺序为：项目 `.aiflow\workflows\` → `%USERPROFILE%\.aiflow\workflows\` → 内置。新建一个文件就多一个工作流。
+一个工作流就是一个 JSON 文件：`roles` 决定谁干哪类活，`steps` 决定做什么。查找顺序为：项目 `.orcha\workflows\` → `%USERPROFILE%\.orcha\workflows\` → 内置。新建一个文件就多一个工作流。
 
 顶层字段：`name`、`description`、`roles`（角色 → 工具id，`@main` 表示主工具）、`askUser`（后台子 agent 是否可以向你提问，默认 true）、`dirs`（额外代码目录，相对路径以项目文件夹为基准，和运行时添加的代码目录合并）、`autoAfter`（顶层步骤 id，见下）、`branch`（默认需求分支配置：`{ "auto": true, "prefix": "feature/", "onUnmet": "local-commit" }`；步骤输出 `[[BRANCH]]分支名[[/BRANCH]]` 可建议分支名并在拍板弹窗确认）、`steps`。
 
 `autoAfter`：这个顶层步骤（通常是方案拍板）通过后，进入**自动执行阶段**，之后不再打扰你：
-- 后台子 agent 不再提问，提示词改为“按最合理的默认做法继续，记录到 `docs/aiflow/ISSUES.md`”；
+- 后台子 agent 不再提问，提示词改为“按最合理的默认做法继续，记录到 `docs/orcha/ISSUES.md`”；
 - `confirm:` 条件一律当作“否”，后面的 `approve` 自动通过；
 - 循环到上限时接受现状，合并冲突交给主工具解决；
 - 子 agent 执行失败时先自动重试一次，还失败才问你（这是故障，不是拍板）。
@@ -379,7 +379,7 @@ WUYE-124 未修复：缺少接口耗时数据
 | `timeoutMin` | 超时分钟数，超时后杀掉整个进程树 |
 | `dirs` | 这一步额外需要访问的代码目录，和顶层 `dirs`、运行时代码目录合并 |
 | `session` | 可选的跨步会话组名（如 `"dev"`、`"fix"`）。同一组内、工具和工作目录一致的后续步骤会续接前序 CLI 会话；不填时跨阶段默认全新会话隔离（仅同一步内的 `[[ASK]]` 追问、输出不合格重试、拍板退回重做会自动复用会话） |
-| `output` | 仅 `interactive`：结果文件的通配路径，取本次会话中最新的一个；不写则要求子 agent 写入 aiflow 指定的文件 |
+| `output` | 仅 `interactive`：结果文件的通配路径，取本次会话中最新的一个；不写则要求子 agent 写入 orcha 指定的文件 |
 | `promptAs` | 仅 `interactive`：`direct` 表示把提示词原样作为第一条消息（以 `/` 开头时自动如此） |
 
 ### when 条件
@@ -393,11 +393,11 @@ WUYE-124 未修复：缺少接口耗时数据
 
 ### 子 agent 执行失败
 
-后台子 agent 报错（比如 `API Error: 400`）、超时或没有输出时，aiflow 不会把报错当成结果交给下一步，而是问你：`r` 重试 · `c` 忽略，把这次输出当作结果继续 · `n` 终止。无人值守时直接终止本次运行。你的选择会记在 `run.json` 的 `log` 里。
+后台子 agent 报错（比如 `API Error: 400`）、超时或没有输出时，orcha 不会把报错当成结果交给下一步，而是问你：`r` 重试 · `c` 忽略，把这次输出当作结果继续 · `n` 终止。无人值守时直接终止本次运行。你的选择会记在 `run.json` 的 `log` 里。
 
 ### ASK 协议（后台子 agent 向你提问）与会话复用
 
-aiflow 会在后台步骤的提示词末尾自动加上约定：遇到拿不准、且影响结果的问题，就停下来，只输出 `[[ASK]] … [[/ASK]]` 问题块，可以附上选项和它的推荐。支持会话恢复的 CLI 会记录 `sessionId` 到 `run.json`：
+orcha 会在后台步骤的提示词末尾自动加上约定：遇到拿不准、且影响结果的问题，就停下来，只输出 `[[ASK]] … [[/ASK]]` 问题块，可以附上选项和它的推荐。支持会话恢复的 CLI 会记录 `sessionId` 到 `run.json`：
 - **步内自动复用**：同一步内的多次 `[[ASK]]` 追问、输出不合格自动重试、拍板选 `r` 退回重做，默认直接续接原会话（只发你的回答/修改意见），避免重头读代码和重复消耗 Token。
 - **跨阶段默认隔离**：访谈、并行需求理解、方案、实现、审查等跨阶段步骤默认各自新开会话，靠落盘文档和 `git diff` 交接，防止噪音污染或审查失去独立性。
 - **跨步显式绑定**：只有在步骤上写了相同的 `"session": "<组名>"`（且工具和工作目录一致）才会跨步续接；如 `quick` 的 `impl` / `fix`、以及 `default` / `team` 的多轮 `fix`。
@@ -407,7 +407,7 @@ aiflow 会在后台步骤的提示词末尾自动加上约定：遇到拿不准�
 
 ## 工具配置
 
-配置文件在 `%USERPROFILE%\.aiflow\config.json`。运行 `aiflow detect` 会生成它；手工改动后再运行一次 `detect` 即可生效。
+配置文件在 `%USERPROFILE%\.orcha\config.json`。运行 `orcha detect` 会生成它；手工改动后再运行一次 `detect` 即可生效。
 
 ### 内置调用方式
 
@@ -454,11 +454,11 @@ qwen、copilot、cursor 也在识别列表里，但它们的调用参数没有�
 }
 ```
 
-配好后运行 `aiflow detect`，就能在 `roles` 里写 `"longTask": "claude-opus"`。模型名换成你账号里实际能用的。要接入其他 CLI（比如 Kimi），也在 `custom` 里按同样的字段添加。
+配好后运行 `orcha detect`，就能在 `roles` 里写 `"longTask": "claude-opus"`。模型名换成你账号里实际能用的。要接入其他 CLI（比如 Kimi），也在 `custom` 里按同样的字段添加。
 
 ## 用运行记录和统计优化工作流
 
-每次运行都会在项目的 `.aiflow\runs\<时间>\` 下留下记录：`prompts\` 是发给每个子 agent 的完整提示词，`outputs\` 是各自的结果。文件名是 `<步骤>.<工具>[.i<循环轮次>][.r<第几次调用>].md`：循环第 2 轮起带 `.i2`、`.i3`，同一步追问或失败重试带 `.r1`、`.r2`，所以各轮各次都不会互相覆盖。支持 JSON 事件流的 CLI（claude / codex / agy / opencode / gemini 等）都会留一份事件流 `*.stream.jsonl`，自动记录会话 ID（`sessionId`）和归一化 Token（新增未缓存输入 / 缓存命中 / 输出 / 总计），方便排查与在「统计」页、`aiflow stats` 和运行记录详情中查看；`*.stream.jsonl` 默认会过滤思考计数、心跳、进度等无用事件以减小日志体积，需要完整原始流时可在“设置 → 运行与后台”里勾选“完整记录原始事件流”（对应 `config.json` 的 `fullStreamLog`）。`run.json` 记录你的每次拍板、重做意见、回答、失败处理、被跳过的步骤，以及未达标的循环（`unmet`）。所有调用还会追加到 `%USERPROFILE%\.aiflow\stats.jsonl`，供 `aiflow stats` 汇总。开启“完成后”的提交或回写时，`run.json` 还会记录 `post`（选项）和 `postResult`（结果），见上文“完成后自动提交与回写 Jira”。
+每次运行都会在项目的 `.orcha\runs\<时间>\` 下留下记录：`prompts\` 是发给每个子 agent 的完整提示词，`outputs\` 是各自的结果。文件名是 `<步骤>.<工具>[.i<循环轮次>][.r<第几次调用>].md`：循环第 2 轮起带 `.i2`、`.i3`，同一步追问或失败重试带 `.r1`、`.r2`，所以各轮各次都不会互相覆盖。支持 JSON 事件流的 CLI（claude / codex / agy / opencode / gemini 等）都会留一份事件流 `*.stream.jsonl`，自动记录会话 ID（`sessionId`）和归一化 Token（新增未缓存输入 / 缓存命中 / 输出 / 总计），方便排查与在「统计」页、`orcha stats` 和运行记录详情中查看；`*.stream.jsonl` 默认会过滤思考计数、心跳、进度等无用事件以减小日志体积，需要完整原始流时可在“设置 → 运行与后台”里勾选“完整记录原始事件流”（对应 `config.json` 的 `fullStreamLog`）。`run.json` 记录你的每次拍板、重做意见、回答、失败处理、被跳过的步骤，以及未达标的循环（`unmet`）。所有调用还会追加到 `%USERPROFILE%\.orcha\stats.jsonl`，供 `orcha stats` 汇总。开启“完成后”的提交或回写时，`run.json` 还会记录 `post`（选项）和 `postResult`（结果），见上文“完成后自动提交与回写 Jira”。
 
 根据信号调整：
 
@@ -475,10 +475,10 @@ qwen、copilot、cursor 也在识别列表里，但它们的调用参数没有�
 
 ## 常见问题与已知限制
 
-- **agy 后台运行卡住或没有输出**：`agy -p` 被程序调用时（非 TTY）有已知问题，见 Antigravity CLI 的 GitHub issue #76 和 #318。aiflow 会关闭 stdin，并按 `timeoutMin` 杀进程。仍不行的话，可以把该角色改成 `gemini`，或者改用 `interactive` 步骤。
+- **agy 后台运行卡住或没有输出**：`agy -p` 被程序调用时（非 TTY）有已知问题，见 Antigravity CLI 的 GitHub issue #76 和 #318。orcha 会关闭 stdin，并按 `timeoutMin` 杀进程。仍不行的话，可以把该角色改成 `gemini`，或者改用 `interactive` 步骤。
 - **交互步骤退出后提示“没找到结果文件”**：子 agent 没有按约定写文件。可以选 `r` 重新进入并提醒它写入，选 `p` 手动指定文件，或选 `s` 跳过。
-- **OMC 工作流**：`/deep-interview` 把规格写到 `.omc/specs/deep-interview-*.md`，aiflow 会取本次会话里最新的那个文件。访谈结束后，OMC 会问你下一步（如进入 ralplan 或 autopilot）。要让 aiflow 接管后续流程，就不要选这些，直接输入 `/exit`。
-- **并行步骤不能改代码**：多个工具同时改同一个仓库会冲突，所以 aiflow 会直接拒绝 `parallel` + `edit`。
+- **OMC 工作流**：`/deep-interview` 把规格写到 `.omc/specs/deep-interview-*.md`，orcha 会取本次会话里最新的那个文件。访谈结束后，OMC 会问你下一步（如进入 ralplan 或 autopilot）。要让 orcha 接管后续流程，就不要选这些，直接输入 `/exit`。
+- **并行步骤不能改代码**：多个工具同时改同一个仓库会冲突，所以 orcha 会直接拒绝 `parallel` + `edit`。
 - **前台模式的第一条消息不能带换行**：工具是 `.cmd` 启动时（npm 安装的 CLI 通常是），换行会被替换成空格。长内容会自动改成“读取提示词文件”。
 - **费用统计**：只有 Claude 的事件流会返回费用；订阅制账号显示的是换算值，不是实际扣费。其他工具只统计次数和耗时。
 - **没有回写 Jira**：先看运行开始时的提示（配置不全、没识别到编号），再看本次是否有代码改动、运行是否为“完成”。Jira 返回 401 / 403 时会停止所有 Jira 操作，检查用户名和密码后再运行。

@@ -1,4 +1,4 @@
-// 统计：读取 ~/.aiflow/stats.jsonl 并按工具/角色/步骤汇总（CLI 和桌面版共用）
+// 统计：读取 ~/.orcha/stats.jsonl 并按工具/角色/步骤汇总（CLI 和桌面版共用）
 import fs from 'node:fs';
 import path from 'node:path';
 import { HOME_DIR } from './config.js';

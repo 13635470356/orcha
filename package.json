@@ -1,11 +1,11 @@
 {
-  "name": "aiflow",
-  "productName": "aiflow",
+  "name": "orcha",
+  "productName": "orcha",
   "version": "0.5.0",
   "description": "本机 AI 编程 CLI 编排器：识别 claude/codex/agy/gemini/opencode，按自定义工作流分工协作（命令行 + 桌面版）",
   "type": "module",
   "main": "desktop/main.js",
-  "bin": { "aiflow": "bin/aiflow.js" },
+  "bin": { "orcha": "bin/orcha.js" },
   "scripts": {
     "start": "electron .",
     "dist": "electron-builder --win nsis portable --x64",
@@ -17,9 +17,9 @@
     "electron-builder": "^26.0.0"
   },
   "build": {
-    "appId": "dev.aiflow.desktop",
-    "productName": "aiflow",
-    "artifactName": "aiflow-${version}-${arch}-${target}.${ext}",
+    "appId": "dev.orcha.desktop",
+    "productName": "orcha",
+    "artifactName": "orcha-${version}-${arch}-${target}.${ext}",
     "directories": { "output": "release" },
     "files": ["bin/**", "src/**", "desktop/**", "workflows/**", "package.json"],
     "asarUnpack": ["workflows/**"],
@@ -29,7 +29,7 @@
       "perMachine": false,
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
-      "shortcutName": "aiflow"
+      "shortcutName": "orcha"
     }
   },
   "license": "MIT"

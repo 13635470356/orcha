@@ -22,7 +22,7 @@
       "title": "深度访谈：和你对话，出需求规格",
       "type": "interactive",
       "role": "lead",
-      "prompt": "/oh-my-claudecode:deep-interview {{task}} （由 aiflow 编排：规格写入 .omc/specs/ 后到此为止，不要进入 ralplan / autopilot / ralph / team 等任何执行模式，提醒我输入 /exit 退出）",
+      "prompt": "/oh-my-claudecode:deep-interview {{task}} （由 orcha 编排：规格写入 .omc/specs/ 后到此为止，不要进入 ralplan / autopilot / ralph / team 等任何执行模式，提醒我输入 /exit 退出）",
       "output": ".omc/specs/deep-interview-*.md"
     },
     {
@@ -47,7 +47,7 @@
       "when": "redo === 'spec-revise'",
       "expect": { "includes": "# 需求规格说明", "minChars": 500 },
       "prompt": [
-        "需求方在拍板方案时认为需求理解有偏差，提出了修改意见。请在 docs/aiflow/SPEC.md（当前需求规格）的基础上按意见修订，输出修订后的完整《需求规格说明》（Markdown），第一行必须是：# 需求规格说明",
+        "需求方在拍板方案时认为需求理解有偏差，提出了修改意见。请在 docs/orcha/SPEC.md（当前需求规格）的基础上按意见修订，输出修订后的完整《需求规格说明》（Markdown），第一行必须是：# 需求规格说明",
         "保持原有结构，只改意见涉及的部分；文末附\"## 本次修订\"列出改了哪些地方。不要修改任何文件。",
         "",
         "需求：{{task}}",
@@ -60,7 +60,7 @@
       "title": "保存需求规格",
       "type": "write",
       "from": ["spec-revise", "spec-auto", "interview"],
-      "to": "docs/aiflow/SPEC.md",
+      "to": "docs/orcha/SPEC.md",
       "artifact": "需求规格"
     },
     {
@@ -70,7 +70,7 @@
       "ask": false,
       "when": "!ran('plan-gemini') || redo === 'spec-revise'",
       "prompt": [
-        "请根据 docs/aiflow/SPEC.md（需求规格）和项目代码，独立出一份实施方案（Markdown）：整体思路、前后端分别怎么做、用户体验上的亮点、风险与不确定点、验收标准。",
+        "请根据 docs/orcha/SPEC.md（需求规格）和项目代码，独立出一份实施方案（Markdown）：整体思路、前后端分别怎么做、用户体验上的亮点、风险与不确定点、验收标准。",
         "可以多给创意，但每个关键判断请写明依据；不确定的地方标注\"待确认\"，不要编造项目里不存在的东西。不要修改任何文件。",
         "",
         "需求：",
@@ -91,13 +91,13 @@
           "session": "planner",
           "expect": { "includes": "# 实施方案", "minChars": 800 },
           "prompt": [
-            "你是 Planner。根据 docs/aiflow/SPEC.md（需求规格）、需求素材和项目代码，输出《实施方案》（Markdown），第一行必须是：# 实施方案",
+            "你是 Planner。根据 docs/orcha/SPEC.md（需求规格）、需求素材和项目代码，输出《实施方案》（Markdown），第一行必须是：# 实施方案",
             "先用 3~5 句话说清楚要做什么、对使用者有什么影响，再写：目标与范围（做/不做）、整体设计、后端改动、前端改动、数据结构与数据库变更、风险与回滚、测试与验收标准（可逐条测试）、任务拆分（后端/前端分开，每条可独立验收）。",
             "后端由 Claude、前端由 Gemini 在各自独立的代码副本里同时开发，前后端要改哪些文件要分清，尽量不要让两边改同一个文件。",
             "如果本需求不涉及前端界面，在标题下单独写一行：无前端改动。",
             "Gemini 的独立方案只作参考：逐条甄别，采纳真正更好的，文末附\"## 采纳说明\"表格：条目 | 采纳自（Claude / Gemini / 合并）| 没采纳的为什么。",
             "如果下面有上一版方案和审查意见，就在上一版基础上逐条处理【必须修改】，文末附\"## 审查意见处理\"：意见 | 处理（已改 / 不认同及理由）。不要修改任何文件。",
-            "如需建议需求分支名，可在文末单独一行输出：[[BRANCH]]feature/<需求编号或简短描述>[[/BRANCH]]（可选，不写则由 aiflow 自动生成）。",
+            "如需建议需求分支名，可在文末单独一行输出：[[BRANCH]]feature/<需求编号或简短描述>[[/BRANCH]]（可选，不写则由 orcha 自动生成）。",
             "",
             "需求：{{task}}",
             "",
@@ -124,7 +124,7 @@
           "title": "保存实施方案",
           "type": "write",
           "from": "plan",
-          "to": "docs/aiflow/PLAN.md",
+          "to": "docs/orcha/PLAN.md",
           "artifact": "实施方案"
         },
         {
@@ -135,7 +135,7 @@
           "expect": { "includes": "# 前端设计稿", "minChars": 500 },
           "use": ["frontend-design:frontend-design（视觉与交互设计）", "figma 相关 skill / MCP（读取原型）"],
           "prompt": [
-            "根据 docs/aiflow/PLAN.md、docs/aiflow/SPEC.md 和需求素材里的原型（如有，以原型为准），输出《前端设计稿》（Markdown），第一行必须是：# 前端设计稿",
+            "根据 docs/orcha/PLAN.md、docs/orcha/SPEC.md 和需求素材里的原型（如有，以原型为准），输出《前端设计稿》（Markdown），第一行必须是：# 前端设计稿",
             "内容：页面与布局、组件清单、每个状态（空/加载/错误/无权限/成功）、交互流程与反馈、视觉规范（沿用项目现有风格），以及界面上出现的全部文案（按钮、提示、报错、空状态），每条文案标编号。",
             "如果下面有上一版设计稿和审查意见，就在上一版基础上逐条处理，文末附\"## 审查意见处理\"。不要修改任何文件。",
             "",
@@ -159,7 +159,7 @@
           "title": "保存设计稿",
           "type": "write",
           "from": "design",
-          "to": "docs/aiflow/DESIGN.md",
+          "to": "docs/orcha/DESIGN.md",
           "artifact": "设计稿",
           "when": "!has('plan', '无前端改动')"
         },
@@ -169,7 +169,7 @@
           "role": "lead",
           "expect": { "includes": "# 前后端接口约定", "minChars": 800 },
           "prompt": [
-            "根据 docs/aiflow/PLAN.md 和 docs/aiflow/DESIGN.md（如有），输出《前后端接口约定》（Markdown），第一行必须是：# 前后端接口约定",
+            "根据 docs/orcha/PLAN.md 和 docs/orcha/DESIGN.md（如有），输出《前后端接口约定》（Markdown），第一行必须是：# 前后端接口约定",
             "后端由 Claude、前端由 Gemini 在各自独立的代码副本里【同时】开发，彼此看不到对方的代码，只看这份文档和代码，所以要精确、无歧义：",
             "背景（一两句）、后端要改/新建的文件范围、前端要改/新建的文件范围（尽量不要让两边改同一个文件）、接口定义（路径、方法、请求/响应字段与类型、错误码、分页规则）、数据结构与数据库变更、边界条件、验收标准（可直接写成测试用例的条目，前后端分开）、明确不要做的事。",
             "如果本需求不涉及前端，只写后端部分。",
@@ -190,7 +190,7 @@
           "title": "保存接口约定",
           "type": "write",
           "from": "api",
-          "to": "docs/aiflow/API.md",
+          "to": "docs/orcha/API.md",
           "artifact": "接口约定"
         },
         {
@@ -199,7 +199,7 @@
           "role": "architect",
           "ask": false,
           "prompt": [
-            "你是 Architect，只审查不修改任何文件。对照 docs/aiflow/SPEC.md 和项目代码，审查 docs/aiflow/PLAN.md、docs/aiflow/DESIGN.md（如有）、docs/aiflow/API.md：",
+            "你是 Architect，只审查不修改任何文件。对照 docs/orcha/SPEC.md 和项目代码，审查 docs/orcha/PLAN.md、docs/orcha/DESIGN.md（如有）、docs/orcha/API.md：",
             "1. 方案与现有架构、代码、数据、接口是否冲突，有没有更简单的做法；",
             "2. 给出最有力的反方论证（steelman）：这个方案最可能在哪里失败；",
             "3. 关键取舍是否讲清楚，三份文档之间是否一致（字段、接口、文件分工）；",
@@ -214,7 +214,7 @@
           "ask": false,
           "when": "!has('plan', '无前端改动')",
           "prompt": [
-            "你是交互和文案顾问，只提建议不要修改任何文件。从使用者的角度审 docs/aiflow/DESIGN.md（前端设计稿），对照需求素材里的原型（如有）：",
+            "你是交互和文案顾问，只提建议不要修改任何文件。从使用者的角度审 docs/orcha/DESIGN.md（前端设计稿），对照需求素材里的原型（如有）：",
             "1. 交互：哪里会让人困惑、多余的步骤、缺少的反馈或状态；",
             "2. 文案：逐条给出更清楚、更友好的写法（标明原编号），语气保持一致；",
             "3. 能明显提升体验的小点子（最多 5 条）。",
@@ -230,7 +230,7 @@
           "expect": { "includes": "VERDICT:" },
           "use": ["strict-gate-review", "code-review-and-quality"],
           "prompt": [
-            "你是 Critic，严格的方案审核者，只审核不要修改任何文件。对照需求规格 docs/aiflow/SPEC.md 和当前项目代码，审核 docs/aiflow/PLAN.md、docs/aiflow/DESIGN.md（如有）、docs/aiflow/API.md，并核实下面 Architect 和 Gemini 的意见是否成立。",
+            "你是 Critic，严格的方案审核者，只审核不要修改任何文件。对照需求规格 docs/orcha/SPEC.md 和当前项目代码，审核 docs/orcha/PLAN.md、docs/orcha/DESIGN.md（如有）、docs/orcha/API.md，并核实下面 Architect 和 Gemini 的意见是否成立。",
             "重点：是否准确覆盖需求（遗漏、理解偏差、擅自扩大范围）、与现有代码/数据/接口是否冲突、前后端接口是否完整一致、边界与异常场景、风险与回滚、验收标准是否可测试、能否直接按文档开发而不需要再问人。",
             "按【必须修改】【建议修改】两级列出，每条写清依据和修改建议。只把会导致实现出错、返工或需求不符的问题放进【必须修改】。",
             "最后一行必须是 VERDICT: APPROVE（没有必须修改的问题）或 VERDICT: REVISE。",
@@ -267,9 +267,9 @@
           "mode": "edit",
           "timeoutMin": 360,
           "prompt": [
-            "/oh-my-claudecode:ralph 【后端任务】严格按照 docs/aiflow/API.md（前后端接口约定）和 docs/aiflow/PLAN.md 完成后端实现，需求细节见 docs/aiflow/SPEC.md。",
+            "/oh-my-claudecode:ralph 【后端任务】严格按照 docs/orcha/API.md（前后端接口约定）和 docs/orcha/PLAN.md 完成后端实现，需求细节见 docs/orcha/SPEC.md。",
             "前端由 Gemini 在另一个代码副本里同时开发，你看不到他的代码：严格按接口约定实现，不要修改前端文件。",
-            "要求：按验收标准写测试并运行通过；遵循项目现有代码风格。接口约定里有矛盾或遗漏时，按最合理的理解实现，并记录到 docs/aiflow/ISSUES.md。",
+            "要求：按验收标准写测试并运行通过；遵循项目现有代码风格。接口约定里有矛盾或遗漏时，按最合理的理解实现，并记录到 docs/orcha/ISSUES.md。",
             "完成后输出：改动文件列表、每条验收标准的完成情况、测试运行结果、与接口约定不一致的地方。"
           ]
         },
@@ -281,8 +281,8 @@
           "timeoutMin": 240,
           "when": "!has('plan', '无前端改动')",
           "prompt": [
-            "【前端任务】按 docs/aiflow/PLAN.md 和 docs/aiflow/DESIGN.md 完成前端页面、视觉、交互与动效；文案以设计稿定稿为准，界面以需求素材里的原型为准。",
-            "后端由 Claude 在另一个代码副本里同时开发，你看不到他的代码：严格按 docs/aiflow/API.md（前后端接口约定）对接，不要修改后端文件。",
+            "【前端任务】按 docs/orcha/PLAN.md 和 docs/orcha/DESIGN.md 完成前端页面、视觉、交互与动效；文案以设计稿定稿为准，界面以需求素材里的原型为准。",
+            "后端由 Claude 在另一个代码副本里同时开发，你看不到他的代码：严格按 docs/orcha/API.md（前后端接口约定）对接，不要修改后端文件。",
             "遵循项目现有代码风格，不要编造项目里不存在的组件或接口。",
             "完成后输出：改动文件列表、关键实现说明、自测情况、与接口约定不一致的地方、未完成事项。"
           ]
@@ -298,9 +298,9 @@
       "use": ["superpowers:verification-before-completion"],
       "prompt": [
         "前后端改动已经合并到当前工作区。你是验收负责人：",
-        "1. 用 git status / git diff 读全部改动，重点核对前端与后端是否按 docs/aiflow/API.md 对齐，并按其中的验收标准逐条核对；",
+        "1. 用 git status / git diff 读全部改动，重点核对前端与后端是否按 docs/orcha/API.md 对齐，并按其中的验收标准逐条核对；",
         "2. 运行项目的测试和本地启动检查，修复前后端对接问题和明显缺陷；",
-        "3. 对照 docs/aiflow/PLAN.md 检查同类场景是否补齐（比如列表加了筛选，导出是否也要支持）。",
+        "3. 对照 docs/orcha/PLAN.md 检查同类场景是否补齐（比如列表加了筛选，导出是否也要支持）。",
         "输出验收结论表：验收项 | 结果（通过/已修复/未通过）| 说明。"
       ]
     },
@@ -335,7 +335,7 @@
           "expect": { "includes": "VERDICT:" },
           "use": ["strict-gate-review", "code-review-and-quality"],
           "prompt": [
-            "你是上线前的最后一道关。审查当前工作区的全部改动（git status、git diff，注意新文件），对照 docs/aiflow/PLAN.md 和 docs/aiflow/API.md。不要修改任何文件。",
+            "你是上线前的最后一道关。审查当前工作区的全部改动（git status、git diff，注意新文件），对照 docs/orcha/PLAN.md 和 docs/orcha/API.md。不要修改任何文件。",
             "分两级：",
             "【必须修复】只放高危问题：可能丢数据、算错钱、越权/权限漏洞、安全漏洞、会导致线上事故的 bug；",
             "【建议】其他所有问题，仅供参考。",
@@ -369,10 +369,10 @@
         "1. 先说结果：做成了什么、对使用者有什么影响（3~5 句）；",
         "2. 改了什么（按功能，不按文件）；",
         "3. 验收与审查情况，遗留问题和风险；",
-        "4. 执行中发现的问题和默认处理方式（见 docs/aiflow/ISSUES.md，没有就写\"无\"），需要他确认的单独标出；",
+        "4. 执行中发现的问题和默认处理方式（见 docs/orcha/ISSUES.md，没有就写\"无\"），需要他确认的单独标出；",
         "5. 需要他决定或手动处理的事项（没有就写\"无\"）；",
         "6. 建议固化成自动化检查的坑（如有）。",
-        "可参考：docs/aiflow/PLAN.md、docs/aiflow/ISSUES.md、git diff，以及：",
+        "可参考：docs/orcha/PLAN.md、docs/orcha/ISSUES.md、git diff，以及：",
         "验收：{{steps.accept.output}}",
         "审查：{{steps.review.output}}",
         "自动检查：{{steps.checks.output}}"

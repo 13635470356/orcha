@@ -117,7 +117,7 @@ export function runInteractive(file, args, { cwd }) {
  * 桌面版用：在一个新的控制台窗口里运行交互式 CLI（和直接在终端里用完全一样），窗口关闭后返回。
  * Windows：start /wait 打开新窗口；Linux：x-terminal-emulator。
  */
-export function runInNewConsole(file, args, { cwd, title = 'aiflow', signal }) {
+export function runInNewConsole(file, args, { cwd, title = 'orcha', signal }) {
   return new Promise((resolve, reject) => {
     let child;
     if (isWin) {

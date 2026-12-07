@@ -1,4 +1,4 @@
-// 定时任务：cron 解析、计划存储（~/.aiflow/schedules.json）、单实例锁、定时检查循环
+// 定时任务：cron 解析、计划存储（~/.orcha/schedules.json）、单实例锁、定时检查循环
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -166,7 +166,7 @@ export function startScheduler({ owner, onDue, onLog = () => {}, intervalMs = 20
   const tick = () => {
     const lock = acquireLock(owner);
     if (!lock.ok) {
-      if (holding) onLog('warn', `定时任务改由其他 aiflow 进程执行（pid ${lock.holder.pid}）`);
+      if (holding) onLog('warn', `定时任务改由其他 orcha 进程执行（pid ${lock.holder.pid}）`);
       holding = false;
       return;
     }
@@ -185,7 +185,7 @@ export function startScheduler({ owner, onDue, onLog = () => {}, intervalMs = 20
       if (!next) s.enabled = false;
       changed = true;
       if (late > graceMin) {
-        s.history = [{ at: now.toISOString(), status: 'missed', error: `错过了 ${due.toLocaleString()} 的执行（aiflow 当时没有运行）` }, ...(s.history || [])].slice(0, 30);
+        s.history = [{ at: now.toISOString(), status: 'missed', error: `错过了 ${due.toLocaleString()} 的执行（orcha 当时没有运行）` }, ...(s.history || [])].slice(0, 30);
         s.lastStatus = 'missed';
         onLog('warn', `计划"${s.name}"错过了 ${due.toLocaleString()} 的执行，已跳过`);
         continue;

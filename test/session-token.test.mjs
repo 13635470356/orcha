@@ -1,0 +1,297 @@
+// 会话 ID 记录、步内自动复用、跨步显式绑定、恢复兜底与全 CLI Token 统计测试
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import assert from 'node:assert/strict';
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'orcha-sess-'));
+process.env.ORCHA_HOME = path.join(tmp, 'home');
+
+const SRC = new URL('../src/', import.meta.url).href;
+const { createStreamHandler, isNoisyStreamEvent, diffTokens } = await import(SRC + 'stream.js');
+const { runWorkflow, canResume } = await import(SRC + 'runner.js');
+const { computeStats, fmtTokens } = await import(SRC + 'stats.js');
+const { KNOWN_TOOLS } = await import(SRC + 'registry.js');
+
+let fails = 0;
+const check = (name, ok, extra = '') => {
+  console.log(`${ok ? 'PASS' : 'FAIL'} ${name}${extra ? ' :: ' + extra : ''}`);
+  if (!ok) fails++;
+};
+
+// ── 1. 注册表 8 个内置 CLI 全部支持流解析与恢复 ──
+for (const id of ['claude', 'codex', 'agy', 'gemini', 'opencode', 'qwen', 'copilot', 'cursor']) {
+  check(`registry ${id} canResume & stream`, canResume(KNOWN_TOOLS[id]) && !!KNOWN_TOOLS[id].stream);
+}
+
+// ── 2. 各协议流解析与 Token 归一化单元测试 ──
+const mkUi = () => { const ev = []; return { ev, event: (t, d) => ev.push([t, d]) }; };
+
+// 2a. Claude (modelUsage 优先，含子代理)
+{
+  const state = {}, ui = mkUi();
+  const h = createStreamHandler('claude-json', ui, 'claude', 's1', state);
+  h('stdout', JSON.stringify({ type: 'system', subtype: 'init', session_id: 'cl-1', model: 'glm-5.4', tools: ['Bash'] }));
+  h('stdout', JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Read', input: { file_path: 'a.js' } }, { type: 'text', text: 'hi' }] } }));
+  h('stdout', JSON.stringify({
+    type: 'result', session_id: 'cl-1', result: 'final-cl', total_cost_usd: 1.23, is_error: false,
+    usage: { input_tokens: 100, cache_read_input_tokens: 1000, output_tokens: 50 },
+    modelUsage: { 'claude-opus-5': { inputTokens: 300, cacheCreationInputTokens: 20, cacheReadInputTokens: 2000, outputTokens: 80 } },
+  }));
+  check('claude stream 解析', state.sessionId === 'cl-1' && state.result === 'final-cl' && state.cost === 1.23
+    && state.tokens.in === 320 && state.tokens.cacheRead === 2000 && state.tokens.out === 80 && state.tokens.total === 2400, JSON.stringify(state));
+}
+
+// 2b. Codex (input_tokens 含 cached，且 resume 为累计值需做差)
+{
+  const s1 = {}, ui = mkUi();
+  const h1 = createStreamHandler('codex-json', ui, 'codex', 'r1', s1);
+  h1('stdout', JSON.stringify({ type: 'thread.started', thread_id: 'cx-1' }));
+  h1('stdout', JSON.stringify({ type: 'item.started', item: { type: 'command_execution', command: 'git diff' } }));
+  h1('stdout', JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'OK' } }));
+  h1('stdout', JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 1000, cached_input_tokens: 400, cache_write_input_tokens: 0, output_tokens: 10 } }));
+  check('codex 第1轮解析', s1.sessionId === 'cx-1' && s1.result === 'OK' && s1.tokens.in === 600 && s1.tokens.cacheRead === 400 && s1.tokens.out === 10 && s1.tokens.total === 1010, JSON.stringify(s1));
+
+  const s2 = {};
+  const h2 = createStreamHandler('codex-json', ui, 'codex', 'r2', s2, s1.cumTokens);
+  h2('stdout', JSON.stringify({ type: 'thread.started', thread_id: 'cx-1' }));
+  h2('stdout', JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: '7788' } }));
+  h2('stdout', JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 2500, cached_input_tokens: 1400, cache_write_input_tokens: 0, output_tokens: 30 } }));
+  check('codex resume 增量扣减', s2.tokens.in === 500 && s2.tokens.cacheRead === 1000 && s2.tokens.out === 20 && s2.tokens.total === 1520, JSON.stringify(s2.tokens));
+}
+
+// 2c. agy (step_update 增量优先，不把历史轮次重复计入)
+{
+  const s = {}, ui = mkUi();
+  const h = createStreamHandler('agy-json', ui, 'agy', 'fe', s);
+  h('stdout', JSON.stringify({ event: 'init', conversation_id: 'agy-1', init: { tools: ['view_file'], permission_mode: 'auto' } }));
+  h('stdout', JSON.stringify({ event: 'step_update', step_update: { conversation_id: 'agy-1', state: 'ACTIVE', step_type: 'agent_response', text_delta: '7788' } }));
+  h('stdout', JSON.stringify({ event: 'step_update', step_update: { conversation_id: 'agy-1', state: 'DONE', step_type: 'agent_response', text_delta: '\n', usage: { input_tokens: 2327, output_tokens: 57, thinking_tokens: 52, cache_read_tokens: 7899 } } }));
+  h('stdout', JSON.stringify({ event: 'result', result: { conversation_id: 'agy-1', status: 'SUCCESS', response: '7788\n', usage: { input_tokens: 12283, output_tokens: 113, cache_read_tokens: 7899 } } }));
+  check('agy stream 解析（仅算本轮增量）', s.sessionId === 'agy-1' && s.result === '7788\n' && s.tokens.in === 2327 && s.tokens.cacheRead === 7899 && s.tokens.out === 57 && s.tokens.total === 10283, JSON.stringify(s));
+  check('agy ACTIVE text_delta 识别为噪声', isNoisyStreamEvent(JSON.stringify({ event: 'step_update', step_update: { state: 'ACTIVE', text_delta: 'x' } })));
+}
+
+// 2d. opencode (多步累加 + error)
+{
+  const s = {}, ui = mkUi();
+  const h = createStreamHandler('opencode-json', ui, 'opencode', 'oc', s);
+  h('stdout', JSON.stringify({ type: 'step_start', sessionID: 'ses_1' }));
+  h('stdout', JSON.stringify({ type: 'text', sessionID: 'ses_1', part: { text: 'hello' } }));
+  h('stdout', JSON.stringify({ type: 'step_finish', sessionID: 'ses_1', part: { tokens: { input: 500, output: 40, reasoning: 10, cache: { read: 200, write: 50 } }, cost: 0.02 } }));
+  check('opencode stream 解析', s.sessionId === 'ses_1' && s.result === 'hello' && s.tokens.in === 550 && s.tokens.cacheRead === 200 && s.tokens.out === 50 && s.cost === 0.02, JSON.stringify(s));
+}
+
+// 2e. gemini & copilot
+{
+  const sg = {}, ui = mkUi();
+  const hg = createStreamHandler('gemini-json', ui, 'gemini', 'g', sg);
+  hg('stdout', JSON.stringify({ type: 'init', session_id: 'gm-1', model: 'gemini-3' }));
+  hg('stdout', JSON.stringify({ type: 'message', role: 'assistant', content: 'done-g' }));
+  hg('stdout', JSON.stringify({ type: 'result', status: 'success', stats: { input_tokens: 1000, cached: 300, output_tokens: 50 } }));
+  check('gemini stream 解析', sg.sessionId === 'gm-1' && sg.result === 'done-g' && sg.tokens.in === 700 && sg.tokens.cacheRead === 300 && sg.tokens.out === 50, JSON.stringify(sg));
+
+  const sc = {};
+  const hc = createStreamHandler('copilot-json', ui, 'copilot', 'cp', sc);
+  hc('stdout', JSON.stringify({ type: 'assistant.message', sessionId: 'cp-1', data: { content: 'done-cp' }, usage: { input_tokens: 400, cached_input_tokens: 100, output_tokens: 20 } }));
+  check('copilot stream 解析', sc.sessionId === 'cp-1' && sc.result === 'done-cp' && sc.tokens.total === 520, JSON.stringify(sc));
+}
+
+// ── 3. 端到端 runWorkflow：步内 ASK 复用 + 跨步 session 绑定 + 审查隔离 + 恢复兜底 + Token 统计 ──
+const fakeCli = path.join(tmp, 'fake-cli.mjs');
+fs.writeFileSync(fakeCli, `
+import fs from 'node:fs';
+import path from 'node:path';
+const args = process.argv.slice(2);
+const logFile = process.env.TEST_LOG;
+const mode = process.env.TEST_MODE || 'claude';
+let stdin = '';
+process.stdin.on('data', (c) => (stdin += c));
+process.stdin.on('end', () => {
+  const ri = args.indexOf('--resume');
+  const resumeId = ri >= 0 ? args[ri + 1] : (args[0] === 'exec' && args[1] === 'resume' ? args[4] : null);
+  const seq = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').trim().split('\\n').length + 1 : 1;
+  fs.appendFileSync(logFile, JSON.stringify({ seq, mode, args, resumeId, prompt: stdin }) + '\\n');
+
+  if (resumeId === 'EXPIRED-SID') {
+    console.error('session expired');
+    process.exit(1);
+  }
+
+  if (mode === 'codex') {
+    const sid = resumeId || 'cx-sess-' + seq;
+    const isFix2 = stdin.includes('ROUND2');
+    const cumIn = resumeId ? 2500 : 1000;
+    const cumCache = resumeId ? 1400 : 400;
+    const cumOut = resumeId ? 30 : 10;
+    console.log(JSON.stringify({ type: 'thread.started', thread_id: sid }));
+    console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: isFix2 ? 'VERDICT: PASS' : (seq === 3 ? 'VERDICT: FAIL\\n有1个问题' : 'VERDICT: PASS') } }));
+    console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: cumIn, cached_input_tokens: cumCache, cache_write_input_tokens: 0, output_tokens: cumOut } }));
+    return;
+  }
+
+  const sid = resumeId || (process.env.FORCE_SID || ('cl-sess-' + seq));
+  let reply = '常规输出';
+  if (stdin.includes('TRIGGER_ASK') && !resumeId) {
+    reply = '[[ASK]]\\n1. 选 A 还是 B？\\n[[/ASK]]';
+  } else if (stdin.includes('我选 A')) {
+    reply = '按 A 完成实现';
+  } else if (stdin.includes('TRIGGER_EXPECT') && !resumeId) {
+    reply = '短回复';
+  } else if (stdin.includes('上一次的最终回复不合格')) {
+    reply = '# 完整交付物\\n内容补全完成';
+  } else if (stdin.includes('补上边界条件')) {
+    reply = '# 需求定稿\\n已补上边界条件';
+  } else if (stdin.includes('需求定稿任务')) {
+    reply = '# 需求定稿\\n初版';
+  } else if (stdin.includes('按以下审核意见修复')) {
+    reply = '已按审核意见修复';
+  } else if (stdin.includes('并行分析')) {
+    reply = '独立分析结果';
+  } else if (stdin.includes('兜底测试')) {
+    reply = '新会话兜底成功';
+  }
+
+  console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: sid, model: 'test-model', tools: [] }));
+  console.log(JSON.stringify({ type: 'system', subtype: 'thinking_tokens', estimated_tokens: 1 }));
+  console.log(JSON.stringify({
+    type: 'result', session_id: sid, result: reply, total_cost_usd: 0.1, is_error: false,
+    modelUsage: { 'test-model': { inputTokens: 100, cacheCreationInputTokens: 0, cacheReadInputTokens: 500, outputTokens: 20 } },
+  }));
+});
+`);
+
+const logFile = path.join(tmp, 'calls.jsonl');
+const readLog = () => fs.readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+const mkCfg = () => ({
+  main: 'cl',
+  detected: { cl: { path: process.execPath }, cx: { path: process.execPath }, cl2: { path: process.execPath } },
+  custom: {
+    cl: { name: 'FakeClaude', bins: ['node'], args: [fakeCli, '{{RESUME}}'], resumeArgs: ['--resume', '{{SESSION}}'], stream: 'claude-json', promptVia: 'stdin', env: { TEST_LOG: logFile, TEST_MODE: 'claude' } },
+    cl2: { name: 'FakeClaude2', bins: ['node'], args: [fakeCli, '{{RESUME}}'], resumeArgs: ['--resume', '{{SESSION}}'], stream: 'claude-json', promptVia: 'stdin', env: { TEST_LOG: logFile, TEST_MODE: 'claude' } },
+    cx: { name: 'FakeCodex', bins: ['node'], args: [fakeCli], resumeTemplate: [fakeCli, 'exec', 'resume', '--json', '--skip-git-repo-check', '{{SESSION}}', '-'], stream: 'codex-json', promptVia: 'stdin', env: { TEST_LOG: logFile, TEST_MODE: 'codex' } },
+  },
+  overrides: {},
+  defaultTimeoutMin: 2,
+});
+
+// 场景 1：quick 风格 — impl 内部 ASK 复用 → review(codex) 隔离 → fix 跨步续接 impl 的 session → review 第2轮隔离新会话
+{
+  const proj = path.join(tmp, 'p1'); fs.mkdirSync(proj);
+  const wf = {
+    name: 'quick-test',
+    steps: [
+      { id: 'impl', title: '实现', role: 'cl', session: 'dev', prompt: 'TRIGGER_ASK 实现需求：{{task}}' },
+      {
+        id: 'loop', type: 'loop', max: 3, until: "has('review', 'VERDICT: PASS')",
+        steps: [
+          { id: 'fix', title: '修复', role: 'cl', session: 'dev', when: "has('review', 'VERDICT: FAIL')", prompt: '按以下审核意见修复：{{steps.review.output}}' },
+          { id: 'review', title: '审核', role: 'cx', ask: false, prompt: '审核代码' },
+        ],
+      },
+    ],
+  };
+  let askedCount = 0;
+  const ui = {
+    ev: [],
+    event(t, d) { this.ev.push([t, d]); },
+    async answer() { askedCount++; return '我选 A'; },
+  };
+  const r = await runWorkflow(wf, { task: '大段初始需求文案_UNIQUE_MARKER', cfg: mkCfg(), cwd: proj, ui, autoApprove: false });
+  const run = JSON.parse(fs.readFileSync(path.join(r.runDir, 'run.json'), 'utf8'));
+  const calls = readLog();
+  check('场景1 运行成功', r.ok && run.status === 'done', r.error);
+  check('场景1 ASK 复用原会话且不重发初始大提示词', askedCount === 1
+    && calls[0].resumeId === null
+    && calls[1].resumeId === 'cl-sess-1'
+    && calls[1].prompt.includes('我选 A')
+    && !calls[1].prompt.includes('大段初始需求文案_UNIQUE_MARKER'), JSON.stringify(calls.slice(0, 2)));
+  check('场景1 review(codex) 与 dev 完全隔离且两轮 review 不复用', calls[2].resumeId === null && calls[4].resumeId === null, JSON.stringify([calls[2].resumeId, calls[4].resumeId]));
+  check('场景1 fix 跨步续接 impl 的会话 ID', calls[3].resumeId === 'cl-sess-1' && run.calls[3].resumed === true && run.calls[3].sessionId === 'cl-sess-1', JSON.stringify(run.calls[3]));
+  check('场景1 所有调用记录了 sessionId 和 tokens', run.calls.every((c) => c.sessionId && c.tokens?.total > 0), JSON.stringify(run.calls.map((c) => ({ t: c.tool, s: c.sessionId, tok: c.tokens?.total }))));
+  check('场景1 两个工具的 stream.jsonl 都已过滤噪声并落盘', fs.existsSync(run.calls[0].streamFile) && fs.existsSync(run.calls[2].streamFile)
+    && !fs.readFileSync(run.calls[0].streamFile, 'utf8').includes('thinking_tokens'));
+}
+
+// 场景 2：parallel 隔离 + expect 不合格复用重试 + approve r 打回重做复用
+{
+  fs.unlinkSync(logFile);
+  const proj = path.join(tmp, 'p2'); fs.mkdirSync(proj);
+  const wf = {
+    name: 'redo-test',
+    steps: [
+      { id: 'understand', type: 'parallel', tools: ['cl', 'cl2'], ask: false, prompt: '并行分析' },
+      { id: 'check_exp', role: 'cl', ask: false, expect: { includes: '# 完整交付物' }, prompt: 'TRIGGER_EXPECT' },
+      { id: 'spec', role: 'cl', ask: false, prompt: '需求定稿任务 {{feedback}}' },
+      { id: 'gate', type: 'approve', review: 'spec' },
+    ],
+  };
+  let gateCalls = 0;
+  const ui = {
+    event() {},
+    async approve() {
+      gateCalls++;
+      return gateCalls === 1 ? { decision: 'r', feedback: '补上边界条件' } : { decision: 'y' };
+    },
+  };
+  const r = await runWorkflow(wf, { task: 't2', cfg: mkCfg(), cwd: proj, ui, autoApprove: false });
+  const run = JSON.parse(fs.readFileSync(path.join(r.runDir, 'run.json'), 'utf8'));
+  const calls = readLog();
+  check('场景2 运行成功', r.ok && run.status === 'done', r.error);
+  const parCalls = run.calls.filter((c) => c.stepId === 'understand');
+  check('场景2 parallel 两个工具会话互相隔离', parCalls.length === 2 && parCalls[0].sessionId !== parCalls[1].sessionId && !parCalls[0].resumed && !parCalls[1].resumed);
+  const expCalls = run.calls.filter((c) => c.stepId === 'check_exp');
+  check('场景2 expect 不合格自动续接原会话纠偏', expCalls.length === 2 && !expCalls[0].resumed && expCalls[1].resumed && expCalls[1].sessionId === expCalls[0].sessionId);
+  const specCalls = run.calls.filter((c) => c.stepId === 'spec');
+  check('场景2 spec 跨阶段隔离（不复用前步），拍板 r 重做时复用 spec 自己的会话',
+    specCalls.length === 2 && !specCalls[0].resumed && specCalls[1].resumed && specCalls[1].sessionId === specCalls[0].sessionId,
+    JSON.stringify(specCalls.map((c) => ({ r: c.resumed, s: c.sessionId }))));
+}
+
+// 场景 3：续接失败自动兜底开新会话 + 跨工具同名 session 不串用 + Codex 跨步续接增量 Token
+{
+  fs.unlinkSync(logFile);
+  const proj = path.join(tmp, 'p3'); fs.mkdirSync(proj);
+  const cfg3 = mkCfg();
+  cfg3.custom.cl.env = { TEST_LOG: logFile, TEST_MODE: 'claude', FORCE_SID: 'EXPIRED-SID' };
+  const wf = {
+    name: 'fallback-test',
+    steps: [
+      { id: 's1', role: 'cl', session: 'g1', ask: false, prompt: '兜底测试 第一步' },
+      // 同组但不同工具 cl2：不应复用 cl 的 EXPIRED-SID
+      { id: 's2', role: 'cl2', session: 'g1', ask: false, prompt: '兜底测试 不同工具' },
+      // 显式注入过期会话测试兜底
+      { id: 's3', role: 'cl', session: 'g2', ask: false, prompt: '兜底测试 初始' },
+      { id: 's4', role: 'cl', session: 'g2', ask: false, prompt: '兜底测试 续接失败应自动回退' },
+      // codex 同组续接验证增量扣减
+      { id: 'c1', role: 'cx', session: 'cg', ask: false, prompt: 'codex 1' },
+      { id: 'c2', role: 'cx', session: 'cg', ask: false, prompt: 'codex 2 ROUND2' },
+    ],
+  };
+  const ui = { ev: [], event(t, d) { this.ev.push([t, d]); } };
+  const r = await runWorkflow(wf, { task: 't3', cfg: cfg3, cwd: proj, ui, autoApprove: true });
+  const run = JSON.parse(fs.readFileSync(path.join(r.runDir, 'run.json'), 'utf8'));
+  const s2Call = run.calls.find((c) => c.stepId === 's2');
+  const s4Calls = run.calls.filter((c) => c.stepId === 's4');
+  const c1Call = run.calls.find((c) => c.stepId === 'c1');
+  const c2Call = run.calls.find((c) => c.stepId === 'c2');
+  check('场景3 运行成功', r.ok && run.status === 'done', r.error);
+  check('场景3 同组不同工具不串用会话', s2Call && !s2Call.resumed);
+  check('场景3 续接过期会话失败后自动回退新会话成功', s4Calls.length === 2 && s4Calls[0].resumed && !s4Calls[0].ok && !s4Calls[1].resumed && s4Calls[1].ok,
+    JSON.stringify(s4Calls.map((c) => ({ r: c.resumed, ok: c.ok }))));
+  check('场景3 Codex 续接增量 Token 不重复统计',
+    c1Call.tokens.total === 1010 && c2Call.resumed && c2Call.tokens.total === 1520 && c2Call.tokens.in === 500 && c2Call.tokens.cacheRead === 1000 && c2Call.tokens.out === 20,
+    JSON.stringify({ c1: c1Call.tokens, c2: c2Call.tokens }));
+}
+
+// ── 4. stats.js 汇总校验 ──
+{
+  const st = computeStats(30);
+  check('stats 汇总含全 CLI Token 与续接次数', st.total > 0 && st.tokens.total > 0 && st.byTool.some((t) => t.name.startsWith('cx') && t.tokensTotal > 0) && st.byTool.some((t) => t.resumed > 0),
+    JSON.stringify({ total: st.total, tokens: st.tokens, byTool: st.byTool.map((x) => ({ n: x.name, tok: x.tokensTotal, r: x.resumed })) }));
+  check('fmtTokens 格式化', fmtTokens(0) === '-' && fmtTokens(950) === '950' && fmtTokens(125000) === '12.5万' && fmtTokens(46752813) === '4,675万');
+}
+
+fs.rmSync(tmp, { recursive: true, force: true });
+console.log(fails ? `\n${fails} 项失败` : '\n全部通过');
+process.exitCode = fails ? 1 : 0;

@@ -206,7 +206,7 @@ const HEADLESS_RULES = `
 const QUIET_RULES = `
 
 ---
-【自动执行阶段】方案已经由需求方拍板，执行过程中不要再向需求方提问。遇到不确定或方案没写到的地方，按最合理的默认做法继续，并把"问题 / 你的处理方式 / 理由"追加到 docs/aiflow/ISSUES.md（没有就新建），最终回复里也列出这些条目。`;
+【自动执行阶段】方案已经由需求方拍板，执行过程中不要再向需求方提问。遇到不确定或方案没写到的地方，按最合理的默认做法继续，并把"问题 / 你的处理方式 / 理由"追加到 docs/orcha/ISSUES.md（没有就新建），最终回复里也列出这些条目。`;
 
 /** 输出是否满足步骤的 expect 约定；返回不合格原因，合格返回空串 */
 function checkExpect(expect, out) {
@@ -231,7 +231,7 @@ async function callOnce(toolId, prompt, env, info) {
   // worktree 里的子 agent 只能看到自己的目录，提示词文件放一份到 worktree 里
   let readFile = promptFile;
   if (env.laneDir) {
-    readFile = path.join(env.laneDir, '.aiflow', 'prompts', `${base}.md`);
+    readFile = path.join(env.laneDir, '.orcha', 'prompts', `${base}.md`);
     fs.mkdirSync(path.dirname(readFile), { recursive: true });
     fs.writeFileSync(readFile, prompt);
   }
@@ -268,7 +268,7 @@ async function callOnce(toolId, prompt, env, info) {
   const handle = createStreamHandler(def.stream, ui, toolId, info.stepId, state, resumeSess?.cumTokens || null);
   const onLine = rawLog
     ? (stream, line) => {
-      if (stream === 'stderr') rawLog.write(JSON.stringify({ aiflow_stderr: line }) + '\n');
+      if (stream === 'stderr') rawLog.write(JSON.stringify({ orcha_stderr: line }) + '\n');
       else if (fullStreamLog || !isNoisyStreamEvent(line)) rawLog.write(line + '\n');
       handle(stream, line);
     }
@@ -306,8 +306,8 @@ function postRules(env, info) {
   const bp = resolveBranchPlan(env);
   if (env.dryRun || info.mode !== 'edit' || info.stepId === '_post' || !(commit || jira || bp.enabled)) return '';
   const actions = [bp.enabled && '管理需求分支', commit && '提交并推送本次改动', jira && '回写 Jira 并流转状态'].filter(Boolean).join('、');
-  const lines = ['', '', '---', `【完成后的收尾】工作流由 aiflow 统一${actions}：`];
-  if (bp.enabled) lines.push(`- 不要自己切换或新建 git 分支（aiflow 会统一管理需求分支${bp.branch ? `：${bp.branch}` : ''}）；`);
+  const lines = ['', '', '---', `【完成后的收尾】工作流由 orcha 统一${actions}：`];
+  if (bp.enabled) lines.push(`- 不要自己切换或新建 git 分支（orcha 会统一管理需求分支${bp.branch ? `：${bp.branch}` : ''}）；`);
   if (commit) lines.push('- 不要自己 git commit / push；');
   if (jira) lines.push(
     '- 不要自己回写或流转 Jira；',
@@ -519,14 +519,14 @@ async function runIsolatedGroup(step, ctx, env, depth) {
     return;
   }
   G.ensureExcluded(env.cwd);
-  const base = G.snapshot(env.cwd, `aiflow: ${step.id} 的起点`);
+  const base = G.snapshot(env.cwd, `orcha: ${step.id} 的起点`);
   // 续跑时带上 .c<N>，避免和上次保留下来的 worktree/分支重名
   const runTag = path.basename(env.runDir) + env.fileTag;
-  const wtRoot = path.join(env.cwd, '.aiflow', 'worktrees', runTag);
+  const wtRoot = path.join(env.cwd, '.orcha', 'worktrees', runTag);
   const keep = [];
   try {
     for (const l of lanes) {
-      l.branch = `aiflow/${runTag}/${l.step.id}`;
+      l.branch = `orcha/${runTag}/${l.step.id}`;
       l.dir = path.join(wtRoot, l.step.id);
       G.addWorktree(env.cwd, l.dir, l.branch, base);
       // 需求素材也带进 worktree（同样的相对路径）
@@ -549,17 +549,17 @@ async function runIsolatedGroup(step, ctx, env, depth) {
       if (a === 'n') { keep.push(...lanes); throw new Error('已被你终止'); }
     }
     const ok = lanes.filter((l) => !failed.includes(l));
-    for (const l of ok) l.changed = G.commitAll(l.dir, `aiflow: ${l.step.title || l.step.id}`);
+    for (const l of ok) l.changed = G.commitAll(l.dir, `orcha: ${l.step.title || l.step.id}`);
     const changed = ok.filter((l) => l.changed);
     if (!changed.length) { ui.event('info', { level: 'warn', text: '并行步骤没有产生任何代码改动' }); return; }
 
     // 在单独的集成 worktree 里依次合并，冲突在这里解决，不碰你的工作区
     const mergeDir = path.join(wtRoot, '_merge');
-    const mergeBranch = `aiflow/${runTag}/merge`;
+    const mergeBranch = `orcha/${runTag}/merge`;
     G.addWorktree(env.cwd, mergeDir, mergeBranch, base);
     lanes.push({ dir: mergeDir, branch: mergeBranch, step: { id: '_merge' } });
     for (const l of changed) {
-      const m = G.merge(mergeDir, l.branch, `aiflow: 合并 ${l.step.title || l.step.id}`);
+      const m = G.merge(mergeDir, l.branch, `orcha: 合并 ${l.step.title || l.step.id}`);
       if (m.ok) { ui.event('info', { level: 'ok', text: `已合并 ${l.step.title || l.step.id}` }); continue; }
       await resolveConflicts(step, l, m.conflicts, mergeDir, ctx, env);
     }
@@ -600,7 +600,7 @@ async function resolveConflicts(step, lane, conflicts, mergeDir, ctx, env) {
     });
     if (a === 'n') throw new Error('已被你终止');
     if (a === 'a') {
-      const prompt = `你在一个 git 仓库里，正在合并两位工程师并行开发的代码，出现了冲突。\n冲突文件：\n${conflicts.map((f) => `- ${f}`).join('\n')}\n\n请逐个打开这些文件，理解双方的意图，保留两边需要的功能，删除全部冲突标记（<<<<<<< ======= >>>>>>>）。实施方案见 docs/aiflow/PLAN.md（如有）。只解决冲突，不做其他改动。完成后列出每个文件的处理方式。`;
+      const prompt = `你在一个 git 仓库里，正在合并两位工程师并行开发的代码，出现了冲突。\n冲突文件：\n${conflicts.map((f) => `- ${f}`).join('\n')}\n\n请逐个打开这些文件，理解双方的意图，保留两边需要的功能，删除全部冲突标记（<<<<<<< ======= >>>>>>>）。实施方案见 docs/orcha/PLAN.md（如有）。只解决冲突，不做其他改动。完成后列出每个文件的处理方式。`;
       await callTool(resolveTool('@main', env.wf, env.cfg), prompt, { ...env, cwd: mergeDir, laneDir: mergeDir }, { stepId: `${step.id}-merge`, title: '解决合并冲突', mode: 'edit', ask: false, iterTag: iterTag(ctx) })
         .catch((e) => { throw Object.assign(e, { keepWorktrees: true }); });
     } else {
@@ -624,7 +624,7 @@ async function runSteps(steps, ctx, env, depth = 0, start = 0) {
     // 指定的拍板通过后进入自动执行阶段
     if (depth === 0 && steps[i].id === env.wf.autoAfter && !env.quiet) {
       env.quiet = true;
-      env.ui.event('info', { level: 'ok', text: '方案已拍板，进入自动执行阶段：之后不再向你提问或请你拍板，遇到问题按默认处理并记录到 docs/aiflow/ISSUES.md' });
+      env.ui.event('info', { level: 'ok', text: '方案已拍板，进入自动执行阶段：之后不再向你提问或请你拍板，遇到问题按默认处理并记录到 docs/orcha/ISSUES.md' });
     }
   }
 }
@@ -899,7 +899,7 @@ function takeBaselines(env, wf, ctx, { recordDirty = true, partial = false } = {
     return name;
   };
   const cwdRoot = repoRoot(cwd);
-  if (cwdRoot) { G.ensureExcluded(cwd); seen.add(dirKey(cwdRoot)); baselines.push({ dir: cwd, name: '', base: G.snapshot(cwd, 'aiflow: 运行前'), branch: G.getCurrentBranch(cwd), partial }); }
+  if (cwdRoot) { G.ensureExcluded(cwd); seen.add(dirKey(cwdRoot)); baselines.push({ dir: cwd, name: '', base: G.snapshot(cwd, 'orcha: 运行前'), branch: G.getCurrentBranch(cwd), partial }); }
   for (const d of allDirs) {
     const root = repoRoot(d);
     if (!root) {
@@ -917,7 +917,7 @@ function takeBaselines(env, wf, ctx, { recordDirty = true, partial = false } = {
     if (recordDirty) env.preDirty.set(dirKey(d), G.git(d, ['status', '--porcelain', '--', '.']).out.split('\n').filter(Boolean));
     if (seen.has(dirKey(root))) continue;   // 同一个仓库只拍一次快照
     seen.add(dirKey(root));
-    baselines.push({ dir: root, name: uniqName(root), base: G.snapshot(root, 'aiflow: 运行前'), branch: G.getCurrentBranch(root), partial });
+    baselines.push({ dir: root, name: uniqName(root), base: G.snapshot(root, 'orcha: 运行前'), branch: G.getCurrentBranch(root), partial });
   }
   return baselines;
 }
@@ -939,7 +939,9 @@ function normalizePost(post = {}) {
 export async function runWorkflow(wf, { task, inputs, cfg, cwd, ui, dryRun = false, autoApprove = false, signal, cli = false, resume = null, post = {} }) {
   if (!cfg.main) throw new Error('还没设置主工具');
   const runId = resume ? path.basename(resume.runId) : new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-  const runDir = path.join(cwd, '.aiflow', 'runs', runId);
+  const newRunDir = path.join(cwd, '.orcha', 'runs', runId);
+  const legacyRunDir = path.join(cwd, '.aiflow', 'runs', runId);
+  const runDir = resume && !fs.existsSync(newRunDir) && fs.existsSync(legacyRunDir) ? legacyRunDir : newRunDir;
   const plan = resume ? planResume(runDir, wf) : null;
   fs.mkdirSync(runDir, { recursive: true });
   const wfName = wf.name || path.basename(wf.__file || 'wf', '.json');
@@ -983,7 +985,7 @@ export async function runWorkflow(wf, { task, inputs, cfg, cwd, ui, dryRun = fal
         ui.event('info', { level: 'warn', text: '这条记录没有保存运行前快照，代码变更只记录继续执行这部分，另存为 changes*.resumed.diff' });
       } else {
         env.baselines = old.map((b) => {
-          const item = alive(b) ? { ...b } : { ...b, base: G.snapshot(b.dir, 'aiflow: 运行前'), partial: true };
+          const item = alive(b) ? { ...b } : { ...b, base: G.snapshot(b.dir, 'orcha: 运行前'), partial: true };
           if (item.lazy && !item.base) delete item.unchanged;
           return item;
         });
@@ -1046,7 +1048,7 @@ export async function runWorkflow(wf, { task, inputs, cfg, cwd, ui, dryRun = fal
     for (const b of dryRun ? [] : env.baselines) {
       try {
         if (!G.resolveLazy(b)) continue;
-        const after = G.snapshot(b.dir, 'aiflow: 运行后');
+        const after = G.snapshot(b.dir, 'orcha: 运行后');
         // 惰性记录的仓库没有运行前内容，排除运行前就未提交的文件
         const only = b.lazy ? G.listChangedFiles(b.dir, b.base, after).filter((f) => !(b.preFiles || []).includes(f)) : undefined;
         const d = only?.length === 0 ? '' : G.diff(b.dir, b.base, after, only);

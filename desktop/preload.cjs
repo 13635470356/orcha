@@ -1,7 +1,7 @@
 // 预加载脚本：只暴露一个受控的 API 给界面
 const { contextBridge, ipcRenderer } = require('electron');
 
-contextBridge.exposeInMainWorld('aiflow', {
+contextBridge.exposeInMainWorld('orcha', {
   call: (channel, ...args) => ipcRenderer.invoke('api', channel, ...args),
   on: (channel, cb) => {
     const allowed = ['run:event', 'job:update', 'ui:request', 'ui:cancel', 'sched:changed', 'sched:log'];

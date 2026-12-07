@@ -10,7 +10,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const ICON = path.join(here, 'icon.png');
 let win, tray, quitting = false;
 
-// 卡顿记录：区分是主进程（引擎）卡住还是界面卡住，写到 ~/.aiflow/logs/desktop.log
+// 卡顿记录：区分是主进程（引擎）卡住还是界面卡住，写到 ~/.orcha/logs/desktop.log
 function logLag(text) {
   try {
     fs.mkdirSync(path.join(HOME_DIR, 'logs'), { recursive: true });
@@ -24,11 +24,11 @@ setInterval(() => {
   lagAt = Date.now();
 }, 1000).unref();
 
-// 只允许一个 aiflow 桌面版运行（避免定时任务被执行两次）
+// 只允许一个 orcha 桌面版运行（避免定时任务被执行两次）
 if (!app.requestSingleInstanceLock()) { app.quit(); process.exit(0); }
 app.on('second-instance', () => showWindow());
 
-const notify = (body) => { if (Notification.isSupported()) new Notification({ title: 'aiflow', body, icon: ICON }).show(); };
+const notify = (body) => { if (Notification.isSupported()) new Notification({ title: 'orcha', body, icon: ICON }).show(); };
 
 const api = createApi({
   owner: 'desktop',
@@ -78,9 +78,9 @@ function showWindow() {
 function updateTray() {
   if (!tray) return;
   const n = api.runningCount();
-  tray.setToolTip(n ? `aiflow · ${n} 个任务运行中` : 'aiflow');
+  tray.setToolTip(n ? `orcha · ${n} 个任务运行中` : 'orcha');
   tray.setContextMenu(Menu.buildFromTemplate([
-    { label: '打开 aiflow', click: showWindow },
+    { label: '打开 orcha', click: showWindow },
     { label: n ? `${n} 个任务运行中` : '没有运行中的任务', enabled: false },
     { type: 'separator' },
     { label: '退出（会停止所有任务和定时调度）', click: () => { quitting = true; app.quit(); } },
@@ -90,7 +90,7 @@ function updateTray() {
 function createWindow({ hidden = false } = {}) {
   win = new BrowserWindow({
     width: 1400, height: 900, minWidth: 1040, minHeight: 660,
-    title: 'aiflow', icon: ICON, show: !hidden,
+    title: 'orcha', icon: ICON, show: !hidden,
     backgroundColor: '#f4f5f7', autoHideMenuBar: true,
     webPreferences: { preload: path.join(here, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true },
   });
@@ -104,11 +104,11 @@ function createWindow({ hidden = false } = {}) {
     if (cfg.trayOnClose !== false && (api.hasSchedules() || api.isRunning())) {
       e.preventDefault();
       win.hide();
-      if (!app.__trayHintShown) { notify('aiflow 已最小化到托盘，定时任务和运行中的任务会继续执行'); app.__trayHintShown = true; }
+      if (!app.__trayHintShown) { notify('orcha 已最小化到托盘，定时任务和运行中的任务会继续执行'); app.__trayHintShown = true; }
       return;
     }
     if (api.isRunning()) {
-      const r = dialog.showMessageBoxSync(win, { type: 'warning', buttons: ['停止并退出', '取消'], defaultId: 1, cancelId: 1, title: 'aiflow', message: '还有任务在运行，确定要退出吗？' });
+      const r = dialog.showMessageBoxSync(win, { type: 'warning', buttons: ['停止并退出', '取消'], defaultId: 1, cancelId: 1, title: 'orcha', message: '还有任务在运行，确定要退出吗？' });
       if (r === 1) { e.preventDefault(); return; }
     }
     quitting = true;
@@ -119,7 +119,7 @@ function createWindow({ hidden = false } = {}) {
 }
 
 Menu.setApplicationMenu(null);
-app.setAppUserModelId('dev.aiflow.desktop');
+app.setAppUserModelId('dev.orcha.desktop');
 app.whenReady().then(() => {
   tray = new Tray(nativeImage.createFromPath(ICON).resize({ width: 16, height: 16 }));
   tray.on('click', showWindow);

@@ -114,7 +114,7 @@ export function htmlToMd(html) {
 
 /** 用 curl 取网页（curl 会读 HTTPS_PROXY / NO_PROXY 代理设置，Node 的 fetch 不读）。返回 Response */
 function curlFetch(url, headers = {}, ms) {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'aiflow-curl-'));
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'orcha-curl-'));
   const body = path.join(tmp, 'body'), hdr = path.join(tmp, 'headers');
   // 请求头写进文件，令牌不出现在进程命令行里
   fs.writeFileSync(hdr, Object.entries(headers).map(([k, v]) => `${k}: ${v}`).join('\n'));
@@ -225,7 +225,7 @@ async function fetchFigma(url, conf, dir) {
 
 // ───────── 普通网页 ─────────
 async function fetchGeneric(url, dir) {
-  const r = await fetchWithTimeout(url, { headers: { 'User-Agent': 'Mozilla/5.0 aiflow' } });
+  const r = await fetchWithTimeout(url, { headers: { 'User-Agent': 'Mozilla/5.0 orcha' } });
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
   const type = r.headers.get('content-type') || '';
   if (/text\/html/.test(type)) {

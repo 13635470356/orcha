@@ -1,8 +1,8 @@
-/* aiflow 桌面版界面（Electron 和网页模式共用） */
+/* orcha 桌面版界面（Electron 和网页模式共用） */
 'use strict';
 
-// ───────── 传输层：Electron 用 preload 暴露的 window.aiflow；网页模式用 HTTP + SSE ─────────
-const A = window.aiflow || (() => {
+// ───────── 传输层：Electron 用 preload 暴露的 window.orcha；网页模式用 HTTP + SSE ─────────
+const A = window.orcha || (() => {
   const token = new URLSearchParams(location.search).get('t') || '';
   const subs = {};
   const es = new EventSource(`/events?t=${token}`);
@@ -10,7 +10,7 @@ const A = window.aiflow || (() => {
   return {
     desktop: false,
     async call(channel, ...args) {
-      const r = await fetch(`/api/${encodeURIComponent(channel)}`, { method: 'POST', headers: { 'x-aiflow-token': token, 'Content-Type': 'application/json' }, body: JSON.stringify(args) });
+      const r = await fetch(`/api/${encodeURIComponent(channel)}`, { method: 'POST', headers: { 'x-orcha-token': token, 'Content-Type': 'application/json' }, body: JSON.stringify(args) });
       const j = await r.json();
       if (!j.ok) throw new Error(j.error);
       return j.result;
@@ -48,7 +48,11 @@ const guard = (fn) => async (...a) => { try { return await fn(...a); } catch (e)
 const fmtMs = (ms) => (ms < 60000 ? `${(ms / 1000).toFixed(0)}s` : `${(ms / 60000).toFixed(1)}m`);
 const baseName = (p) => String(p || '').split(/[\\/]/).filter(Boolean).pop() || p;
 
-const S = { cwd: localStorage.getItem('aiflow.cwd') || '', tools: null, info: null, page: 'run' };
+const lsGet = (k) => localStorage.getItem(`orcha.${k}`) ?? localStorage.getItem(`aiflow.${k}`);
+const lsSet = (k, v) => localStorage.setItem(`orcha.${k}`, v);
+const lsDel = (k) => { localStorage.removeItem(`orcha.${k}`); localStorage.removeItem(`aiflow.${k}`); };
+
+const S = { cwd: lsGet('cwd') || '', tools: null, info: null, page: 'run' };
 
 // ───────── 通用弹窗 ─────────
 function openModal({ title, icon, wide, body, footer, closable = true, onClose }) {
@@ -93,7 +97,7 @@ function renderProject() {
 }
 async function useProject(dir) {
   const r = await call('project:use', dir);
-  S.cwd = r.cwd; localStorage.setItem('aiflow.cwd', S.cwd); renderProject();
+  S.cwd = r.cwd; lsSet('cwd', S.cwd); renderProject();
   if (!r.isGit) toast('提示：这个文件夹不是 git 仓库，审核步骤依赖 git diff，也不方便回滚', true);
   go(S.page);
 }
@@ -371,10 +375,10 @@ $('#settings-save').addEventListener('click', guard(async () => {
 
 // ───────── 需求素材 ─────────
 const IN = { files: [], links: [], dirs: [] };
-try { Object.assign(IN, JSON.parse(localStorage.getItem('aiflow.inputs') || '{}')); } catch { /* 忽略 */ }
+try { Object.assign(IN, JSON.parse(lsGet('inputs') || '{}')); } catch { /* 忽略 */ }
 const linkLabel = (u) => (/figma\.com/.test(u) ? 'Figma' : /atlassian\.net|\/wiki\/|viewpage\.action|\/display\//.test(u) ? 'Confluence' : '链接');
 function renderInputs() {
-  localStorage.setItem('aiflow.inputs', JSON.stringify(IN));
+  lsSet('inputs', JSON.stringify(IN));
   const box = $('#inputs-list'); box.innerHTML = '';
   IN.files.forEach((f, i) => box.append(h('span', { class: 'in-chip', title: f.path }, h('span', { class: 'k' }, '文件'), h('span', { class: 'n' }, f.name),
     h('button', { title: '移除', onclick: () => { IN.files.splice(i, 1); renderInputs(); } }, '×'))));
@@ -443,7 +447,7 @@ async function loadRunForm() {
 }
 async function loadFormWorkflows() {
   const sel = $('#run-wf');
-  const prev = sel.value ? baseName(sel.value).replace(/\.json$/, '') : localStorage.getItem('aiflow.wfname') || 'default';
+  const prev = sel.value ? baseName(sel.value).replace(/\.json$/, '') : lsGet('wfname') || 'default';
   const list = await call('wf:list', formCwd() || S.cwd);
   sel.innerHTML = '';
   for (const w of list) sel.append(h('option', { value: w.file, selected: w.name === prev }, `${w.name}（${scopeLabel[w.scope]}）— ${w.description}`));
@@ -489,15 +493,15 @@ function updateStartButton() {
   $('#run-start').textContent = busy ? '加入队列' : '开始运行';
   $('#run-start').title = busy ? '这个项目已有任务，新任务会在它结束后自动开始' : '';
 }
-$('#run-wf').addEventListener('change', guard(async () => { localStorage.setItem('aiflow.wfname', baseName($('#run-wf').value).replace(/\.json$/, '')); await showRoles(); }));
+$('#run-wf').addEventListener('change', guard(async () => { lsSet('wfname', baseName($('#run-wf').value).replace(/\.json$/, '')); await showRoles(); }));
 $('#run-cwd').addEventListener('change', guard(loadFormWorkflows));
 $('#run-cwd').addEventListener('input', updateStartButton);
 $('#run-cwd-pick').addEventListener('click', guard(async () => {
   const d = await pickProjectDialog(formCwd());
   if (d) { $('#run-cwd').value = d; await call('project:use', d); await loadFormWorkflows(); }
 }));
-$('#run-task').value = localStorage.getItem('aiflow.task') || '';
-$('#run-task').addEventListener('input', () => localStorage.setItem('aiflow.task', $('#run-task').value));
+$('#run-task').value = lsGet('task') || '';
+$('#run-task').addEventListener('input', () => lsSet('task', $('#run-task').value));
 $('#run-branch-auto').addEventListener('change', syncRunBranchUi);
 $('#run-branch').addEventListener('input', syncRunBranchUi);
 $('#run-commit').addEventListener('change', syncRunBranchUi);
@@ -505,7 +509,7 @@ $('#form-toggle').addEventListener('click', () => { const c = $('#run-form').cla
 
 function resetRunForm() {
   $('#run-task').value = '';
-  localStorage.removeItem('aiflow.task');
+  lsDel('task');
   IN.files = []; IN.links = []; IN.dirs = [];
   $('#inputs-file').value = '';
   renderInputs();
@@ -880,7 +884,7 @@ async function openScheduleEditor(x = {}) {
   const renderApproval = () => {
     approval.innerHTML = '';
     for (const [k, t, d] of [['auto', '无人值守', '自动通过所有拍板，子 agent 的问题按它的推荐处理，需要你直接对话的步骤会跳过，合并冲突交给主工具。适合固定、明确的任务。'],
-      ['wait', '等我拍板', '到点开始后，遇到拍板和提问会弹窗并发系统通知，等你处理。需要 aiflow 开着（托盘里也行）。']]) {
+      ['wait', '等我拍板', '到点开始后，遇到拍板和提问会弹窗并发系统通知，等你处理。需要 orcha 开着（托盘里也行）。']]) {
       approval.append(h('label', { class: st.approval === k ? 'on' : '', onclick: () => { st.approval = k; renderApproval(); } }, h('input', { type: 'radio', name: 'appr', checked: st.approval === k }), h('div', {}, h('b', {}, t), h('small', {}, d))));
     }
   };
@@ -1014,7 +1018,7 @@ async function openRun(id) {
         h('button', { class: 'btn', onclick: guard(() => openManualPost(run)) }, '建分支 / 提交'),
         // "运行中"可能是程序被直接关掉后留下的，能否继续由后端判断
         ['failed', 'stopped', 'running'].includes(run.status) ? h('button', { class: 'btn primary', onclick: guard(() => openResume(run)) }, '继续执行') : null,
-        h('button', { class: 'btn', onclick: () => { $('#run-task').value = run.task; localStorage.setItem('aiflow.task', run.task); $('#run-cwd').value = S.cwd; go('run'); } }, '用这个需求再跑一次'))),
+        h('button', { class: 'btn', onclick: () => { $('#run-task').value = run.task; lsSet('task', run.task); $('#run-cwd').value = S.cwd; go('run'); } }, '用这个需求再跑一次'))),
     h('div', { class: 'kv' }, h('div', {}, '工作流'), h('div', {}, run.workflow), h('div', {}, '开始'), h('div', {}, run.startedAt ? new Date(run.startedAt).toLocaleString() : '-'),
       h('div', {}, '结束'), h('div', {}, run.endedAt ? new Date(run.endedAt).toLocaleString() : '-'),
       (run.targetBranch || run.postResult?.branch) ? h('div', {}, '需求分支') : null, (run.targetBranch || run.postResult?.branch) ? h('div', { class: 'mono' }, run.targetBranch || run.postResult?.branch) : null,
@@ -1234,7 +1238,7 @@ function showInteractive(id, p) {
       h('ol', { style: 'margin:0;padding-left:20px;line-height:1.9;color:var(--text-2)' },
         h('li', {}, '切换到那个终端窗口，回答它的问题、做决定'),
         h('li', {}, '完成后让它把结果写入文件，然后输入 /exit 关闭窗口'),
-        h('li', {}, '窗口关闭后 aiflow 会自动继续；如果窗口没有自动关闭，点下面的"我已完成"')),
+        h('li', {}, '窗口关闭后 orcha 会自动继续；如果窗口没有自动关闭，点下面的"我已完成"')),
     ],
     footer: [h('div', { class: 'left' }, p.promptFile ? h('button', { class: 'btn', onclick: () => viewFile(p.promptFile, '首条任务说明') }, '查看任务说明') : null),
       h('button', { class: 'btn you', onclick: () => respond(id, true) }, '我已完成，继续')],
@@ -1251,7 +1255,8 @@ function showInteractive(id, p) {
       toast('第一次使用：正在检测本机的 AI 工具…');
       S.tools = await call('tools:detect');
     }
-    if (S.cwd) { try { await call('project:use', S.cwd); } catch { S.cwd = ''; renderProject(); } }
+    if (!S.cwd && S.info.recent?.[0]) S.cwd = S.info.recent[0];
+    if (S.cwd) { try { await call('project:use', S.cwd); lsSet('cwd', S.cwd); renderProject(); } catch { S.cwd = ''; renderProject(); } }
     go('run');
     if (!S.cwd && !JOBS.size) setTimeout(() => $('#project-box').click(), 300);
     for (const j of await call('jobs:list')) onJob(j);

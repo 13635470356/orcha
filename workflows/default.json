@@ -68,23 +68,23 @@
       ]
     },
     { "id": "gate-spec", "title": "你来拍板需求定稿", "type": "approve", "review": "spec" },
-    { "id": "save-spec", "title": "保存需求定稿", "type": "write", "from": "spec", "to": "docs/aiflow/SPEC.md", "artifact": "需求定稿" },
+    { "id": "save-spec", "title": "保存需求定稿", "type": "write", "from": "spec", "to": "docs/orcha/SPEC.md", "artifact": "需求定稿" },
     {
       "id": "plan",
       "title": "实施方案",
       "type": "agent",
       "role": "main",
       "prompt": [
-        "根据 docs/aiflow/SPEC.md（需求定稿）和当前项目代码，输出《实施方案》（Markdown）：架构与模块划分、后端任务清单、前端任务清单、接口定义、数据结构与数据库变更、关键参数与配置、测试方案。",
+        "根据 docs/orcha/SPEC.md（需求定稿）和当前项目代码，输出《实施方案》（Markdown）：架构与模块划分、后端任务清单、前端任务清单、接口定义、数据结构与数据库变更、关键参数与配置、测试方案。",
         "重要：前端和后端会由两位工程师在各自独立的代码副本里【同时】开发，彼此看不到对方的代码。因此接口定义必须完整、精确（路径、方法、请求/响应字段、错误码、分页规则），前后端各自要改哪些文件要分清，尽量不要让两边改同一个文件。",
         "如果本需求不涉及前端，在文档开头单独写一行：无前端改动。不要修改任何文件。",
-        "如需建议需求分支名，可在文末单独一行输出：[[BRANCH]]feature/<需求编号或简短描述>[[/BRANCH]]（可选，不写则由 aiflow 自动生成）。",
+        "如需建议需求分支名，可在文末单独一行输出：[[BRANCH]]feature/<需求编号或简短描述>[[/BRANCH]]（可选，不写则由 orcha 自动生成）。",
         "",
         "需求方对上一版方案的修改意见（为空则忽略）：{{feedback}}"
       ]
     },
     { "id": "gate-plan", "title": "你来拍板实施方案", "type": "approve", "review": "plan" },
-    { "id": "save-plan", "title": "保存实施方案", "type": "write", "from": "plan", "to": "docs/aiflow/PLAN.md", "artifact": "实施方案" },
+    { "id": "save-plan", "title": "保存实施方案", "type": "write", "from": "plan", "to": "docs/orcha/PLAN.md", "artifact": "实施方案" },
     {
       "id": "impl",
       "title": "前后端并行开发（独立 worktree）",
@@ -98,7 +98,7 @@
           "mode": "edit",
           "timeoutMin": 360,
           "prompt": [
-            "严格按照 docs/aiflow/PLAN.md 完成【后端/核心逻辑】的编码，需求细节见 docs/aiflow/SPEC.md。",
+            "严格按照 docs/orcha/PLAN.md 完成【后端/核心逻辑】的编码，需求细节见 docs/orcha/SPEC.md。",
             "前端由另一位工程师同时开发，你看不到他的代码：严格按方案里的接口定义实现，不要修改前端文件。",
             "完成后输出：改动文件列表、关键实现说明、与方案不一致的地方、未完成事项。"
           ]
@@ -111,7 +111,7 @@
           "timeoutMin": 240,
           "when": "!has('plan', '无前端改动')",
           "prompt": [
-            "严格按照 docs/aiflow/PLAN.md 完成【前端】的编码，需求细节见 docs/aiflow/SPEC.md，界面以需求素材里的原型/设计稿为准。",
+            "严格按照 docs/orcha/PLAN.md 完成【前端】的编码，需求细节见 docs/orcha/SPEC.md，界面以需求素材里的原型/设计稿为准。",
             "后端由另一位工程师同时开发，你看不到他的代码：严格按方案里的接口定义对接，不要修改后端文件。",
             "完成后输出：改动文件列表、关键实现说明、与方案不一致的地方、未完成事项。"
           ]
@@ -148,7 +148,7 @@
           "ask": false,
           "artifact": "代码检查报告",
           "prompt": [
-            "你是严格的代码审核者。对照 docs/aiflow/SPEC.md（需求定稿）和 docs/aiflow/PLAN.md（实施方案），审核当前工作区的全部改动（用 git status 和 git diff 查看，注意新文件）。不要修改任何文件。",
+            "你是严格的代码审核者。对照 docs/orcha/SPEC.md（需求定稿）和 docs/orcha/PLAN.md（实施方案），审核当前工作区的全部改动（用 git status 和 git diff 查看，注意新文件）。不要修改任何文件。",
             "重点：需求和验收标准是否全部覆盖、前后端接口是否一致、参数/配置/默认值、边界与错误处理、安全、明显 bug。",
             "按【必须修复】【建议修改】【可忽略】三级列出问题，每条给出文件位置和修改建议。",
             "只把你能从代码本身确认的问题判为 FAIL；需要真实接口数据、浏览器实操、运行环境或测试数据才能确认、本次无法验证的事项，单独列在【无法验证的风险】里，只作提示，不影响结论。",

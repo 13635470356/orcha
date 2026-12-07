@@ -1,4 +1,4 @@
-// 网页模式：aiflow ui —— 在本机起一个只监听 127.0.0.1 的服务，用浏览器打开同一套界面。
+// 网页模式：orcha ui —— 在本机起一个只监听 127.0.0.1 的服务，用浏览器打开同一套界面。
 // 安全：每次启动生成随机 token，接口必须带 token，防止其他网页调用本机命令。
 import http from 'node:http';
 import fs from 'node:fs';
@@ -36,7 +36,7 @@ export function startServer({ port = 7788, open = true } = {}) {
 
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
-    const authed = url.searchParams.get('t') === token || req.headers['x-aiflow-token'] === token;
+    const authed = url.searchParams.get('t') === token || req.headers['x-orcha-token'] === token || req.headers['x-aiflow-token'] === token;
 
     if (url.pathname === '/events') {
       if (!authed) { res.writeHead(403).end(); return; }

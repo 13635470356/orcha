@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>aiflow</title>
+  <title>orcha</title>
   <link rel="stylesheet" href="style.css">
   <link rel="icon" href="favicon.png">
 </head>
@@ -13,7 +13,7 @@
     <aside class="nav">
       <div class="brand">
         <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><circle cx="6" cy="12" r="3" fill="currentColor"/><circle cx="18" cy="6" r="2.5" fill="currentColor" opacity=".7"/><circle cx="18" cy="18" r="2.5" fill="currentColor" opacity=".7"/><path d="M8.6 10.6 15.8 7M8.6 13.4l7.2 3.6" stroke="currentColor" stroke-width="1.6" fill="none"/></svg>
-        <span>aiflow</span>
+        <span>orcha</span>
       </div>
       <nav>
         <button data-page="run" class="active"><span class="ico">▶</span>运行<span class="nav-badge" id="nav-running" hidden></span></button>
@@ -129,7 +129,7 @@
         <header class="page-h">
           <div>
             <h1>定时任务</h1>
-            <p class="sub" id="sched-sub">到点自动提交为一个任务。需要 aiflow 开着（关闭窗口会留在托盘），或在命令行运行 aiflow scheduler。</p>
+            <p class="sub" id="sched-sub">到点自动提交为一个任务。需要 orcha 开着（关闭窗口会留在托盘），或在命令行运行 orcha scheduler。</p>
           </div>
           <button class="btn primary" id="sched-new">新建定时任务</button>
         </header>
@@ -223,7 +223,7 @@
           </div>
           <div class="row">
             <label class="field grow"><span>Figma 个人访问令牌</span><input type="password" id="set-figma-token" placeholder="figd_..."></label>
-            <div class="grow"><small style="color:var(--text-3)">令牌只保存在本机 %USERPROFILE%\.aiflow\config.json。Figma 链接会导出画板为 PNG，供子 agent 查看原型。</small></div>
+            <div class="grow"><small style="color:var(--text-3)">令牌只保存在本机 %USERPROFILE%\.orcha\config.json。Figma 链接会导出画板为 PNG，供子 agent 查看原型。</small></div>
           </div>
         </div>
         <div class="card form-grid">
@@ -245,7 +245,7 @@
             <label class="field grow"><span>回写后状态</span><input type="text" id="set-jira-resolved" placeholder="已解决"></label>
             <label class="field grow"><span>推送后状态</span><input type="text" id="set-jira-pushed" placeholder="开发联测"></label>
           </div>
-          <small style="color:var(--text-3)">密码只保存在本机 %USERPROFILE%\.aiflow\config.json；用户名/密码留空时读取环境变量 JIRA_USER / JIRA_PASS。</small>
+          <small style="color:var(--text-3)">密码只保存在本机 %USERPROFILE%\.orcha\config.json；用户名/密码留空时读取环境变量 JIRA_USER / JIRA_PASS。</small>
         </div>
         <div class="card form-grid">
           <label class="field"><span>默认超时（分钟）</span><input type="number" id="set-timeout" min="1" max="600"></label>

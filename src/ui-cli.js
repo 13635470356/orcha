@@ -44,7 +44,7 @@ export function createCliUi() {
   return {
     event(type, d) {
       switch (type) {
-        case 'run-start': console.log(c.bold(`\n▶ 主控 aiflow · 工作流 ${d.workflow} · 主工具 ${d.main} · 记录 ${path.relative(process.cwd(), d.runDir)}`)); break;
+        case 'run-start': console.log(c.bold(`\n▶ 主控 orcha · 工作流 ${d.workflow} · 主工具 ${d.main} · 记录 ${path.relative(process.cwd(), d.runDir)}`)); break;
         case 'step': depth = d.depth; console.log(c.bold(`\n${pad()}━━ ${d.title} ${c.dim(`[${d.type}]`)} ━━`)); break;
         case 'skip': console.log(c.dim(`${pad()}  ↷ 条件不满足，跳过（when: ${d.when}）`)); break;
         case 'info': {
@@ -52,7 +52,7 @@ export function createCliUi() {
           console.log(pad() + f(d.text)); break;
         }
         case 'tool-start':
-          if (d.interactive) console.log(c.bold(c.cyan(`\n▶ 进入 ${d.tool} 交互模式`)) + c.dim('（和直接使用一样；完成后输入 /exit 回到 aiflow）'));
+          if (d.interactive) console.log(c.bold(c.cyan(`\n▶ 进入 ${d.tool} 交互模式`)) + c.dim('（和直接使用一样；完成后输入 /exit 回到 orcha）'));
           if (d.resumed && d.sessionId) console.log(`${tag(d.tool)} ${c.dim(`↩ 续接会话 ${d.sessionId.slice(0, 12)}`)}`);
           console.log(`${tag(d.tool)} ${c.dim(d.cmd)}`); break;
         case 'tool-line': for (const l of d.text.split('\n')) console.log(`${tag(d.tool)} ${d.stream === 'stderr' ? c.dim(l) : l}`); break;
@@ -66,7 +66,7 @@ export function createCliUi() {
         }
         case 'artifact': console.log(c.green(`${pad()}📄 产出物「${d.title}」：${path.relative(process.cwd(), d.file)}`)); break;
         case 'done': if (d.unmet) console.log(c.yellow('\n⚠ 有循环到最大轮数仍未满足结束条件，本次运行标记为"完成（未达标）"'));
-          console.log(c.green(c.bold(`\n✔ 工作流完成。全部提示词/输出在 ${path.relative(process.cwd(), d.runDir)}，用 aiflow stats 查看工具表现`))); break;
+          console.log(c.green(c.bold(`\n✔ 工作流完成。全部提示词/输出在 ${path.relative(process.cwd(), d.runDir)}，用 orcha stats 查看工具表现`))); break;
         case 'error': console.error(c.red(`\n✘ ${d.message}`)); break;
       }
     },
@@ -107,7 +107,7 @@ export function createCliUi() {
     async interactive({ exe, args, cwd }) {
       inputPause();
       const code = await runInteractive(exe, args, { cwd });
-      console.log(c.bold(c.cyan('\n◀ 已返回 aiflow')));
+      console.log(c.bold(c.cyan('\n◀ 已返回 orcha')));
       return code;
     },
     close: inputPause,

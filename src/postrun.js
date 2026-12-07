@@ -9,8 +9,8 @@ import path from 'node:path';
 import * as G from './git.js';
 import * as J from './jira.js';
 
-// 不提交的目录（任意层级）：aiflow 运行记录、OMC 状态
-const SKIP_DIRS = new Set(['.aiflow', '.omc']);
+// 不提交的目录（任意层级）：orcha / 旧版 aiflow 运行记录、OMC 状态
+const SKIP_DIRS = new Set(['.orcha', '.aiflow', '.omc']);
 const DEFAULT_PROTECTED = ['master', 'main'];
 
 const firstLine = (t) => (String(t || '').split('\n').map((s) => s.trim()).find(Boolean) || '').slice(0, 60);
@@ -162,7 +162,7 @@ function collectRepoChanges(env) {
   for (const b of env.baselines) {
     if (!G.resolveLazy(b)) continue;   // 惰性记录的子仓库没有新改动
     const root = G.getRepoRoot(b.dir);
-    const after = G.snapshot(b.dir, 'aiflow: 收尾');
+    const after = G.snapshot(b.dir, 'orcha: 收尾');
     const changed = G.listChangedFiles(b.dir, b.base, after);
     // 运行中被提交进 HEAD 的改动不需要再提交：只取相对 HEAD 仍有差异的文件
     const dirtyNow = new Set(G.listChangedFiles(b.dir, 'HEAD', after));

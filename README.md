@@ -1,4 +1,4 @@
-# aiflow — 本机 AI 编程 CLI 编排器
+# orcha — 本机 AI 编程 CLI 编排器
 
 自动识别电脑上装的 AI 编程 CLI（Claude Code / Codex / Antigravity agy / Gemini / OpenCode …），
 按你定义的**工作流**让它们分工协作：交叉理解需求 → 主控整合 → **你拍板** → 分工编码 → 审核 → 修复。
@@ -8,27 +8,27 @@
 ## 安装
 
 ```powershell
-cd aiflow
-npm link          # 之后任意目录可用 aiflow 命令
+cd orcha
+npm link          # 之后任意目录可用 orcha 命令
 ```
 
-> 前提：各 AI CLI 自己先登录过一次（交互模式跑一下 `claude`、`agy`、`codex`），aiflow 用它们缓存的凭据。
+> 前提：各 AI CLI 自己先登录过一次（交互模式跑一下 `claude`、`agy`、`codex`），orcha 用它们缓存的凭据。
 
 ## 快速开始
 
 ```powershell
-aiflow detect                 # 扫描本机工具，自动选主工具
-aiflow main claude            # 设主工具
-aiflow wf show default        # 看默认工作流的分工
+orcha detect                 # 扫描本机工具，自动选主工具
+orcha main claude            # 设主工具
+orcha wf show default        # 看默认工作流的分工
 cd 你的项目
-aiflow run default --task "给后台加一个用户导出 Excel 的功能"
-aiflow run default --task-file 需求.md --dry-run   # 只看每步会调用什么，不真正执行
-aiflow run quick --task "..." --dir D:\code\web --dir D:\code\server   # 代码在项目文件夹之外时，用 --dir 授权子 agent 读写
+orcha run default --task "给后台加一个用户导出 Excel 的功能"
+orcha run default --task-file 需求.md --dry-run   # 只看每步会调用什么，不真正执行
+orcha run quick --task "..." --dir D:\code\web --dir D:\code\server   # 代码在项目文件夹之外时，用 --dir 授权子 agent 读写
 ```
 
 在拍板步骤可以：`y` 通过 ｜ `e` 用记事本改方案再通过 ｜ `r` 写意见，让 AI 重做上一步 ｜ `n` 终止。
 
-所有提示词和各工具输出都存在项目下 `.aiflow/runs/<时间>/`，方案落地在 `docs/aiflow/PLAN.md`。
+所有提示词和各工具输出都存在项目下 `.orcha/runs/<时间>/`，方案落地在 `docs/orcha/PLAN.md`。
 
 ## 桌面版（Windows 11）
 
@@ -38,9 +38,9 @@ aiflow run quick --task "..." --dir D:\code\web --dir D:\code\server   # 代码�
 |---|---|---|
 | 安装包 | 双击 `build-desktop.bat`（构建桌面版），完成后到 `release\` 运行安装版或便携版 | 首次需下载 Electron（约 100MB），脚本可选国内镜像 |
 | 直接运行 | 双击 `run-desktop.bat`（直接运行） | 不打包，适合自己改代码后立即试 |
-| 网页版 | 双击 `web-ui.bat`（网页版），或命令行 `aiflow ui` | 不需要 Electron，在浏览器里用同一套界面；只监听 127.0.0.1 并带随机令牌 |
+| 网页版 | 双击 `web-ui.bat`（网页版），或命令行 `orcha ui` | 不需要 Electron，在浏览器里用同一套界面；只监听 127.0.0.1 并带随机令牌 |
 
-桌面版和命令行共用同一个引擎和同一份配置（`%USERPROFILE%\.aiflow\`），工作流文件也通用。
+桌面版和命令行共用同一个引擎和同一份配置（`%USERPROFILE%\.orcha\`），工作流文件也通用。
 
 - 前台子 agent（如需求访谈）会在一个**新的终端窗口**里打开真实的 claude / agy，和直接使用一样；窗口关闭后自动继续，也可以点"我已完成"。
 - 后台子 agent 每个工具一个日志标签页，实时显示输出和 🔧 工具/Skill 调用。
@@ -59,9 +59,9 @@ aiflow run quick --task "..." --dir D:\code\web --dir D:\code\server   # 代码�
 - **拍板方式**：
   - 无人值守：自动通过拍板，子 agent 的问题按它的推荐处理，需要你直接对话的步骤跳过，合并冲突交给主工具。
   - 等我拍板：到点开始，遇到拍板弹窗 + 系统通知，等你处理。
-- 定时任务需要 aiflow 在运行：桌面版关闭窗口会留在托盘继续执行，可在设置里打开"开机自动启动"。也可以不开界面，在命令行运行 `aiflow scheduler`（全部按无人值守执行）。
-- 同一台电脑上只有一个 aiflow 进程负责调度（锁文件 `~/.aiflow/scheduler.lock`），不会重复执行。aiflow 没开着而错过的执行：10 分钟内补跑，更久的跳过并记录为"错过"。
-- 命令行：`aiflow schedule list`、`aiflow schedule add --name 名称 --task "需求" --workflow quick --cwd 项目 --weekdays 09:00 [--wait] [--branch [名称] | --no-branch] [--commit] [--jira]`、`aiflow schedule rm|enable|disable <id>`。
+- 定时任务需要 orcha 在运行：桌面版关闭窗口会留在托盘继续执行，可在设置里打开"开机自动启动"。也可以不开界面，在命令行运行 `orcha scheduler`（全部按无人值守执行）。
+- 同一台电脑上只有一个 orcha 进程负责调度（锁文件 `~/.orcha/scheduler.lock`），不会重复执行。orcha 没开着而错过的执行：10 分钟内补跑，更久的跳过并记录为"错过"。
+- 命令行：`orcha schedule list`、`orcha schedule add --name 名称 --task "需求" --workflow quick --cwd 项目 --weekdays 09:00 [--wait] [--branch [名称] | --no-branch] [--commit] [--jira]`、`orcha schedule rm|enable|disable <id>`。
 
 ## 需求分支、完成后自动提交与回写 Jira
 
@@ -73,11 +73,11 @@ aiflow run quick --task "..." --dir D:\code\web --dir D:\code\server   # 代码�
 - **记录页一键收尾**：对于已结束、未达标、失败或中途停止的运行记录，可在桌面/网页版「记录」页点击**「建分支 / 提交」**，批量为有未提交改动的仓库统一创建需求分支并选择仅本地提交或推送。
 
 ```powershell
-aiflow run team --task "需求：WUYERE-15670 合同按月递增" --commit
-aiflow run quick --task "WUYE-123 列表分页错误" --commit --jira
+orcha run team --task "需求：WUYERE-15670 合同按月递增" --commit
+orcha run quick --task "WUYE-123 列表分页错误" --commit --jira
 ```
 
-各项也可在运行页、定时任务和继续执行的弹窗里勾选。使用 `--dry-run` 时不执行任何 git 写操作。详见《aiflow 使用手册》。
+各项也可在运行页、定时任务和继续执行的弹窗里勾选。使用 `--dry-run` 时不执行任何 git 写操作。详见《orcha 使用手册》。
 
 ## 需求素材、产出物与运行记录
 
@@ -86,7 +86,7 @@ aiflow run quick --task "WUYE-123 列表分页错误" --commit --jira
   - Figma：填写个人访问令牌后自动导出画板为 PNG，并提取界面文字；链接带 `node-id` 时只导出那个节点。
   - 其他网页：直接抓取正文；需要登录或取不到时，会把链接交给子 agent 用它自己的 MCP / 工具访问。
 - **代码目录**：项目文件夹可以只放记录和文档，代码放在别处。桌面版"＋ 添加目录"，命令行 `--dir`（可多次），工作流 `dirs` 字段。claude/codex 会追加 `--add-dir`，每个代码仓库单独生成本次运行的 diff。
-- **产出物**：需求定稿（docs/aiflow/SPEC.md）、实施方案（docs/aiflow/PLAN.md）、代码检查报告、代码变更（与运行前对比的完整 diff）。桌面版在"📄 成果"标签页和"记录"页查看；工作流步骤用 `"artifact": "名称"` 标记。
+- **产出物**：需求定稿（docs/orcha/SPEC.md）、实施方案（docs/orcha/PLAN.md）、代码检查报告、代码变更（与运行前对比的完整 diff）。桌面版在"📄 成果"标签页和"记录"页查看；工作流步骤用 `"artifact": "名称"` 标记。
 - **每一步的输入输出**：桌面版点时间线上的任意一步，左边是发给 agent 的完整提示词，右边是它的输出，还有你在这一步的回答和拍板。
 - **继续执行**：“记录”页里失败或已停止的运行可以从失败的步骤接着跑。失败步骤若留下了输出（如被判超时但已完成），可以直接采用；结果续写到原记录。
 
@@ -97,22 +97,22 @@ aiflow run quick --task "WUYE-123 列表分页错误" --commit --jira
 ```
 
 1. 给当前工作区拍一个快照（包含你未提交的改动，**不动你的分支和暂存区**）；
-2. 每个子步骤在 `.aiflow/worktrees/` 下的独立 worktree 里同时开发；
+2. 每个子步骤在 `.orcha/worktrees/` 下的独立 worktree 里同时开发；
 3. 完成后在单独的集成 worktree 里依次合并，有冲突时你选择：让主工具解决 / 自己手动解决 / 终止；
 4. 合并结果以"未提交改动"的形式应用回你的工作区，临时 worktree 和分支自动删除。
 
-不是 git 仓库时自动改为依次执行。`.aiflow/` 会被加入本地忽略（.git/info/exclude，不会提交）。
+不是 git 仓库时自动改为依次执行。`.orcha/` 会被加入本地忽略（.git/info/exclude，不会提交）。
 
 ## 主控 + 子 agent
 
-- aiflow 是主控；每个被调用的 AI CLI 是子 agent，在你的项目目录里以真实进程运行，会加载它自己的 skill、插件、MCP 和 CLAUDE.md/AGENTS.md/GEMINI.md。
+- orcha 是主控；每个被调用的 AI CLI 是子 agent，在你的项目目录里以真实进程运行，会加载它自己的 skill、插件、MCP 和 CLAUDE.md/AGENTS.md/GEMINI.md。
 - `interactive` 步骤：终端交给子 agent 的 TUI，和直接用一样（斜杠命令、skill、提问都可用），输入 /exit 后回到主控。
 - `agent` / `parallel` 步骤：后台运行，实时显示输出（Claude 会显示 🔧 工具/Skill 调用和费用）；拿不准时输出 [[ASK]]，主控停下来问你。
-- `aiflow skills` 查看各工具装了什么；步骤里用 `"use": [...]` 点名要用的能力，用 `"args": [...]` 追加该步的 CLI 参数。
+- `orcha skills` 查看各工具装了什么；步骤里用 `"use": [...]` 点名要用的能力，用 `"args": [...]` 追加该步的 CLI 参数。
 
 内置工作流：`default`（完整流程）、`team`（OMC 深度访谈 → 共识方案 → 拍板后自动执行）、`quick`（小改动）。
-新增步骤类型 `interactive`、`loop`，通用字段 `when`、`use`、`args`、`ask`；`aiflow stats` 查看工具表现。
-**完整说明见《aiflow 使用手册》。**
+新增步骤类型 `interactive`、`loop`，通用字段 `when`、`use`、`args`、`ask`；`orcha stats` 查看工具表现。
+**完整说明见《orcha 使用手册》。**
 
 ## 默认工作流（workflows/default.json）
 
@@ -121,7 +121,7 @@ aiflow run quick --task "WUYE-123 列表分页错误" --commit --jira
 | 1 | 需求理解 | claude + agy **并行** | 各自独立分析 |
 | 2 | 交叉验证+方案 | 主工具 | 对比共识/分歧，出实施方案 |
 | 3 | **你拍板** | — | 可重做/手改 |
-| 4 | 保存方案 | — | docs/aiflow/PLAN.md |
+| 4 | 保存方案 | — | docs/orcha/PLAN.md |
 | 5 | 后端/核心实现 | claude（长任务） | 可改代码 |
 | 6 | 前端实现 | agy（Gemini） | 可改代码 |
 | 7 | 整体审核 | codex（GPT） | 只读，查参数/接口/bug |
@@ -131,7 +131,7 @@ aiflow run quick --task "WUYE-123 列表分页错误" --commit --jira
 ## 自定义分工
 
 ```powershell
-aiflow wf init default     # 复制到 项目/.aiflow/workflows/default.json
+orcha wf init default     # 复制到 项目/.orcha/workflows/default.json
 ```
 
 改 `roles` 就能换人，不用动步骤：
@@ -140,7 +140,7 @@ aiflow wf init default     # 复制到 项目/.aiflow/workflows/default.json
 "roles": { "main": "@main", "analyst2": "agy", "longTask": "claude", "frontend": "gemini", "reviewer": "codex" }
 ```
 
-工作流查找顺序：`项目/.aiflow/workflows/` → `~/.aiflow/workflows/` → 内置。新建文件即新工作流。
+工作流查找顺序：`项目/.orcha/workflows/` → `~/.orcha/workflows/` → 内置。新建文件即新工作流。
 
 ### 步骤类型
 
@@ -166,7 +166,7 @@ aiflow wf init default     # 复制到 项目/.aiflow/workflows/default.json
 | gemini | `gemini --output-format stream-json` ← stdin | `--approval-mode auto_edit` | `--resume <id>` |
 | opencode | `opencode run --format json "去读提示词文件"` | — | `--session <id>` |
 
-各 CLI 版本更新可能改参数，可在 `~/.aiflow/config.json` 覆盖，或加自定义工具：
+各 CLI 版本更新可能改参数，可在 `~/.orcha/config.json` 覆盖，或加自定义工具：
 
 ```json
 {
@@ -181,7 +181,7 @@ aiflow wf init default     # 复制到 项目/.aiflow/workflows/default.json
 
 ## 已知问题
 
-- **agy -p 在被程序调用（非 TTY）时**有已知的卡住/不输出问题（官方 issue #76、#318）。aiflow 会关闭 stdin 并按 `timeoutMin` 超时杀进程。
+- **agy -p 在被程序调用（非 TTY）时**有已知的卡住/不输出问题（官方 issue #76、#318）。orcha 会关闭 stdin 并按 `timeoutMin` 超时杀进程。
   如果仍不行，把 `roles` 里的 agy 换成 `gemini`。
 - 子 agent 报错、超时或没有输出时会停下来问你重试 / 忽略 / 终止（无人值守时直接终止），不会把报错当结果继续往下传。
 - 第 5、6 步串行执行，避免两个工具同时改同一个仓库产生冲突。建议在 git 仓库里跑，方便回滚。

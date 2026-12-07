@@ -21,6 +21,14 @@ import { inspectRunPost, executeManualPost } from '../src/postrun.js';
 export function createApi({ send, platform = {}, scheduler = true, owner = 'desktop' }) {
   const pending = new Map(); // 请求 id → { resolve, reject, jobId }
   let seq = 0;
+  // 运行记录目录：优先查 .orcha/runs/<id>，兼容旧项目 .aiflow/runs/<id>
+  const resolveRunDir = (cwd, id) => {
+    const clean = path.basename(id);
+    const cur = path.join(cwd, '.orcha', 'runs', clean);
+    if (fs.existsSync(cur)) return cur;
+    const legacy = path.join(cwd, '.aiflow', 'runs', clean);
+    return fs.existsSync(legacy) ? legacy : cur;
+  };
   // 运行记录用的工作流：优先记录里的文件路径，没有再按名称查找
   const runWorkflowRef = (dir) => {
     const r = JSON.parse(fs.readFileSync(path.join(dir, 'run.json'), 'utf8'));
@@ -58,7 +66,7 @@ export function createApi({ send, platform = {}, scheduler = true, owner = 'desk
         send('ui:request', { id, kind: 'interactive', payload: { tool, name, promptFile, ...jobTag(job) } });
         platform.attention?.('interactive', { name, project: path.basename(job.cwd) });
         jobs.setWaiting(job.id, true);
-        const proc = runInNewConsole(exe, args, { cwd, title: `aiflow · ${path.basename(job.cwd)} · ${name}`, signal })
+        const proc = runInNewConsole(exe, args, { cwd, title: `orcha · ${path.basename(job.cwd)} · ${name}`, signal })
           .then((code) => ({ code }), (e) => ({ error: e.message }));
         const user = wait(id, job.id).then(() => ({ user: true }), () => ({ stopped: true }));
         const r = await Promise.race([proc, user]);
@@ -163,7 +171,7 @@ export function createApi({ send, platform = {}, scheduler = true, owner = 'desk
 
     'file:read': (p) => (fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : null),
     'os:pickFiles': async () => (platform.pickFiles ? platform.pickFiles() : { unsupported: true }),
-    // 拖进来的文件（或网页版上传的文件）先存到 ~/.aiflow/uploads，运行时再复制进本次记录
+    // 拖进来的文件（或网页版上传的文件）先存到 ~/.orcha/uploads，运行时再复制进本次记录
     'inputs:upload': ({ name, base64 }) => {
       const buf = Buffer.from(base64, 'base64');
       if (buf.length > 80 * 1024 * 1024) throw new Error('单个文件不能超过 80MB');
@@ -174,23 +182,28 @@ export function createApi({ send, platform = {}, scheduler = true, owner = 'desk
       return file;
     },
     'runs:list': (cwd) => {
-      const dir = path.join(cwd, '.aiflow', 'runs');
-      if (!fs.existsSync(dir)) return [];
-      return fs.readdirSync(dir).sort().reverse().slice(0, 200).map((id) => {
-        try {
-          const r = JSON.parse(fs.readFileSync(path.join(dir, id, 'run.json'), 'utf8'));
-          return { id, dir: path.join(dir, id), workflow: r.workflow, task: (r.task || '').slice(0, 200), status: r.status || (r.log ? 'done' : '?'), startedAt: r.startedAt, endedAt: r.endedAt, error: r.error, artifacts: (r.artifacts || []).length, calls: (r.calls || []).length, inputs: (r.inputs || []).length };
-        } catch { return null; }
-      }).filter(Boolean);
+      const seen = new Map();
+      for (const base of [path.join(cwd, '.orcha', 'runs'), path.join(cwd, '.aiflow', 'runs')]) {
+        if (!fs.existsSync(base)) continue;
+        for (const id of fs.readdirSync(base)) {
+          if (seen.has(id)) continue;
+          try {
+            const dir = path.join(base, id);
+            const r = JSON.parse(fs.readFileSync(path.join(dir, 'run.json'), 'utf8'));
+            seen.set(id, { id, dir, workflow: r.workflow, task: (r.task || '').slice(0, 200), status: r.status || (r.log ? 'done' : '?'), startedAt: r.startedAt, endedAt: r.endedAt, error: r.error, artifacts: (r.artifacts || []).length, calls: (r.calls || []).length, inputs: (r.inputs || []).length });
+          } catch { /* 忽略损坏记录 */ }
+        }
+      }
+      return [...seen.values()].sort((a, b) => (a.id < b.id ? 1 : a.id > b.id ? -1 : 0)).slice(0, 200);
     },
     'runs:get': (cwd, id) => {
-      const dir = path.join(cwd, '.aiflow', 'runs', path.basename(id));
+      const dir = resolveRunDir(cwd, id);
       const r = JSON.parse(fs.readFileSync(path.join(dir, 'run.json'), 'utf8'));
       return { ...r, dir };
     },
     // 继续执行前的预览：从哪一步继续、失败步骤有没有可采用的输出、原来的拍板方式
     'runs:resumeInfo': (cwd, id) => {
-      const dir = path.join(cwd, '.aiflow', 'runs', path.basename(id));
+      const dir = resolveRunDir(cwd, id);
       const wf = loadWorkflow(cwd, runWorkflowRef(dir));
       const p = planResume(dir, wf);
       // 旧记录没存拍板方式：如果是定时任务跑出来的，按定时任务的设置
@@ -199,11 +212,11 @@ export function createApi({ send, platform = {}, scheduler = true, owner = 'desk
       return { step: p.step, index: p.index, total: wf.steps.length, adopt: p.adopt, autoApprove, post: p.run.post || sched?.post || {}, wfBranch: wf.branch || null, targetBranch: p.run.targetBranch || '' };
     },
     'runs:postInfo': (cwd, id) => {
-      const dir = path.join(cwd, '.aiflow', 'runs', path.basename(id));
+      const dir = resolveRunDir(cwd, id);
       return inspectRunPost(dir, loadConfig());
     },
     'run:post': async ({ cwd, runId, branch, mode, dirs }) => {
-      const dir = path.join(cwd, '.aiflow', 'runs', path.basename(runId));
+      const dir = resolveRunDir(cwd, runId);
       if (jobs.list().some((j) => ['queued', 'running', 'waiting'].includes(j.status) && j.runDir && samePath(j.runDir, dir))) {
         throw new Error('这条记录正在运行中，请等它结束后再操作');
       }
@@ -227,7 +240,7 @@ export function createApi({ send, platform = {}, scheduler = true, owner = 'desk
     'run:start': ({ cwd, file, task, inputs, dryRun, autoApprove, post }) => jobs.start({ cwd, workflow: file, task, inputs, dryRun: !!dryRun, autoApprove: !!autoApprove, post }),
     'run:resume': ({ cwd, runId, adopt, autoApprove, post }) => {
       const id = path.basename(runId);
-      const dir = path.join(cwd, '.aiflow', 'runs', id);
+      const dir = resolveRunDir(cwd, id);
       if (jobs.list().some((j) => ['queued', 'running', 'waiting'].includes(j.status)
         && ((j.runDir && samePath(j.runDir, dir)) || (j.resume?.runId === id && samePath(j.cwd, cwd))))) throw new Error('这条记录已在运行或排队');
       const r = JSON.parse(fs.readFileSync(path.join(dir, 'run.json'), 'utf8'));

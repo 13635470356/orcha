@@ -13,7 +13,7 @@
 //   arg   -> 直接作为参数传入（仅短提示词）
 // interactiveArgs: 交互模式（完整 TUI，和直接用该 CLI 一样）的启动参数
 // env: 后台调用时额外设置的环境变量
-// 用户可在 ~/.aiflow/config.json 的 overrides 中覆盖任意字段。
+// 用户可在 ~/.orcha/config.json 的 overrides 中覆盖任意字段。
 
 export const KNOWN_TOOLS = {
   claude: {
@@ -33,7 +33,7 @@ export const KNOWN_TOOLS = {
     // 后台模式（-p）一轮结束进程就退出，后台子代理的结果收不回来：关掉后台任务，子代理一律前台等待
     env: { CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1' },
     strengths: '主控、长任务推理、整合',
-    // 用于 aiflow skills 列出能力；~ 为用户目录，. 为当前项目
+    // 用于 orcha skills 列出能力；~ 为用户目录，. 为当前项目
     skillDirs: { skill: ['~/.claude/skills', './.claude/skills'], command: ['~/.claude/commands', './.claude/commands'], agent: ['~/.claude/agents', './.claude/agents'], plugin: ['~/.claude/plugins/installed_plugins.json'], rules: ['./CLAUDE.md', '~/.claude/CLAUDE.md'], mcp: ['./.mcp.json', '~/.claude.json'] },
   },
   codex: {
