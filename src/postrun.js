@@ -1,6 +1,7 @@
 // 工作流完成后的收尾动作（运行页 / 定时任务 / CLI 可勾选）：
 //   commit：把本次运行改动的文件提交 → pull → push（保护分支只本地提交）
-//   jira：  task 里识别到 Jira 编号时，起草四段原因分析并回写，流转到「已解决」；推送成功后再流转到「开发联测」
+//   jira：  需求里的编号 + 步骤输出 [[JIRA]] 清单里「已修复」的编号，起草四段原因分析并回写，流转到「已解决」；推送成功后再流转到「开发联测」
+//   多个编号合并为一次提交，提交说明列出所有编号
 // 只在工作流状态为 done 时执行（done-unmet / 失败 / 停止 / dry-run 都不执行）。
 // 任何失败都只记录和提示，不改变工作流本身的完成状态；被"停止"时抛出，由 runner 记为已停止。
 import fs from 'node:fs';
@@ -28,28 +29,54 @@ export function checkPostOptions(env) {
     const { conf, missing } = J.getJiraConfig(cfg);
     const keys = J.extractJiraKeys(task, conf.projects);
     if (missing.length) ui.event('info', { level: 'warn', text: `已勾选回写 Jira，但设置里缺少：${missing.join('、')}。完成后不会回写` });
-    else if (!keys.length) ui.event('info', { level: 'warn', text: `已勾选回写 Jira，但需求里没有识别到编号（项目前缀：${conf.projects.join('、')}）。完成后不会回写` });
+    else if (!keys.length) ui.event('info', { level: 'info', text: `需求里没有编号（项目前缀：${conf.projects.join('、')}），完成后以执行步骤列出的「已修复」单子为准回写` });
     else ui.event('info', { level: 'info', text: `完成后将回写 Jira：${keys.join('、')}（需求里出现的编号都会回写，只是参考的编号请不要写在需求里）` });
   }
-  if (post?.commit && !env.baselines.length) ui.event('info', { level: 'warn', text: '已勾选自动提交，但项目和代码目录都不是 git 仓库，完成后不会提交' });
+  const lazy = env.baselines.filter((b) => b.lazy);
+  if (lazy.length) ui.event('info', { level: 'info', text: `代码目录下找到 ${lazy.length} 个子仓库，结束时只处理有新改动的仓库：${lazy.map((b) => b.name).join('、')}` });
+  if ((post?.commit || post?.jira) && !env.baselines.length) ui.event('info', { level: 'warn', text: `已勾选${post.commit ? '自动提交' : '回写 Jira'}，但项目和代码目录（含下面 3 层子目录）里都没有 git 仓库，完成后不会提交、不会回写` });
+}
+
+/**
+ * 要回写的编号：需求里的编号 + 步骤输出 [[JIRA]] 清单里「已修复」的编号；清单标为「未修复」的排除。
+ * 同一编号以后面步骤的标注为准。返回 { keys, unfixed: [{ key, why }] }
+ */
+export function collectJiraKeys(env, projects) {
+  const mark = new Map();
+  for (const s of Object.values(env.ctx?.steps || {})) {
+    for (const m of String(s?.output || '').matchAll(/\[\[JIRA\]\]([\s\S]*?)\[\[\/JIRA\]\]/g)) {
+      for (const line of m[1].split('\n')) {
+        const x = line.match(/^[\s\-*|]*([A-Za-z][A-Za-z0-9_]*-\d+)[\s|:：]*(已修复|未修复)[\s|:：]*(.*)$/);
+        const key = x && J.extractJiraKeys(x[1], projects)[0];
+        if (key) { mark.delete(key); mark.set(key, { fixed: x[2] === '已修复', why: x[3].replace(/\|/g, ' ').trim() }); }
+      }
+    }
+  }
+  const fromTask = J.extractJiraKeys(env.task, projects);
+  const all = [...new Set([...fromTask, ...mark.keys()])];
+  return {
+    keys: all.filter((k) => mark.get(k)?.fixed ?? true),
+    unfixed: all.filter((k) => mark.get(k)?.fixed === false).map((k) => ({ key: k, why: mark.get(k).why })),
+  };
 }
 
 /** 每个仓库本次运行改动、可以提交的文件。运行前就有改动的文件跳过（避免把你之前的改动一起提交） */
 function collectRepoChanges(env) {
   const repos = [];
   for (const b of env.baselines) {
+    if (!G.resolveLazy(b)) continue;   // 惰性记录的子仓库没有新改动
     const root = G.getRepoRoot(b.dir);
     const after = G.snapshot(b.dir, 'aiflow: 收尾');
     const changed = G.listChangedFiles(b.dir, b.base, after);
     // 运行中被提交进 HEAD 的改动不需要再提交：只取相对 HEAD 仍有差异的文件
     const dirtyNow = new Set(G.listChangedFiles(b.dir, 'HEAD', after));
-    const preDirty = new Set(G.listSnapshotDirty(b.dir, b.base));
+    const preDirty = new Set(b.lazy ? b.preFiles || [] : G.listSnapshotDirty(b.dir, b.base));
     const files = [], skipped = [];
     for (const f of changed) {
       if (!dirtyNow.has(f) || isSkipped(f)) continue;
       (preDirty.has(f) ? skipped : files).push(f);
     }
-    repos.push({ dir: root, name: path.basename(root), base: b.base, after, files, skipped, partial: !!b.partial });
+    repos.push({ dir: root, name: path.basename(root), base: b.base, after, files, skipped, partial: !!b.partial, lazy: !!b.lazy, headMoved: !!b.headMoved });
   }
   return repos;
 }
@@ -88,7 +115,7 @@ const clip = (s, n) => (s.length > n ? `${s.slice(0, n)}\n……（已截断，�
 function buildDraftPrompt(env, issue, repos) {
   const outputs = Object.entries(env.ctx.steps || {})
     .map(([id, s]) => `### 步骤 ${id}\n${clip(String(s?.output || ''), 4000)}`).join('\n\n');
-  const diffs = repos.map((r) => `### 仓库 ${r.name}\n${clip(G.diff(r.dir, r.base, r.after), 15000)}`).join('\n\n');
+  const diffs = repos.map((r) => `### 仓库 ${r.name}\n${clip(G.diff(r.dir, r.base, r.after, r.lazy ? r.files : undefined), 15000)}`).join('\n\n');
   return [
     `你在为 Jira 单子 ${issue.key}「${issue.summary}」起草修复说明，回写到 Jira 给产品和测试看。只输出下面的格式，不要输出其它内容，不要修改任何文件：`,
     '', ...J.CAUSE_SECTIONS.flatMap((s) => [s, '……']), '【备注】', '……', '',
@@ -153,17 +180,22 @@ async function writeBackIssue(env, conf, issue, repos, pushedAll, draft) {
  */
 export async function runPostActions(env, draft) {
   const { post, cfg, ui, signal } = env;
-  const result = { commit: [], jira: [], notes: [] };
+  const result = { commit: [], jira: [], notes: [], incomplete: false };
   const note = (level, text) => { result.notes.push(text); ui.event('info', { level, text }); };
+  // 勾选了却没能执行（没仓库、没编号等）：收尾步骤标红，避免看起来像已完成
+  const warn = (text) => { result.incomplete = true; note('warn', text); };
 
   // Jira：先读单子（提交说明要用摘要）。编号即使不勾回写也用于提交说明
   const jc = J.getJiraConfig(cfg);
-  const keys = J.extractJiraKeys(env.task, jc.conf.projects);
+  const { keys, unfixed } = collectJiraKeys(env, jc.conf.projects);
   let conf = null, issues = [];
   if (post.jira) {
-    if (jc.missing.length) note('warn', `Jira 设置缺少：${jc.missing.join('、')}，不回写`);
-    else if (!keys.length) note('warn', '需求里没有识别到 Jira 编号，不回写');
-    else conf = { ...jc.conf, signal };
+    for (const u of unfixed) note('info', `[Jira] ${u.key} 标为未修复，不回写${u.why ? `（${u.why}）` : ''}`);
+    if (jc.missing.length) warn(`Jira 设置缺少：${jc.missing.join('、')}，不回写`);
+    else if (!keys.length) {
+      const t = '需求和步骤输出里都没有识别到已修复的 Jira 编号，不回写';
+      if (unfixed.length) note('info', t); else warn(t);   // 全部标为未修复是正常结果
+    } else conf = { ...jc.conf, signal };
   }
   if (conf) {
     for (const key of keys) {
@@ -179,12 +211,14 @@ export async function runPostActions(env, draft) {
   const repos = collectRepoChanges(env);
   const partial = repos.some((r) => r.partial);
   const hasChanges = repos.some((r) => r.files.length);
+  if (!env.baselines.length) warn('项目和代码目录（含下面 3 层子目录）里都没有 git 仓库，无法确定代码改动，不提交、不回写 Jira');
+  for (const r of repos) if (r.headMoved && r.files.length) note('warn', `[提交] ${r.name} 运行中切换了分支或有新提交，只处理当前分支 ${G.getCurrentBranch(r.dir) || '(分离HEAD)'} 上未提交的改动`);
   for (const r of repos) for (const f of r.skipped) note('warn', `[提交] ${r.name}/${f} 运行前就有未提交改动，本次未提交它，请自行处理`);
   if (partial) note('warn', '这条续跑记录缺少运行前快照，无法确定本次运行的全部改动，不自动提交、不回写 Jira');
 
   // 自动提交
   let pushedAll = false;
-  if (post.commit && !partial) {
+  if (post.commit && !partial && env.baselines.length) {
     if (!hasChanges) note('info', '[提交] 本次运行没有可提交的代码改动');
     else {
       const summary = (keys.length === 1 && issues[0]?.summary) || firstLine(env.task);
@@ -201,7 +235,7 @@ export async function runPostActions(env, draft) {
   }
 
   // 回写 Jira
-  if (conf && issues.length && !partial) {
+  if (conf && issues.length && !partial && env.baselines.length) {
     if (!hasChanges) note('warn', '[Jira] 本次运行没有代码改动，不回写');
     else {
       for (const issue of issues) {

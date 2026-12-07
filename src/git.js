@@ -92,8 +92,48 @@ export function finishMerge(dir) {
 }
 
 export function head(dir) { return must(git(dir, ['rev-parse', 'HEAD']), '读取 HEAD'); }
-export function diff(cwd, a, b) { return must(git(cwd, ['diff', '--binary', a, b]), '生成差异') + '\n'; }
-export function diffStat(cwd, a, b) { return git(cwd, ['diff', '--stat', a, b]).out.trim(); }
+// files：只看这些文件（惰性记录的仓库用来排除运行前已有的改动）；文件太多时不限定，避免命令行超长
+const onlyFiles = (files) => (files && files.length <= 300 ? ['--', ...files] : []);
+export function diff(cwd, a, b, files) { return must(git(cwd, ['diff', '--binary', a, b, ...onlyFiles(files)], { env: files ? LITERAL : undefined }), '生成差异') + '\n'; }
+export function diffStat(cwd, a, b, files) { return git(cwd, ['diff', '--stat', a, b, ...onlyFiles(files)], { env: files ? LITERAL : undefined }).out.trim(); }
+
+/** 工作区里有改动的文件（含未跟踪、不含忽略，重命名拆开），仓库相对路径；出错返回 null */
+export function statusFiles(dir) {
+  const r = git(dir, ['status', '--porcelain', '-z', '--no-renames', '--untracked-files=all']);
+  return r.code === 0 ? splitZ(r.out).map((e) => e.slice(3)) : null;
+}
+
+// 找子仓库时不进入的目录
+const SCAN_SKIP = new Set(['node_modules', 'bin', 'obj', 'dist', 'build', 'target', 'packages']);
+/** 目录本身不是 git 仓库时，往下找子仓库（最多 depth 层，找到仓库就不再往里找） */
+export function findRepos(dir, depth = 3, limit = 100) {
+  const found = [];
+  const walk = (d, left) => {
+    if (found.length >= limit) return;
+    let ents;
+    try { ents = fs.readdirSync(d, { withFileTypes: true }); } catch { return; }
+    if (d !== dir && ents.some((e) => e.name === '.git')) { found.push(d); return; }
+    if (left <= 0) return;
+    for (const e of ents) if (e.isDirectory() && !e.name.startsWith('.') && !SCAN_SKIP.has(e.name.toLowerCase())) walk(path.join(d, e.name), left - 1);
+  };
+  walk(dir, depth);
+  return found;
+}
+
+/**
+ * 惰性记录的仓库（运行前只记了 HEAD 和未提交文件，不拍快照）：结束时有新改动才补基准。
+ * 基准取当前 HEAD，只算当前未提交、且运行前不在未提交清单里的文件。返回 false 表示没有新改动。
+ */
+export function resolveLazy(b) {
+  if (!b.lazy || b.base) return !b.unchanged;
+  const headNow = git(b.dir, ['rev-parse', '--verify', '-q', 'HEAD']).out.trim();
+  const pre = new Set(b.preFiles || []);
+  const now = statusFiles(b.dir) || [];
+  if (!headNow || !now.some((f) => !pre.has(f))) { b.unchanged = true; return false; }
+  b.headMoved = headNow !== b.head || (b.branch !== undefined && getCurrentBranch(b.dir) !== b.branch);
+  b.base = headNow;
+  return true;
+}
 
 // ───────── 完成后自动提交 / 拉取 / 推送（用你自己的 git 身份，不跳过 hook） ─────────
 // 提交（可能跑 hook）和网络操作走异步子进程：不阻塞界面进程，可超时、可被"停止"打断

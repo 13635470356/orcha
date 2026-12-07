@@ -114,11 +114,14 @@ function stepDirsOf(steps, ctx, base) {
 /** 额外代码目录的说明：告诉子 agent 去哪里读写，以及哪些改动是运行前就有的（别当成本次任务的改动） */
 function dirsNote(dirs, env) {
   if (!dirs.length) return '';
+  const listDirty = (dirty) => `${dirty.slice(0, 30).map((x) => `    ${x}`).join('\n')}${dirty.length > 30 ? `\n    ……共 ${dirty.length} 项` : ''}`;
   const lines = dirs.map((d) => {
     const dirty = env.preDirty.get(dirKey(d));
-    if (!dirty?.length) return `- ${d}`;
-    const shown = dirty.slice(0, 30).map((x) => `    ${x}`).join('\n');
-    return `- ${d}\n  运行前已有以下未提交改动，不是本次任务产生的：\n${shown}${dirty.length > 30 ? `\n    ……共 ${dirty.length} 项` : ''}`;
+    // 目录下的子仓库运行前已有的未提交改动
+    const subs = (env.baselines || []).filter((b) => b.lazy && b.preFiles?.length && dirKey(b.parent || '') === dirKey(d))
+      .map((b) => `  子仓库 ${b.dir} 运行前已有以下未提交改动，不是本次任务产生的：\n${listDirty(b.preFiles)}`);
+    const head = dirty?.length ? `- ${d}\n  运行前已有以下未提交改动，不是本次任务产生的：\n${listDirty(dirty)}` : `- ${d}`;
+    return [head, ...subs].join('\n');
   });
   return `\n\n【相关代码目录】本任务还涉及以下目录（不在当前工作目录内，可以直接读写）：\n${lines.join('\n')}`;
 }
@@ -290,10 +293,24 @@ async function callOnce(toolId, prompt, env, info) {
 // 并行子 agent 同时提问时，排队一个一个问你
 function withLock(env, fn) { const r = env.askQ.p.then(fn); env.askQ.p = r.catch(() => {}); return r; }
 
+/** 勾选了完成后提交 / 回写 Jira 时，告诉改代码的子 agent：别自己做，并用 [[JIRA]] 清单交代处理了哪些单子（postrun.js 读取） */
+function postRules(env, info) {
+  const { commit, jira } = env.post || {};
+  if (env.dryRun || info.mode !== 'edit' || info.stepId === '_post' || !(commit || jira)) return '';
+  const lines = ['', '', '---', '【完成后的收尾】工作流结束后会自动' + [commit && '提交并推送本次改动', jira && '回写 Jira 并流转状态'].filter(Boolean).join('、') + '：'];
+  if (commit) lines.push('- 不要自己 git commit / push；');
+  if (jira) lines.push(
+    '- 不要自己回写或流转 Jira；',
+    '- 如果本次处理了 Jira 单子（包括你自己查询到的），在最终回复末尾按下面的格式逐个列出，只有「已修复」的单子会被回写：',
+    '[[JIRA]]', '<编号> 已修复', '<编号> 未修复：一句话原因', '[[/JIRA]]',
+    '  没有处理任何 Jira 单子就不要输出这一段。');
+  return lines.join('\n');
+}
+
 async function callTool(toolId, basePrompt, env, info) {
   const useAsk = !env.quiet && (info.ask ?? env.wf.askUser ?? true);
   const dirs = info.dirs || env.dirs;
-  const prompt = basePrompt + dirsNote(dirs, env) + HEADLESS_RULES + (env.quiet ? QUIET_RULES : useAsk ? ASK_PROTOCOL : '');
+  const prompt = basePrompt + dirsNote(dirs, env) + postRules(env, info) + HEADLESS_RULES + (env.quiet ? QUIET_RULES : useAsk ? ASK_PROTOCOL : '');
   const qa = [];
   // 两种自动重跑各一次：输出不合格（带提醒重跑）、自动执行阶段的执行失败
   let retry = 0, retriedBad = false, retriedFail = false, note = '';
@@ -739,7 +756,7 @@ async function runPost(env) {
   try {
     env.postResult = await runPostActions(env, draft);
     addArtifact(env, { title: '提交与 Jira 回写', file: path.join(env.runDir, 'post.md'), stepId: '_post' });
-    failed = [...env.postResult.commit, ...env.postResult.jira].some((r) => r.error);
+    failed = env.postResult.incomplete || [...env.postResult.commit, ...env.postResult.jira].some((r) => r.error);
   } catch (e) {
     if (env.signal?.aborted) throw e;
     failed = true;
@@ -757,19 +774,32 @@ function takeBaselines(env, wf, ctx, { recordDirty = true, partial = false } = {
   const allDirs = uniqDirs([...env.dirs, ...stepDirsOf(wf.steps, ctx, cwd)]);
   const repoRoot = (d) => { const r = G.git(d, ['rev-parse', '--show-toplevel']); return r.code === 0 ? path.resolve(r.out.trim()) : null; };
   const seen = new Set(), names = new Set();
+  const uniqName = (root) => {
+    let name = path.basename(root);
+    for (let i = 2; names.has(name.toLowerCase()); i++) name = `${path.basename(root)}-${i}`;
+    names.add(name.toLowerCase());
+    return name;
+  };
   const cwdRoot = repoRoot(cwd);
   if (cwdRoot) { G.ensureExcluded(cwd); seen.add(dirKey(cwdRoot)); baselines.push({ dir: cwd, name: '', base: G.snapshot(cwd, 'aiflow: 运行前'), partial }); }
   for (const d of allDirs) {
     const root = repoRoot(d);
-    if (!root) continue;
+    if (!root) {
+      // 目录本身不是仓库（如多个仓库的上级目录）：子仓库只记 HEAD 和未提交文件，结束时有改动再补基准（G.resolveLazy）
+      for (const sub of G.findRepos(d)) {
+        const r = repoRoot(sub);
+        if (!r || seen.has(dirKey(r))) continue;
+        seen.add(dirKey(r));
+        const preFiles = G.statusFiles(r) || [];
+        baselines.push({ dir: r, name: uniqName(r), lazy: true, parent: d, head: G.git(r, ['rev-parse', '--verify', '-q', 'HEAD']).out.trim(), branch: G.getCurrentBranch(r), preFiles, partial });
+      }
+      continue;
+    }
     // 只列这个目录下运行前已有的改动
     if (recordDirty) env.preDirty.set(dirKey(d), G.git(d, ['status', '--porcelain', '--', '.']).out.split('\n').filter(Boolean));
     if (seen.has(dirKey(root))) continue;   // 同一个仓库只拍一次快照
     seen.add(dirKey(root));
-    let name = path.basename(root);
-    for (let i = 2; names.has(name.toLowerCase()); i++) name = `${path.basename(root)}-${i}`;
-    names.add(name.toLowerCase());
-    baselines.push({ dir: root, name, base: G.snapshot(root, 'aiflow: 运行前'), partial });
+    baselines.push({ dir: root, name: uniqName(root), base: G.snapshot(root, 'aiflow: 运行前'), partial });
   }
   return baselines;
 }
@@ -810,7 +840,7 @@ export async function runWorkflow(wf, { task, inputs, cfg, cwd, ui, dryRun = fal
     if (plan) {
       // 沿用最初的运行前快照，代码变更覆盖整个过程；快照已不存在（旧记录或被 git gc 清掉）的仓库只能从现在开始记，另存一份
       const old = plan.run.baselines || [];
-      const alive = (b) => G.git(b.dir, ['cat-file', '-e', `${b.base}^{commit}`]).code === 0;
+      const alive = (b) => (b.lazy && !b.base) || G.git(b.dir, ['cat-file', '-e', `${b.base}^{commit}`]).code === 0;
       if (!old.length) {
         env.baselines = takeBaselines(env, wf, ctx, { recordDirty: false, partial: true });
         ui.event('info', { level: 'warn', text: '这条记录没有保存运行前快照，代码变更只记录继续执行这部分，另存为 changes*.resumed.diff' });
@@ -859,13 +889,16 @@ export async function runWorkflow(wf, { task, inputs, cfg, cwd, ui, dryRun = fal
     // 本次运行带来的全部代码改动（与运行前的工作区快照对比，不含你运行前已有的改动）
     for (const b of dryRun ? [] : env.baselines) {
       try {
+        if (!G.resolveLazy(b)) continue;
         const after = G.snapshot(b.dir, 'aiflow: 运行后');
-        const d = G.diff(b.dir, b.base, after);
+        // 惰性记录的仓库没有运行前内容，排除运行前就未提交的文件
+        const only = b.lazy ? G.listChangedFiles(b.dir, b.base, after).filter((f) => !(b.preFiles || []).includes(f)) : undefined;
+        const d = only?.length === 0 ? '' : G.diff(b.dir, b.base, after, only);
         if (d.trim()) {
           const tag = `${b.name ? `.${b.name}` : ''}${b.partial ? '.resumed' : ''}`;
           const file = path.join(runDir, `changes${tag}.diff`);
           fs.writeFileSync(file, d);
-          fs.writeFileSync(path.join(runDir, `changes${tag}.stat.txt`), G.diffStat(b.dir, b.base, after));
+          fs.writeFileSync(path.join(runDir, `changes${tag}.stat.txt`), G.diffStat(b.dir, b.base, after, only));
           const label = [b.partial ? '继续执行部分' : '', b.name].filter(Boolean).join(' · ');
           addArtifact(env, { title: label ? `代码变更（${label}）` : '代码变更', file, stepId: '_changes', kind: 'diff' });
         }
