@@ -14,6 +14,7 @@ const DEFAULT_CONFIG = {
   overrides: {},       // id -> 覆盖注册表字段，例如 { "agy": { "promptVia": "stdin" } }
   custom: {},          // 自定义工具，字段同注册表
   defaultTimeoutMin: 30,
+  fullStreamLog: false, // 是否在 *.stream.jsonl 中记录全部原始流事件（默认过滤思考计数、心跳等无用事件）
 };
 
 export function loadConfig() {

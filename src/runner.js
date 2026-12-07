@@ -171,6 +171,14 @@ function summarizeInput(inp = {}) {
   const s = v ? String(v) : JSON.stringify(inp);
   return s.length > 160 ? s.slice(0, 157) + '...' : s;
 }
+/** 写 stream.jsonl 时默认跳过的无用流事件（逐 token 思考计数、心跳、进度等）；开启 fullStreamLog 后全部记录 */
+export function isNoisyStreamEvent(line) {
+  let ev;
+  try { ev = JSON.parse(line); } catch { return false; }
+  return ev?.type === 'tool_progress' || ev?.type === 'stream_event'
+    || (ev?.type === 'system' && (ev.subtype === 'thinking_tokens' || ev.subtype === 'task_progress'));
+}
+
 function claudeStreamHandler(ui, tool, stepId, state) {
   return (stream, line) => {
     if (stream === 'stderr') return ui.event('tool-line', { tool, stepId, stream, text: line });
@@ -263,14 +271,19 @@ async function callOnce(toolId, prompt, env, info) {
 
   const state = {};
   fs.mkdirSync(path.join(runDir, 'outputs'), { recursive: true });
-  // claude 的原始事件流原样留档，出错时（如 API 400）可以看到出错前做了什么
+  // claude 的事件流留档，出错时（如 API 400）可以看到出错前做了什么；默认过滤思考计数、心跳等无用事件
   const streamFile = def.stream === 'claude-json' ? path.join(runDir, 'outputs', `${base}.stream.jsonl`) : null;
   const rawLog = streamFile ? fs.createWriteStream(streamFile) : null;
+  const fullStreamLog = !!cfg.fullStreamLog;
   const handle = def.stream === 'claude-json'
     ? claudeStreamHandler(ui, toolId, info.stepId, state)
     : (stream, text) => ui.event('tool-line', { tool: toolId, stepId: info.stepId, stream, text });
   const onLine = rawLog
-    ? (stream, line) => { rawLog.write(stream === 'stderr' ? JSON.stringify({ aiflow_stderr: line }) + '\n' : line + '\n'); handle(stream, line); }
+    ? (stream, line) => {
+      if (stream === 'stderr') rawLog.write(JSON.stringify({ aiflow_stderr: line }) + '\n');
+      else if (fullStreamLog || !isNoisyStreamEvent(line)) rawLog.write(line + '\n');
+      handle(stream, line);
+    }
     : handle;
   const t0 = Date.now();
   const res = await runStreaming(exe, args, {

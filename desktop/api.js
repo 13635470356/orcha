@@ -131,10 +131,10 @@ export function createApi({ send, platform = {}, scheduler = true, owner = 'desk
     },
     'tools:skills': (id, cwd) => inspectSkills(toolDef(loadConfig(), id), cwd || process.cwd()),
 
-    'config:get': () => { const c = loadConfig(); return { defaultTimeoutMin: c.defaultTimeoutMin, overrides: c.overrides, custom: c.custom, integrations: c.integrations || {}, commit: c.commit || {}, jiraDefaults: JIRA_DEFAULTS }; },
+    'config:get': () => { const c = loadConfig(); return { defaultTimeoutMin: c.defaultTimeoutMin, fullStreamLog: !!c.fullStreamLog, overrides: c.overrides, custom: c.custom, integrations: c.integrations || {}, commit: c.commit || {}, jiraDefaults: JIRA_DEFAULTS }; },
     'config:save': (patch) => {
       const cfg = loadConfig();
-      for (const k of ['defaultTimeoutMin', 'overrides', 'custom', 'integrations', 'commit']) if (k in patch) cfg[k] = patch[k];
+      for (const k of ['defaultTimeoutMin', 'fullStreamLog', 'overrides', 'custom', 'integrations', 'commit']) if (k in patch) cfg[k] = k === 'fullStreamLog' ? !!patch[k] : patch[k];
       saveConfig(cfg);
       return true;
     },

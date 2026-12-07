@@ -313,6 +313,7 @@ async function loadSettings() {
   document.querySelectorAll('.desktop-only').forEach((el) => (el.hidden = !A.desktop));
   $('#settings-path').textContent = `配置目录：${info.home}`;
   $('#set-timeout').value = cfg.defaultTimeoutMin;
+  $('#set-full-stream').checked = !!cfg.fullStreamLog;
   $('#set-overrides').value = JSON.stringify(cfg.overrides || {}, null, 2);
   $('#set-custom').value = JSON.stringify(cfg.custom || {}, null, 2);
   const it = cfg.integrations || {};
@@ -347,7 +348,7 @@ $('#settings-save').addEventListener('click', guard(async () => {
     },
   };
   const commit = { protectedBranches: v('#set-protected') };
-  await call('config:save', { defaultTimeoutMin: Number($('#set-timeout').value) || 30, overrides, custom, integrations, commit });
+  await call('config:save', { defaultTimeoutMin: Number($('#set-timeout').value) || 30, fullStreamLog: $('#set-full-stream').checked, overrides, custom, integrations, commit });
   await call('app:saveSettings', { maxConcurrent: Number($('#set-max').value) || 3, trayOnClose: $('#set-tray').checked, openAtLogin: $('#set-login').checked });
   toast('已保存。改了工具配置的话，到"工具"页重新检测。');
 }));
