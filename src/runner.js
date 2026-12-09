@@ -347,6 +347,24 @@ const QUIET_RULES = `
 ---
 【自动执行阶段】方案已经由需求方拍板，执行过程中不要再向需求方提问。遇到不确定或方案没写到的地方，按最合理的默认做法继续，并把"问题 / 你的处理方式 / 理由"追加到 docs/orcha/ISSUES.md（没有就新建），最终回复里也列出这些条目。`;
 
+// 无人值守模式（未进 autoAfter，如 quick/定时任务）：不注入 ASK 协议，按推荐执行并在交付说明里写明假设
+const AUTO_QUIET_RULES = `
+
+---
+【无人值守模式】当前由 orcha 无人值守运行，不要输出 [[ASK]] 向需求方提问。遇到可选项或待确认细节时，按你的推荐方案直接执行，并在最终交付说明中明确列出所做假设与选择依据。`;
+
+/** T2.5 检测技能确认门停止标志（如 bug-fix 3.1 停在"等待用户确认"+选项/T2/T3），提取推荐选项 */
+export function detectSkillConfirmGate(out) {
+  const text = String(out || '');
+  const hasStop = /(?:等待用户确认|请用户确认|请确认(?:修复)?方案|等待确认后(?:继续|执行)|确认后(?:再|继续)|停在\s*3\.1|等待.*?拍板)/i.test(text);
+  const hasOpts = /(?:推荐|方案\s*[A-Z1-9]|选项\s*[A-Z1-9]|\bT[23]\b)/i.test(text);
+  if (!hasStop || !hasOpts) return { hit: false, choice: '' };
+  const rec = text.match(/推荐(?:方案|选项)?\s*[:：是为]?\s*[「『"'\[]?([^\n。；，,;（(\]」』"']{1,60})/);
+  const firstOpt = text.match(/(?:方案|选项)\s*([A-Z1-9](?:[：:\s][^\n。；]{0,30})?)/);
+  const choice = (rec?.[1] || (firstOpt ? firstOpt[0] : '推荐方案')).trim();
+  return { hit: true, choice };
+}
+
 /** 输出是否满足步骤的 expect 约定；返回不合格原因，合格返回空串 */
 function checkExpect(expect, out) {
   if (!expect) return '';
@@ -530,10 +548,11 @@ function fmtHHmm(ms) {
 async function callTool(toolId, basePrompt, env, info) {
   const def = toolDef(env.cfg, toolId);
   const resumable = canResume(def);
-  const useAsk = !env.quiet && (info.ask ?? env.wf.askUser ?? true);
+  const useAsk = !unattended(env) && (info.ask ?? env.wf.askUser ?? true);
   const dirs = info.dirs || env.dirs;
   const hRules = headlessRulesFor(env, def, info);
-  const suffix = hRules + (env.quiet ? QUIET_RULES : useAsk ? ASK_PROTOCOL : '');
+  const quietSuffix = env.quiet ? QUIET_RULES : env.autoApprove ? AUTO_QUIET_RULES : (useAsk ? ASK_PROTOCOL : '');
+  const suffix = hRules + quietSuffix;
   const fullPrompt = basePrompt + dirsNote(dirs, env) + postRules(env, info) + suffix;
   const stepKey = `step:${info.stepId}:${toolId}`;
   const groupKey = info.sessionGroup ? `group:${info.sessionGroup}` : null;
@@ -561,14 +580,16 @@ async function callTool(toolId, basePrompt, env, info) {
   };
 
   const qa = [];
-  // 两种自动重跑各一次：输出不合格（带提醒重跑）、自动执行阶段的执行失败；另加一次续接失败兜底与限额等待重试
-  let retry = 0, retriedBad = false, retriedFail = false, resumeFallbackTried = false, quotaRetries = 0;
-  let note = '', badReason = '', modeHint = info.isRedo ? 'redo' : 'start';
+  // 两种自动重跑各一次：输出不合格（带提醒重跑）、自动执行阶段的执行失败；另加一次续接失败兜底、限额等待重试与技能确认门两段式派发
+  let retry = 0, retriedBad = false, retriedFail = false, resumeFallbackTried = false, quotaRetries = 0, skillGateDispatched = false;
+  let note = '', badReason = '', modeHint = info.isRedo ? 'redo' : 'start', skillGateAuth = '';
   for (let round = 0; ; round++) {
     const useResume = resumable && !!curSess?.id;
     let sendPrompt;
     if (!useResume) {
-      sendPrompt = fullPrompt + note + (qa.length ? `\n\n【需求方已回答的问题】\n${qa.join('\n\n')}` : '');
+      sendPrompt = fullPrompt + note + (skillGateAuth ? `\n\n${skillGateAuth}` : '') + (qa.length ? `\n\n【需求方已回答的问题】\n${qa.join('\n\n')}` : '');
+    } else if (modeHint === 'skill-gate') {
+      sendPrompt = `${skillGateAuth}${postRules(env, info)}${suffix}`;
     } else if (modeHint === 'quota') {
       sendPrompt = `刚才触发了接口限额，现在限额已恢复。请从上次中断处继续完成当前任务，输出完整交付物。${suffix}`;
     } else if (modeHint === 'ask') {
@@ -649,7 +670,22 @@ async function callTool(toolId, basePrompt, env, info) {
       if (a === 'r') { if (bad) { badReason = bad; modeHint = 'bad'; } else { modeHint = 'start'; } retry++; round--; continue; }
       return out;
     }
-    if (!asked) return out;
+    if (!asked) {
+      // T2.5 无人值守两段式派发：检测到技能确认门停止标志（如 bug-fix 3.1 等待用户确认 + T2/T3 选项）时，提取推荐选项并带授权重派一次
+      if (env.autoApprove && !info.internal && !skillGateDispatched) {
+        const gate = detectSkillConfirmGate(out);
+        if (gate.hit) {
+          skillGateDispatched = true;
+          skillGateAuth = `用户已选定 ${gate.choice}（由 orcha 无人值守按推荐授权）。请基于该授权继续执行并完成全部修改与验证，在交付说明及产物（如 T4）中写明授权来源为“orcha 无人值守按推荐授权”及所选选项「${gate.choice}」。`;
+          modeHint = 'skill-gate';
+          env.ui.event('info', { level: 'info', text: `[${toolId}] 检测到技能确认门，无人值守按推荐选项「${gate.choice}」重新派发` });
+          env.log.push({ step: info.stepId, tool: toolId, skillGateChoice: gate.choice, decision: 'auto-authorize', at: new Date().toISOString() });
+          saveRun(env);
+          continue;
+        }
+      }
+      return out;
+    }
     const questions = asked[1].trim();
     modeHint = 'ask';
     if (env.autoApprove || round >= (info.maxAsks ?? 5)) {

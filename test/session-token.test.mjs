@@ -9,7 +9,7 @@ process.env.ORCHA_HOME = path.join(tmp, 'home');
 
 const SRC = new URL('../src/', import.meta.url).href;
 const { createStreamHandler, isNoisyStreamEvent, diffTokens } = await import(SRC + 'stream.js');
-const { runWorkflow, canResume, encodeClaudeProjectDir, readClaudeSessionUsage, fillArgs, planResume, parseQuotaError } = await import(SRC + 'runner.js');
+const { runWorkflow, canResume, encodeClaudeProjectDir, readClaudeSessionUsage, fillArgs, planResume, parseQuotaError, detectSkillConfirmGate } = await import(SRC + 'runner.js');
 const { computeStats, fmtTokens } = await import(SRC + 'stats.js');
 const { KNOWN_TOOLS } = await import(SRC + 'registry.js');
 const { toolDef } = await import(SRC + 'config.js');
@@ -190,7 +190,11 @@ process.stdin.on('end', () => {
 
   const sid = resumeId || (process.env.FORCE_SID || ('cl-sess-' + seq));
   let reply = '常规输出';
-  if (stdin.includes('TRIGGER_ASK') && !resumeId) {
+  if (stdin.includes('TRIGGER_SKILL_GATE') && !resumeId) {
+    reply = 'T2 根因已定位，T3 方案如下：\\n方案 A：最小改动修复\\n方案 B：重构接口\\n推荐：方案 A\\n当前停在 3.1，等待用户确认后继续执行。';
+  } else if (stdin.includes('用户已选定 方案 A（由 orcha 无人值守按推荐授权）')) {
+    reply = 'T4 交付完成（授权来源：orcha 无人值守按推荐授权，所选选项：方案 A）';
+  } else if (stdin.includes('TRIGGER_ASK') && !resumeId) {
     reply = '[[ASK]]\\n1. 选 A 还是 B？\\n[[/ASK]]';
   } else if (stdin.includes('我选 A')) {
     reply = '按 A 完成实现';
@@ -649,6 +653,24 @@ const mkCfg = () => ({
     && run23.calls[0].sessionId === run23.calls[1].sessionId
     && ui23.ev.some(([t, d]) => t === 'quota-wait' && d.text.startsWith('限额等待至 ')),
     JSON.stringify({ calls: run23.calls.map((c) => ({ ok: c.ok, sid: c.sessionId, resumed: c.resumed })) }));
+}
+
+// ── 14. T2.5 无人值守不注入 ASK 协议 + 技能确认门两段式派发 ──
+{
+  const g = detectSkillConfirmGate('T2 根因完成，方案 A/B，推荐：方案 A，等待用户确认后继续');
+  check('T2.5 detectSkillConfirmGate 提取推荐选项', g.hit && g.choice === '方案 A', JSON.stringify(g));
+
+  const proj = path.join(tmp, 'p-t25'); fs.mkdirSync(proj);
+  const wf = { name: 't25-test', steps: [{ id: 'impl', role: 'cl', prompt: 'TRIGGER_SKILL_GATE 修 bug' }] };
+  const r25 = await runWorkflow(wf, { task: 't25', cfg: mkCfg(), cwd: proj, ui: { event() {} }, autoApprove: true });
+  const run25 = JSON.parse(fs.readFileSync(path.join(r25.runDir, 'run.json'), 'utf8'));
+  const p0 = fs.readFileSync(run25.calls[0].promptFile, 'utf8');
+  const p1 = fs.readFileSync(run25.calls[1].promptFile, 'utf8');
+  const out1 = fs.readFileSync(run25.calls[1].outFile, 'utf8');
+  check('T2.5 无人值守注入 QUIET 变体而非 ASK 协议', p0.includes('【无人值守模式】') && !p0.includes('【拿不准时向需求方提问】'));
+  check('T2.5 两段式派发越过 3.1 确认门并在产物写明授权来源',
+    r25.ok && run25.calls.length === 2 && p1.includes('用户已选定 方案 A（由 orcha 无人值守按推荐授权）') && out1.includes('T4 交付完成'),
+    JSON.stringify({ calls: run25.calls.length, out1 }));
 }
 
 fs.rmSync(tmp, { recursive: true, force: true });
