@@ -353,7 +353,30 @@ async function callOnce(toolId, prompt, env, info) {
   const streamFile = hasParser ? path.join(runDir, 'outputs', `${base}.stream.jsonl`) : null;
   const rawLog = streamFile ? fs.createWriteStream(streamFile) : null;
   const fullStreamLog = !!cfg.fullStreamLog;
-  const handle = createStreamHandler(def.stream, ui, toolId, info.stepId, state, resumeSess?.cumTokens || null, resumeSess?.cumCost ?? null);
+  const expectModel = info.expectModel
+    || (info.role && typeof env.wf.expectModel === 'object' && !Array.isArray(env.wf.expectModel) ? env.wf.expectModel?.[info.role] : null)
+    || (typeof env.wf.expectModel === 'object' && !Array.isArray(env.wf.expectModel) ? env.wf.expectModel?.[toolId] : null)
+    || (typeof env.wf.expectModel === 'string' || Array.isArray(env.wf.expectModel) ? env.wf.expectModel : null);
+  const callAc = new AbortController();
+  const onParentAbort = () => callAc.abort(env.signal?.reason || 'user-stop');
+  if (env.signal) {
+    if (env.signal.aborted) onParentAbort();
+    else env.signal.addEventListener('abort', onParentAbort, { once: true });
+  }
+  let driftAborted = false;
+  const handle = createStreamHandler(def.stream, ui, toolId, info.stepId, state, resumeSess?.cumTokens || null, resumeSess?.cumCost ?? null, {
+    expectModel,
+    onModelDrift: ({ expected, actual }) => {
+      const msg = `[${toolId}] 检测到主会话模型漂移：预期 ${Array.isArray(expected) ? expected.join('/') : expected}，实际 ${actual}`;
+      ui.event('info', { level: 'warn', text: msg });
+      env.log.push({ step: info.stepId, tool: toolId, modelDrift: { expected, actual }, at: new Date().toISOString() });
+      if (unattended(env)) {
+        driftAborted = true;
+        env.stopReason = 'provider-drift';
+        callAc.abort('provider-drift');
+      }
+    },
+  });
   const onLine = rawLog
     ? (stream, line) => {
       if (stream === 'stderr') rawLog.write(JSON.stringify({ orcha_stderr: line }) + '\n');
@@ -365,10 +388,11 @@ async function callOnce(toolId, prompt, env, info) {
   const hb = setInterval(() => saveRun(env), 60000);
   hb.unref?.();
   const res = await runStreaming(exe, args, {
-    stdin, cwd, onLine, signal: env.signal, cliSigint: env.cli, env: def.env,
+    stdin, cwd, onLine, signal: callAc.signal, cliSigint: env.cli, env: def.env,
     timeoutMs: (info.timeoutMin ?? cfg.defaultTimeoutMin) * 60000,
   }).finally(() => {
     clearInterval(hb);
+    env.signal?.removeEventListener('abort', onParentAbort);
     return rawLog && new Promise((r) => rawLog.end(r));
   });
   if (env.signal?.aborted) {
@@ -380,14 +404,15 @@ async function callOnce(toolId, prompt, env, info) {
   const out = (hasParser ? state.result ?? '' : res.stdout).trim();
   const outFile = path.join(runDir, 'outputs', `${base}.md`);
   fs.writeFileSync(outFile, out);
-  const ok = !res.timedOut && res.code === 0 && !state.isError && !!out;
+  const ok = !driftAborted && !res.timedOut && res.code === 0 && !state.isError && !!out;
   const sessionId = state.sessionId || resumeSess?.id || null;
   // 中断无 result 且流内 assistant.usage 全为 0 时（如部分代理），尝试从 Claude 会话 jsonl 回填
   if (!state.tokens && sessionId && def.stream === 'claude-json') {
     const fb = readClaudeSessionUsage(cwd, sessionId);
     if (fb) { state.tokens = fb; state.partial = true; }
   }
-  Object.assign(call, { outFile, streamFile, ok, ms, cost: state.cost ?? null, tokens: state.tokens ?? null, ...(state.partial ? { partial: true } : {}), sessionId, timedOut: res.timedOut }); saveRun(env);
+  const models = state.models && Object.keys(state.models).length ? state.models : undefined;
+  Object.assign(call, { outFile, streamFile, ok, ms, cost: state.cost ?? null, tokens: state.tokens ?? null, ...(state.partial ? { partial: true } : {}), ...(models ? { models } : {}), ...(state.modelDrift ? { modelDrift: state.modelDrift } : {}), sessionId, timedOut: res.timedOut }); saveRun(env);
   ui.event('tool-done', { tool: toolId, stepId: info.stepId, ok, ms, code: res.code, timedOut: res.timedOut, cost: state.cost ?? null, tokens: state.tokens ?? null, sessionId, resumed: call.resumed, outFile });
   recordStat({
     workflow: env.wfName, step: info.stepId, role: info.role, tool: toolId, kind: 'headless', mode: info.mode, round: info.round || 0, ms, ok, code: res.code, timedOut: res.timedOut, outChars: out.length,
@@ -395,6 +420,10 @@ async function callOnce(toolId, prompt, env, info) {
     tokensIn: state.tokens?.in ?? null, tokensCacheRead: state.tokens?.cacheRead ?? null, tokensOut: state.tokens?.out ?? null, tokensTotal: state.tokens?.total ?? null,
     resumed: call.resumed,
   });
+  if (driftAborted) {
+    const d = state.modelDrift || {};
+    throw Object.assign(new Error(`主会话模型漂移：预期 ${Array.isArray(d.expected) ? d.expected.join('/') : d.expected}，实际 ${d.actual}`), { stopReason: 'provider-drift' });
+  }
   const err = res.timedOut ? '超时' : state.isError ? (state.errorText || out || (res.stderr || '').trim()) : (res.stderr || '').trim() || (res.code !== 0 ? `退出码 ${res.code}` : '');
   return { out, ok, err, sessionId, cumTokens: state.cumTokens || resumeSess?.cumTokens || null, cumCost: state.cumCost ?? resumeSess?.cumCost ?? null };
 }
@@ -796,7 +825,7 @@ async function runOne(step, ctx, env, depth, inLane = false, siblings = null) {
   }
   const warn = (t) => ui.event('info', { level: 'warn', text: t });
   const isRedo = ctx.redoTo === step.id;
-  const info = { stepId: step.id, title: step.title || step.id, role: step.role, mode: step.mode || 'read', model: step.model || null, timeoutMin: step.timeoutMin, ask: step.ask, maxAsks: step.maxAsks, extraArgs: step.args, expect: step.expect,
+  const info = { stepId: step.id, title: step.title || step.id, role: step.role, mode: step.mode || 'read', model: step.model || null, expectModel: step.expectModel || null, timeoutMin: step.timeoutMin, ask: step.ask, maxAsks: step.maxAsks, extraArgs: step.args, expect: step.expect,
     sessionGroup: step.session || null, isRedo, redoFeedback: isRedo ? ctx.feedback : '',
     iter: ctx.iter, iterTag: iterTag(ctx), dirs: uniqDirs([...env.dirs, ...resolveDirs(step.dirs, env.rootCwd, ctx)]) };
 

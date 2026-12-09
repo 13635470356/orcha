@@ -197,6 +197,15 @@ process.stdin.on('end', () => {
     reply = '新会话兜底成功';
   }
 
+  if (stdin.includes('TRIGGER_DRIFT')) {
+    console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: sid, model: 'glm-5.4', tools: [] }));
+    console.log(JSON.stringify({ type: 'assistant', parent_tool_use_id: null, message: { id: 'dm1', model: 'glm-5.4', content: [{ type: 'text', text: 'step1' }] } }));
+    console.log(JSON.stringify({ type: 'assistant', parent_tool_use_id: 'toolu_sub', message: { id: 'dm_sub', model: 'claude-sonnet-5', content: [{ type: 'text', text: 'sub' }] } }));
+    console.log(JSON.stringify({ type: 'assistant', parent_tool_use_id: null, message: { id: 'dm2', model: 'claude-opus-5', content: [{ type: 'text', text: 'drifted' }] } }));
+    console.log(JSON.stringify({ type: 'result', session_id: sid, result: 'drifted-done', total_cost_usd: 0.1, is_error: false, model_usage_since_last_result: { 'claude-opus-5': { inputTokens: 100, cacheReadInputTokens: 100, outputTokens: 10, costUSD: 0.1 } } }));
+    return;
+  }
+
   console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: sid, model: 'test-model', tools: [] }));
   console.log(JSON.stringify({ type: 'system', subtype: 'thinking_tokens', estimated_tokens: 1 }));
   console.log(JSON.stringify({
@@ -429,6 +438,31 @@ const mkCfg = () => ({
   check('T1.7 toolDef env 深合并保留内置变量',
     claudeDef.env?.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS === '1' && claudeDef.env?.CLAUDE_CODE_SUBAGENT_MODEL === 'sonnet',
     JSON.stringify(claudeDef.env));
+}
+
+// ── 8. T1.4 主会话模型记录与漂移检测 ──
+{
+  const drifts = [];
+  const st = {};
+  const h = createStreamHandler('claude-json', mkUi(), 'claude', 'm1', st, null, null, { expectModel: 'glm-5.4', onModelDrift: (d) => drifts.push(d) });
+  h('stdout', JSON.stringify({ type: 'assistant', parent_tool_use_id: null, message: { id: 'a1', model: 'glm-5.4' } }));
+  h('stdout', JSON.stringify({ type: 'assistant', parent_tool_use_id: 'toolu_sub1', message: { id: 'a_sub', model: 'claude-opus-5-5' } }));
+  check('T1.4 子代理换模型不告警且不计入主会话 models', drifts.length === 0 && st.models?.['glm-5.4'] === 1 && !st.models?.['claude-opus-5-5'], JSON.stringify({ drifts, models: st.models }));
+
+  h('stdout', JSON.stringify({ type: 'assistant', parent_tool_use_id: null, message: { id: 'a2', model: 'claude-opus-5' } }));
+  check('T1.4 主会话从 glm-5.4 变成 opus 能识别漂移', drifts.length === 1 && drifts[0].actual === 'claude-opus-5' && st.models['claude-opus-5'] === 1, JSON.stringify({ drifts, models: st.models }));
+
+  // 无人值守漂移终止并记 stopReason=provider-drift；有人值守发告警继续
+  const proj = path.join(tmp, 'p-t14'); fs.mkdirSync(proj);
+  const wf = { name: 't14-test', expectModel: 'glm-5.4', steps: [{ id: 's1', role: 'cl', ask: false, prompt: 'TRIGGER_DRIFT' }] };
+  const rUnatt = await runWorkflow(wf, { task: 'drift-auto', cfg: mkCfg(), cwd: proj, ui: { event() {} }, autoApprove: true });
+  const runUnatt = JSON.parse(fs.readFileSync(path.join(rUnatt.runDir, 'run.json'), 'utf8'));
+  check('T1.4 无人值守漂移终止且 stopReason=provider-drift', !rUnatt.ok && runUnatt.stopReason === 'provider-drift' && runUnatt.calls[0].models?.['claude-opus-5'] === 1, JSON.stringify({ ok: rUnatt.ok, stopReason: runUnatt.stopReason, models: runUnatt.calls[0].models }));
+
+  const uiAtt = mkUi();
+  const rAtt = await runWorkflow(wf, { task: 'drift-att', cfg: mkCfg(), cwd: proj, ui: uiAtt, autoApprove: false });
+  const runAtt = JSON.parse(fs.readFileSync(path.join(rAtt.runDir, 'run.json'), 'utf8'));
+  check('T1.4 有人值守漂移发告警但不终止', rAtt.ok && uiAtt.ev.some(([t, d]) => t === 'info' && d.level === 'warn' && d.text.includes('模型漂移')) && !runAtt.calls[0].models?.['claude-sonnet-5'], JSON.stringify({ ok: rAtt.ok, models: runAtt.calls[0].models }));
 }
 
 fs.rmSync(tmp, { recursive: true, force: true });

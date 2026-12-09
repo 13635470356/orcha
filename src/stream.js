@@ -9,6 +9,8 @@
 //   cumTokens: { in, cacheRead, out, total } | null     累计口径（跨 --resume 续接时用于算增量）
 //   cumCost: number | null                              累计费用（无增量字段时跨续接算增量）
 //   partial: boolean | undefined                        无 result 事件时按消息兜底累加的标记
+//   models: Record<string, number> | undefined          主会话（parent_tool_use_id 为空）各实际模型出现次数
+//   modelDrift: { expected, actual } | undefined        检测到主会话模型漂移时的信息
 
 /** 构造归一化 Token 对象：in = 未缓存输入（含 cache_creation），cacheRead = 缓存读，out = 输出（含推理） */
 export function makeTokens(inUncached = 0, cacheRead = 0, out = 0) {
@@ -67,12 +69,25 @@ function sumModelUsageMap(map) {
   return { tokens: makeTokens(i, c, o), cost: hasCost ? cost : null };
 }
 
+function matchesExpectedModel(actual, expectModel) {
+  if (!expectModel) return true;
+  const list = Array.isArray(expectModel) ? expectModel : [expectModel];
+  const a = String(actual || '').toLowerCase();
+  return list.some((e) => {
+    const t = String(e || '').toLowerCase();
+    return t && (a === t || a.includes(t));
+  });
+}
+
 /** Claude Code（同时兼容 Cursor / Qwen 等相似 stream-json） */
-function claudeHandler(ui, tool, stepId, state, prevCum = null, prevCumCost = null) {
+function claudeHandler(ui, tool, stepId, state, prevCum = null, prevCumCost = null, opts = null) {
   let lastText = '';
   let hasResult = false;
   let anonIdx = 0;
   const msgUsage = new Map();
+  const seenMainModelIds = new Set();
+  let firstMainModel = null;
+  let driftReported = false;
   const sumFallbackUsage = () => {
     let i = 0, c = 0, o = 0;
     for (const u of msgUsage.values()) {
@@ -91,6 +106,24 @@ function claudeHandler(ui, tool, stepId, state, prevCum = null, prevCumCost = nu
       const n = (x) => (Array.isArray(x) ? x.length : 0);
       ui.event('tool-meta', { tool, stepId, text: `模型 ${ev.model || '?'} · 工具 ${n(ev.tools)} · MCP ${n(ev.mcp_servers)} · 斜杠命令/skill ${n(ev.slash_commands) + n(ev.skills)} · 插件 ${n(ev.plugins)}` });
     } else if (ev.type === 'assistant') {
+      // T1.4: 只统计 parent_tool_use_id 为空的主会话 assistant 消息里的 message.model（子代理换模型不误报）
+      if (!ev.parent_tool_use_id && ev.message?.model) {
+        const m = String(ev.message.model);
+        const mid = ev.message?.id || ev.uuid;
+        if (!mid || !seenMainModelIds.has(mid)) {
+          if (mid) seenMainModelIds.add(mid);
+          state.models ||= {};
+          state.models[m] = (state.models[m] || 0) + 1;
+          if (!firstMainModel) firstMainModel = m;
+          const expectModel = opts?.expectModel;
+          const bad = expectModel ? !matchesExpectedModel(m, expectModel) : (m !== firstMainModel);
+          if (bad && !driftReported) {
+            driftReported = true;
+            state.modelDrift = { expected: expectModel || firstMainModel, actual: m };
+            opts?.onModelDrift?.(state.modelDrift);
+          }
+        }
+      }
       // 中断兜底：对全部 assistant 消息（含 parent_tool_use_id 不为空的子代理消息）按 message.id 去重累加 usage
       const u = ev.message?.usage;
       if (u && typeof u === 'object') {
@@ -367,8 +400,8 @@ export function hasStreamParser(streamType) {
 }
 
 /** 创建对应工具的流事件处理器；未知或未配置 stream 时返回普通逐行输出处理器 */
-export function createStreamHandler(streamType, ui, tool, stepId, state, prevCum = null, prevCumCost = null) {
+export function createStreamHandler(streamType, ui, tool, stepId, state, prevCum = null, prevCumCost = null, opts = null) {
   const fn = HANDLERS[streamType];
-  if (fn) return fn(ui, tool, stepId, state, prevCum, prevCumCost);
+  if (fn) return fn(ui, tool, stepId, state, prevCum, prevCumCost, opts);
   return (stream, text) => ui.event('tool-line', { tool, stepId, stream, text });
 }
