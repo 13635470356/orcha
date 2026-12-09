@@ -19,10 +19,10 @@ npm link          # 之后任意目录可用 orcha 命令
 ```powershell
 orcha detect                 # 扫描本机工具，自动选主工具
 orcha main claude            # 设主工具
-orcha wf show default        # 看默认工作流的分工
+orcha wf show team           # 看团队工作流的分工
 cd 你的项目
-orcha run default --task "给后台加一个用户导出 Excel 的功能"
-orcha run default --task-file 需求.md --dry-run   # 只看每步会调用什么，不真正执行
+orcha run team --task "给后台加一个用户导出 Excel 的功能"
+orcha run team --task-file 需求.md --dry-run   # 只看每步会调用什么，不真正执行
 orcha run quick --task "..." --dir D:\code\web --dir D:\code\server   # 代码在项目文件夹之外时，用 --dir 授权子 agent 读写
 ```
 
@@ -65,7 +65,7 @@ orcha run quick --task "..." --dir D:\code\web --dir D:\code\server   # 代码�
 
 ## 需求分支、完成后自动提交与回写 Jira
 
-运行任务时可以按需开启需求分支、完成后提交和回写 Jira（`team` / `default` 工作流默认开启需求分支；`quick` 默认不开启以兼容现有修 bug 流程）：
+运行任务时可以按需开启需求分支、完成后提交和回写 Jira（`team` 工作流默认开启需求分支；`quick` 默认不开启以兼容现有修 bug 流程）：
 
 - **自动创建需求分支**（`--branch [名称]` / `--no-branch`）：仓库停在保护分支（默认 `master,main`）时，自动从当前提交派生需求分支（默认 `feature/<编号>-<摘要>`，不丢工作区改动）。单仓库在进入改代码步骤前即切换；多仓库上级目录在结束时仅对**实际有改动**的子仓库按需派生，不给无关仓库建空分支。方案步骤支持输出 `[[BRANCH]]分支名[[/BRANCH]]`，并在拍板弹窗确认/修改。
 - **完成后自动提交、拉取、推送**（`--commit`）：只提交本次运行改动的文件，按仓库分别处理（代码目录本身不是仓库时，处理它下面有新改动的子仓库）。保护分支未建新分支时只本地提交，不推送；循环到上限变成「完成（未达标）」时，支持在需求分支**仅做本地提交**（不推送、不回写 Jira）。
@@ -110,28 +110,25 @@ orcha run quick --task "WUYE-123 列表分页错误" --commit --jira
 - `agent` / `parallel` 步骤：后台运行，实时显示输出（Claude 会显示 🔧 工具/Skill 调用和费用）；拿不准时输出 [[ASK]]，主控停下来问你。
 - `orcha skills` 查看各工具装了什么；步骤里用 `"use": [...]` 点名要用的能力，用 `"args": [...]` 追加该步的 CLI 参数。
 
-内置工作流：`default`（完整流程）、`team`（OMC 深度访谈 → 共识方案 → 拍板后自动执行）、`quick`（小改动）。
+内置工作流：`team`（完整流程：OMC 深度访谈 → 共识方案 → 拍板后自动执行，不带工作流名时默认使用）、`quick`（小改动/修 Bug）。
 新增步骤类型 `interactive`、`loop`，通用字段 `when`、`use`、`args`、`ask`；`orcha stats` 查看工具表现。
 **完整说明见《orcha 使用手册》。**
 
-## 默认工作流（workflows/default.json）
+## 团队工作流（workflows/team.json）
 
 | # | 步骤 | 工具 | 说明 |
 |---|------|------|------|
-| 1 | 需求理解 | claude + agy **并行** | 各自独立分析 |
-| 2 | 交叉验证+方案 | 主工具 | 对比共识/分歧，出实施方案 |
-| 3 | **你拍板** | — | 可重做/手改 |
-| 4 | 保存方案 | — | docs/orcha/PLAN.md |
-| 5 | 后端/核心实现 | claude（长任务） | 可改代码 |
-| 6 | 前端实现 | agy（Gemini） | 可改代码 |
-| 7 | 整体审核 | codex（GPT） | 只读，查参数/接口/bug |
-| 8 | **你确认** | — | |
-| 9 | 修复 | 主工具 | 可改代码 |
+| 1 | 需求访谈 / 规格整理 | claude（前台交互或自动） | 输出 `docs/orcha/SPEC.md` |
+| 2 | 独立方案 + 共识循环 | agy + claude + codex | Planner / Architect / UX / Critic 多轮收敛 |
+| 3 | **你拍板** | — | 可退回改方案或改需求规格 |
+| 4 | 前后端并行实现 | claude + agy（worktree 并行） | 后端 ralph、前端按设计稿实现 |
+| 5 | 验收与 GPT 审查修复 | claude + codex | 核对接口、修复高危问题 |
+| 6 | 自动检查与交付汇报 | claude | 跑测试/构建并输出交付汇报 |
 
 ## 自定义分工
 
 ```powershell
-orcha wf init default     # 复制到 项目/.orcha/workflows/default.json
+orcha wf init team        # 复制到 项目/.orcha/workflows/team.json
 ```
 
 改 `roles` 就能换人，不用动步骤：

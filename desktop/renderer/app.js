@@ -447,7 +447,7 @@ async function loadRunForm() {
 }
 async function loadFormWorkflows() {
   const sel = $('#run-wf');
-  const prev = sel.value ? baseName(sel.value).replace(/\.json$/, '') : lsGet('wfname') || 'default';
+  const prev = sel.value ? baseName(sel.value).replace(/\.json$/, '') : lsGet('wfname') || 'team';
   const list = await call('wf:list', formCwd() || S.cwd);
   sel.innerHTML = '';
   for (const w of list) sel.append(h('option', { value: w.file, selected: w.name === prev }, `${w.name}（${scopeLabel[w.scope]}）— ${w.description}`));

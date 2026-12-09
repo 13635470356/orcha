@@ -137,7 +137,7 @@ export async function main(argv) {
         show(wf.steps, 0);
         console.log('');
       } else if (sub === 'init') {
-        const name = pos[2] || 'default';
+        const name = pos[2] || 'team';
         const src = path.join(BUILTIN_WF_DIR, `${name}.json`);
         const dest = path.join(workflowDirs(cwd)[0], `${name}.json`);
         fs.mkdirSync(path.dirname(dest), { recursive: true });
@@ -148,7 +148,7 @@ export async function main(argv) {
       break;
     }
     case 'run': {
-      const wf = loadWorkflow(cwd, pos[1] || 'default');
+      const wf = loadWorkflow(cwd, pos[1] || 'team');
       const task = opts['task-file'] ? fs.readFileSync(opts['task-file'], 'utf8') : opts.task;
       if (!task) throw new Error('需要 --task "需求描述" 或 --task-file 需求.md');
       const inputs = { files: (opts.file || []).map((f) => path.resolve(cwd, f)), links: opts.link || [], dirs: (opts.dir || []).map((d) => path.resolve(cwd, d)) };

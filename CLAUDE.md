@@ -16,7 +16,7 @@ orcha：本机 AI 编程 CLI 编排器。识别本机的 claude / codex / agy / 
 
 ```bash
 node bin/orcha.js detect                         # 扫描工具，写入 ~/.orcha/config.json
-node bin/orcha.js wf show default                # 查看工作流分工（校验 JSON 是否能解析）
+node bin/orcha.js wf show team                   # 查看工作流分工（校验 JSON 是否能解析）
 node bin/orcha.js run quick --task "..." --dry-run   # 只打印每步会调用什么，不真正执行子 agent
 node bin/orcha.js ui [--port 7788] [--no-open]   # 网页版（127.0.0.1 + 随机 token）
 npm start                                         # Electron 桌面版（= run-desktop.bat）
