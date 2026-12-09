@@ -721,6 +721,13 @@ const mkCfg = () => ({
     reviseSteps.every((s) => s && s.mode === 'edit' && s.docsOnly === true && s.when.includes('iter > 1') && s.expect?.includes === '审查意见处理')
     && saveSteps.every((s) => s && s.when.includes('iter === 1'))
     && Array.isArray(gatePlan.files) && gatePlan.files.includes('docs/orcha/PLAN.md'));
+
+  // T3.3 校验：SPEC-AMENDMENTS.md 通道 + 红线触发
+  const criticS = cons.find((s) => s.id === 'critic');
+  check('T3.3 SPEC 修订通道配置正确',
+    gatePlan.files.includes('docs/orcha/SPEC-AMENDMENTS.md')
+    && cons.find((s) => s.id === 'plan-revise').prompt.join('\n').includes('SPEC-AMENDMENTS.md')
+    && criticS.prompt.join('\n').includes('SPEC-AMENDMENTS.md'));
 }
 
 fs.rmSync(tmp, { recursive: true, force: true });
