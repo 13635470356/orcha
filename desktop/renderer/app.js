@@ -981,15 +981,20 @@ async function openStepDetail(view, stepId, title) {
 
 // 记录页
 const HS = { list: [], cur: null };
-const statusLabel = { done: '完成', 'done-unmet': '完成（未达标）', failed: '失败', stopped: '已停止', running: '运行中' };
+const statusLabel = { done: '完成', 'done-unmet': '完成（未达标）', 'done-arbitrated': '完成（AI拍板）', 'awaiting-approval': '待拍板', failed: '失败', stopped: '已停止', running: '运行中' };
+const stopReasonLabel = { 'user-stop': '手动停止', 'app-exit': '程序退出', crash: '异常退出', timeout: '超时', 'provider-drift': '渠道模型漂移', budget: '预算超限' };
+const runStatusBadge = (r) => (r.status === 'running' && r.stale
+  ? { cls: 'stopped', text: '已中断（原因未知）' }
+  : { cls: r.status, text: statusLabel[r.status] || r.status });
 async function loadHistory() {
   const box = $('#history-list'); box.innerHTML = '';
   if (!S.cwd) { box.append(h('div', { class: 'empty' }, '先选择项目文件夹')); return; }
   HS.list = await call('runs:list', S.cwd);
   if (!HS.list.length) box.append(h('div', { class: 'empty' }, '还没有运行记录'));
   for (const r of HS.list) {
+    const sb = runStatusBadge(r);
     box.append(h('div', { class: 'wf-item' + (HS.cur === r.id ? ' active' : ''), onclick: (e) => { box.querySelectorAll('.wf-item').forEach((x) => x.classList.remove('active')); e.currentTarget.classList.add('active'); openRun(r.id); } },
-      h('div', { class: 'n' }, new Date(r.startedAt || r.id.replace(/T(\d+)-(\d+)-(\d+)/, 'T$1:$2:$3Z')).toLocaleString(), h('span', { class: `st-badge ${r.status}` }, statusLabel[r.status] || r.status)),
+      h('div', { class: 'n' }, new Date(r.startedAt || r.id.replace(/T(\d+)-(\d+)-(\d+)/, 'T$1:$2:$3Z')).toLocaleString(), h('span', { class: `st-badge ${sb.cls}` }, sb.text)),
       h('div', { class: 'd' }, `${r.workflow || ''} · ${r.task}`)));
   }
 }
@@ -1012,15 +1017,17 @@ async function openRun(id) {
     byCli.set(c.tool, (byCli.get(c.tool) || 0) + c.tokens.total);
   }
   const tokSummary = runTok.total ? `${fmtTok(runTok.total)}（${[...byCli.entries()].map(([t, n]) => `${t} ${fmtTok(n)}`).join(' · ')}）` : null;
+  const sb = runStatusBadge(run);
   box.append(
-    h('div', { class: 'row between' }, h('h2', {}, '运行详情', h('span', { class: `st-badge ${run.status}` }, statusLabel[run.status] || run.status)),
+    h('div', { class: 'row between' }, h('h2', {}, '运行详情', h('span', { class: `st-badge ${sb.cls}` }, sb.text)),
       h('div', { class: 'wf-actions' }, h('button', { class: 'btn', onclick: () => call('os:openPath', run.dir) }, '打开记录目录'),
         h('button', { class: 'btn', onclick: guard(() => openManualPost(run)) }, '建分支 / 提交'),
         // "运行中"可能是程序被直接关掉后留下的，能否继续由后端判断
-        ['failed', 'stopped', 'running'].includes(run.status) ? h('button', { class: 'btn primary', onclick: guard(() => openResume(run)) }, '继续执行') : null,
+        ['failed', 'stopped', 'running', 'awaiting-approval'].includes(run.status) ? h('button', { class: 'btn primary', onclick: guard(() => openResume(run)) }, '继续执行') : null,
         h('button', { class: 'btn', onclick: () => { $('#run-task').value = run.task; lsSet('task', run.task); $('#run-cwd').value = S.cwd; go('run'); } }, '用这个需求再跑一次'))),
     h('div', { class: 'kv' }, h('div', {}, '工作流'), h('div', {}, run.workflow), h('div', {}, '开始'), h('div', {}, run.startedAt ? new Date(run.startedAt).toLocaleString() : '-'),
       h('div', {}, '结束'), h('div', {}, run.endedAt ? new Date(run.endedAt).toLocaleString() : '-'),
+      run.stopReason ? h('div', {}, '停止原因') : null, run.stopReason ? h('div', {}, `${stopReasonLabel[run.stopReason] || run.stopReason} (${run.stopReason})`) : null,
       (run.targetBranch || run.postResult?.branch) ? h('div', {}, '需求分支') : null, (run.targetBranch || run.postResult?.branch) ? h('div', { class: 'mono' }, run.targetBranch || run.postResult?.branch) : null,
       tokSummary ? h('div', {}, 'Token') : null, tokSummary ? h('div', { title: tokTitle(runTok) }, tokSummary) : null,
       run.error ? h('div', {}, '错误') : null, run.error ? h('div', { style: 'color:var(--err)' }, run.error) : null),

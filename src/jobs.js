@@ -97,14 +97,14 @@ export class JobManager {
     if (j.status !== s) { j.status = s; this.onChange(this.view(j)); }
   }
 
-  stop(id) {
+  stop(id, reason = 'user-stop') {
     const j = this.jobs.get(id);
     if (!j) return false;
-    if (j.status === 'queued') { j.status = 'stopped'; j.endedAt = new Date().toISOString(); this.onChange(this.view(j)); this.pump(); return true; }
-    if (['running', 'waiting'].includes(j.status)) { j.controller.abort(); return true; }
+    if (j.status === 'queued') { j.status = 'stopped'; j.stopReason = reason; j.endedAt = new Date().toISOString(); this.onChange(this.view(j)); this.pump(); return true; }
+    if (['running', 'waiting'].includes(j.status)) { j.stopReason = reason; j.controller.abort(reason); return true; }
     return false;
   }
-  stopAll() { for (const j of this.jobs.values()) this.stop(j.id); }
+  stopAll(reason = 'app-exit') { for (const j of this.jobs.values()) this.stop(j.id, reason); }
   remove(id) {
     const j = this.jobs.get(id);
     if (j && ['running', 'waiting', 'queued'].includes(j.status)) throw new Error('任务还没结束');

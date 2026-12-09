@@ -337,6 +337,23 @@ const mkCfg = () => ({
   check('fmtTokens 格式化', fmtTokens(0) === '-' && fmtTokens(950) === '950' && fmtTokens(125000) === '12.5万' && fmtTokens(46752813) === '4,675万');
 }
 
+// ── 5. T1.0 中断留痕与心跳 ──
+{
+  const proj = path.join(tmp, 'p-t10'); fs.mkdirSync(proj);
+  const wf = { name: 't10-test', steps: [{ id: 's1', role: 'cl', ask: false, prompt: 't10' }] };
+  const ac = new AbortController();
+  ac.abort('user-stop');
+  const r = await runWorkflow(wf, { task: 'stop test', cfg: mkCfg(), cwd: proj, ui: { event() {} }, autoApprove: true, signal: ac.signal });
+  const run = JSON.parse(fs.readFileSync(path.join(r.runDir, 'run.json'), 'utf8'));
+  check('T1.0 停止留痕 stopReason 与 updatedAt', !r.ok && run.status === 'stopped' && run.stopReason === 'user-stop' && Boolean(run.updatedAt), JSON.stringify({ status: run.status, stopReason: run.stopReason, updatedAt: run.updatedAt }));
+
+  const ac2 = new AbortController();
+  ac2.abort('app-exit');
+  const r2 = await runWorkflow(wf, { task: 'exit test', cfg: mkCfg(), cwd: proj, ui: { event() {} }, autoApprove: true, signal: ac2.signal });
+  const run2 = JSON.parse(fs.readFileSync(path.join(r2.runDir, 'run.json'), 'utf8'));
+  check('T1.0 app-exit 留痕', run2.status === 'stopped' && run2.stopReason === 'app-exit', JSON.stringify({ status: run2.status, stopReason: run2.stopReason }));
+}
+
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(fails ? `\n${fails} 项失败` : '\n全部通过');
 process.exitCode = fails ? 1 : 0;

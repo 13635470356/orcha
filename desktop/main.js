@@ -126,5 +126,5 @@ app.whenReady().then(() => {
   updateTray();
   createWindow({ hidden: process.argv.includes('--hidden') });
 });
-app.on('before-quit', () => { quitting = true; api.stop(); api.shutdown(); });
+app.on('before-quit', () => { quitting = true; api.stop('app-exit'); api.shutdown(); });
 app.on('window-all-closed', () => { /* 托盘常驻，由托盘菜单退出 */ });

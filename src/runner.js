@@ -152,13 +152,40 @@ function recordStat(rec) {
   } catch { /* 统计失败不影响主流程 */ }
 }
 
+// ───────── 进程退出留痕与心跳（T1.0） ─────────
+const activeEnvs = new Set();
+let exitHooksInstalled = false;
+function markActiveInterrupted(reason) {
+  const now = new Date().toISOString();
+  for (const env of activeEnvs) {
+    if (env.status === 'running') {
+      env.stopReason ||= reason;
+      env.status = 'stopped';
+      env.endedAt = now;
+      saveRun(env);
+    }
+  }
+}
+function ensureExitHooks() {
+  if (exitHooksInstalled) return;
+  exitHooksInstalled = true;
+  const onSig = (sig) => () => {
+    markActiveInterrupted(sig === 'SIGINT' ? 'user-stop' : 'app-exit');
+  };
+  process.on('SIGINT', onSig('SIGINT'));
+  process.on('SIGTERM', onSig('SIGTERM'));
+  process.on('exit', () => markActiveInterrupted('crash'));
+}
+
 // ───────── 运行记录（run.json 边跑边写，桌面版"记录"页读取它） ─────────
 function saveRun(env) {
   try {
+    env.updatedAt = new Date().toISOString();
     fs.writeFileSync(path.join(env.runDir, 'run.json'), JSON.stringify({
       id: path.basename(env.runDir), workflow: env.wfName, workflowFile: env.wf.__file, task: env.task, inputs: env.inputs,
       dirs: env.dirs, unmet: env.unmet?.length ? env.unmet : undefined,
-      startedAt: env.startedAt, endedAt: env.endedAt, status: env.status, error: env.error,
+      startedAt: env.startedAt, updatedAt: env.updatedAt, endedAt: env.endedAt, status: env.status,
+      stopReason: env.stopReason || undefined, error: env.error,
       calls: env.calls, artifacts: env.artifacts, log: env.log,
       // 以下供"继续执行"恢复现场：下一个要跑的顶层步骤、步骤结果、运行前快照、运行前已有的改动
       autoApprove: env.autoApprove, post: env.post, postResult: env.postResult,
@@ -274,11 +301,20 @@ async function callOnce(toolId, prompt, env, info) {
     }
     : handle;
   const t0 = Date.now();
+  const hb = setInterval(() => saveRun(env), 60000);
+  hb.unref?.();
   const res = await runStreaming(exe, args, {
     stdin, cwd, onLine, signal: env.signal, cliSigint: env.cli, env: def.env,
     timeoutMs: (info.timeoutMin ?? cfg.defaultTimeoutMin) * 60000,
-  }).finally(() => rawLog && new Promise((r) => rawLog.end(r)));
-  if (env.signal?.aborted) throw new Error('已停止');
+  }).finally(() => {
+    clearInterval(hb);
+    return rawLog && new Promise((r) => rawLog.end(r));
+  });
+  if (env.signal?.aborted) {
+    const rsn = typeof env.signal.reason === 'string' && env.signal.reason ? env.signal.reason : 'user-stop';
+    env.stopReason ||= rsn;
+    throw new Error('已停止');
+  }
   const ms = Date.now() - t0;
   const out = (hasParser ? state.result ?? '' : res.stdout).trim();
   const outFile = path.join(runDir, 'outputs', `${base}.md`);
@@ -843,8 +879,9 @@ function pidAlive(pid) {
  */
 export function planResume(runDir, wf) {
   const run = JSON.parse(fs.readFileSync(path.join(runDir, 'run.json'), 'utf8'));
-  // 状态停在"运行中"但写记录的进程已经不在了（如直接关掉了程序），也允许继续
-  const stale = run.status === 'running' && !pidAlive(run.pid);
+  // 状态停在"运行中"但进程已不在或心跳超过 5 分钟，也允许继续
+  const hbAge = Date.now() - Date.parse(run.updatedAt || run.startedAt || 0);
+  const stale = run.status === 'running' && (!pidAlive(run.pid) || hbAge > 5 * 60 * 1000);
   if (!['failed', 'stopped'].includes(run.status) && !stale) throw new Error(`这条记录的状态是"${run.status}"，只有失败、已停止或已中断的运行可以继续执行`);
   if (run.next == null && !run.calls?.length) throw new Error('这次运行还没开始执行步骤就结束了，请用这个需求重新运行');
   const index = run.next != null ? wf.steps.findIndex((s) => s.id === run.next) : legacyNext(run, wf);
@@ -973,6 +1010,8 @@ export async function runWorkflow(wf, { task, inputs, cfg, cwd, ui, dryRun = fal
     const qi = wf.autoAfter ? wf.steps.findIndex((s) => s.id === wf.autoAfter) : -1;
     env.quiet = qi >= 0 && plan.index + (resume.adopt ? 1 : 0) > qi;
   }
+  ensureExitHooks();
+  activeEnvs.add(env);
   ui.event('run-start', { workflow: wfName, main: cfg.main, runDir, task: env.task, runId, resumed: !!plan });
   saveRun(env);
   try {
@@ -1039,11 +1078,20 @@ export async function runWorkflow(wf, { task, inputs, cfg, cwd, ui, dryRun = fal
     ui.event('done',{ runDir, unmet: env.unmet.length > 0 });
     return { ok: true, runDir, unmet: env.unmet.length > 0 };
   } catch (e) {
-    env.status = env.signal?.aborted ? 'stopped' : 'failed';
+    if (env.signal?.aborted) {
+      env.status = 'stopped';
+      const rsn = typeof env.signal.reason === 'string' && env.signal.reason ? env.signal.reason : 'user-stop';
+      env.stopReason ||= rsn;
+    } else {
+      env.status = 'failed';
+      if (!env.stopReason && env.calls.at(-1)?.timedOut) env.stopReason = 'timeout';
+      else if (!env.stopReason && e?.stopReason) env.stopReason = e.stopReason;
+    }
     env.error = e.message;
     ui.event('error', { message: e.message, runDir });
-    return { ok: false, runDir, error: e.message };
+    return { ok: false, runDir, error: e.message, stopReason: env.stopReason || null };
   } finally {
+    activeEnvs.delete(env);
     // 本次运行带来的全部代码改动（与运行前的工作区快照对比，不含你运行前已有的改动）
     for (const b of dryRun ? [] : env.baselines) {
       try {

@@ -183,6 +183,8 @@ export function createApi({ send, platform = {}, scheduler = true, owner = 'desk
     },
     'runs:list': (cwd) => {
       const seen = new Map();
+      const activeRunDirs = jobs.list().filter((j) => ['queued', 'running', 'waiting'].includes(j.status) && j.runDir).map((j) => j.runDir);
+      const isRunActive = (dir) => activeRunDirs.some((d) => samePath(d, dir));
       for (const base of [path.join(cwd, '.orcha', 'runs'), path.join(cwd, '.aiflow', 'runs')]) {
         if (!fs.existsSync(base)) continue;
         for (const id of fs.readdirSync(base)) {
@@ -190,7 +192,10 @@ export function createApi({ send, platform = {}, scheduler = true, owner = 'desk
           try {
             const dir = path.join(base, id);
             const r = JSON.parse(fs.readFileSync(path.join(dir, 'run.json'), 'utf8'));
-            seen.set(id, { id, dir, workflow: r.workflow, task: (r.task || '').slice(0, 200), status: r.status || (r.log ? 'done' : '?'), startedAt: r.startedAt, endedAt: r.endedAt, error: r.error, artifacts: (r.artifacts || []).length, calls: (r.calls || []).length, inputs: (r.inputs || []).length });
+            const status = r.status || (r.log ? 'done' : '?');
+            const hbAge = Date.now() - Date.parse(r.updatedAt || r.startedAt || 0);
+            const stale = status === 'running' && !isRunActive(dir) && hbAge > 5 * 60 * 1000;
+            seen.set(id, { id, dir, workflow: r.workflow, task: (r.task || '').slice(0, 200), status, stale, stopReason: r.stopReason || null, startedAt: r.startedAt, updatedAt: r.updatedAt, endedAt: r.endedAt, error: r.error, artifacts: (r.artifacts || []).length, calls: (r.calls || []).length, inputs: (r.inputs || []).length });
           } catch { /* 忽略损坏记录 */ }
         }
       }
@@ -199,7 +204,10 @@ export function createApi({ send, platform = {}, scheduler = true, owner = 'desk
     'runs:get': (cwd, id) => {
       const dir = resolveRunDir(cwd, id);
       const r = JSON.parse(fs.readFileSync(path.join(dir, 'run.json'), 'utf8'));
-      return { ...r, dir };
+      const inJobs = jobs.list().some((j) => ['queued', 'running', 'waiting'].includes(j.status) && j.runDir && samePath(j.runDir, dir));
+      const hbAge = Date.now() - Date.parse(r.updatedAt || r.startedAt || 0);
+      const stale = r.status === 'running' && !inJobs && hbAge > 5 * 60 * 1000;
+      return { ...r, dir, stale };
     },
     // 继续执行前的预览：从哪一步继续、失败步骤有没有可采用的输出、原来的拍板方式
     'runs:resumeInfo': (cwd, id) => {
@@ -251,7 +259,7 @@ export function createApi({ send, platform = {}, scheduler = true, owner = 'desk
     },
     'run:stop': (jobId) => {
       for (const [id, p] of pending) if (p.jobId === jobId) { pending.delete(id); p.reject(new Error('已停止')); send('ui:cancel', { id }); }
-      return jobs.stop(jobId);
+      return jobs.stop(jobId, 'user-stop');
     },
     'jobs:remove': (jobId) => { jobs.remove(jobId); return true; },
     'ui:respond': (id, value) => {
@@ -289,7 +297,7 @@ export function createApi({ send, platform = {}, scheduler = true, owner = 'desk
     },
     isRunning: () => jobs.running().length > 0,
     runningCount: () => jobs.running().length,
-    stop: () => { for (const [id, p] of pending) { pending.delete(id); p.reject(new Error('已停止')); } jobs.stopAll(); },
+    stop: (reason = 'app-exit') => { for (const [id, p] of pending) { pending.delete(id); p.reject(new Error('已停止')); } jobs.stopAll(reason); },
     hasSchedules: () => S.loadSchedules().some((x) => x.enabled),
     shutdown: () => sched?.stop(),
   };
