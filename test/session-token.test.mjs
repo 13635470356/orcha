@@ -741,6 +741,14 @@ const mkCfg = () => ({
 
   const diffOut = simpleTextDiff('docs/orcha/PLAN.md', 'line1\nold line\nline3', 'line1\nnew line\nline3');
   check('T3.4 simpleTextDiff 生成准确文本差异', diffOut.includes('-old line') && diffOut.includes('+new line'), diffOut);
+
+  // T3.5 校验：build 阶段 review-loop 的 fix 去掉 session 且传入 {{diff}} 和调用链要求
+  const revLoop = teamWf.steps.find((s) => s.id === 'review-loop').steps;
+  const teamFix = revLoop.find((s) => s.id === 'fix');
+  const teamRev = revLoop.find((s) => s.id === 'review');
+  check('T3.5 team build 阶段 fix 已去掉 session 且提示词含 {{diff}} 与调用链要求',
+    !teamFix.session && teamFix.prompt.join('\n').includes('{{diff}}') && teamFix.prompt.join('\n').includes('调用链')
+    && teamRev.prompt.join('\n').includes('{{diff}}'));
 }
 
 fs.rmSync(tmp, { recursive: true, force: true });
