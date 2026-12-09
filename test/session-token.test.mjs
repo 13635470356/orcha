@@ -484,6 +484,27 @@ const mkCfg = () => ({
   check('T1.5 dry-run 拼装 {{diff}} 路径与分级门禁文本', revPrompt.includes('.orcha/runs/') && /diffs\/current(\.i\d+)?\.diff/.test(revPrompt) && revPrompt.includes('P0/P1'), revPrompt.slice(0, 200));
 }
 
+// ── 10. T1.6 后台规则：reviewedBy 与 Claude 工具纪律 ──
+{
+  const proj = path.join(tmp, 'p-t16'); fs.mkdirSync(proj);
+  const wf = {
+    name: 't16-test',
+    roles: { dev: 'cl', reviewer: 'cx' },
+    steps: [
+      { id: 'impl', title: '实现', role: 'dev', reviewedBy: 'review', ask: false, prompt: 'impl task' },
+      { id: 'plain', title: '普通', role: 'dev', ask: false, prompt: 'plain task' },
+      { id: 'review', title: '审核', role: 'reviewer', ask: false, prompt: 'review task' },
+    ],
+  };
+  const r = await runWorkflow(wf, { task: 't16', cfg: mkCfg(), cwd: proj, ui: { event() {} }, dryRun: true, autoApprove: true });
+  const implP = fs.readFileSync(path.join(r.runDir, 'prompts', 'impl.cl.md'), 'utf8');
+  const plainP = fs.readFileSync(path.join(r.runDir, 'prompts', 'plain.cl.md'), 'utf8');
+  const revP = fs.readFileSync(path.join(r.runDir, 'prompts', 'review.cx.md'), 'utf8');
+  check('T1.6 显式 reviewedBy 追加审查归属与 bug-fix 3.4 降级条款', implP.includes('外层「审核」（cx）') && implP.includes('bug-fix 3.4'), implP.slice(-300));
+  check('T1.6 未声明 reviewedBy 不自动推断', !plainP.includes('外层独立审查'));
+  check('T1.6 工具纪律仅追加给 claude-json，不追加给 codex', implP.includes('工具使用纪律') && plainP.includes('工具使用纪律') && !revP.includes('工具使用纪律'));
+}
+
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(fails ? `\n${fails} 项失败` : '\n全部通过');
 process.exitCode = fails ? 1 : 0;

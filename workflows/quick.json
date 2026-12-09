@@ -12,6 +12,7 @@
       "type": "agent",
       "role": "dev",
       "mode": "edit",
+      "reviewedBy": "review",
       "timeoutMin": 360,
       "prompt": [
         "完成以下改动，保持改动最小。完成后输出清晰的交付说明：改动文件列表、根因与修改要点、已知取舍或未覆盖边界（如有）、自测情况：",
@@ -38,6 +39,7 @@
           "type": "agent",
           "role": "dev",
           "mode": "edit",
+          "reviewedBy": "review",
           "when": "has('review', 'VERDICT: FAIL')",
           "prompt": [
             "你是修复工程师，采用全新短会话，请基于以下信息精准修复本轮审查中的 P0/P1 问题：",

@@ -324,7 +324,23 @@ const HEADLESS_RULES = `
 - 不要使用后台任务或后台子代理；派出的子代理必须等它返回后再继续；
 - 最终回复必须是本步骤要求的完整交付物本身，不能是进度说明或"稍后给出"之类的话。`;
 
-// 自动执行阶段（方案已拍板）：不提问，按默认处理并留痕
+// Claude 族专用工具使用纪律（codex/agy 无 Grep/Read 工具，不追加）
+const CLAUDE_TOOL_DISCIPLINE = `\n- 【工具使用纪律】优先使用绝对路径，不要在 Bash 中反复 cd 切换目录；查找代码用 Grep/Glob，读文件用 Read；多个只读命令合并成一次脚本执行，减少往返。`;
+
+/** 拼装后台规则：基础规则 + 显式 reviewedBy 审查归属 + Claude 工具纪律（内部调用 _post / -merge 不追加后两项） */
+function headlessRulesFor(env, def, info) {
+  let r = HEADLESS_RULES;
+  const isInternal = info.internal || info.stepId === '_post' || String(info.stepId || '').endsWith('-merge');
+  if (isInternal) return r;
+  if (info.reviewedBy) {
+    const revStep = findStep(env.wf?.steps, info.reviewedBy);
+    const revName = revStep?.title || info.reviewedBy;
+    const revTool = revStep ? resolveTool(revStep.tool || revStep.role, env.wf, env.cfg) : '';
+    r += `\n- 【外层独立审查】本步骤的独立审查已由外层「${revName}」${revTool ? `（${revTool}）` : ''}承担；按 bug-fix 3.4 的降级条款，本步只做自查，不要再派内部 review/critic 对抗复审子代理。`;
+  }
+  if (def?.stream === 'claude-json') r += CLAUDE_TOOL_DISCIPLINE;
+  return r;
+}
 const QUIET_RULES = `
 
 ---
@@ -489,7 +505,8 @@ async function callTool(toolId, basePrompt, env, info) {
   const resumable = canResume(def);
   const useAsk = !env.quiet && (info.ask ?? env.wf.askUser ?? true);
   const dirs = info.dirs || env.dirs;
-  const suffix = HEADLESS_RULES + (env.quiet ? QUIET_RULES : useAsk ? ASK_PROTOCOL : '');
+  const hRules = headlessRulesFor(env, def, info);
+  const suffix = hRules + (env.quiet ? QUIET_RULES : useAsk ? ASK_PROTOCOL : '');
   const fullPrompt = basePrompt + dirsNote(dirs, env) + postRules(env, info) + suffix;
   const stepKey = `step:${info.stepId}:${toolId}`;
   const groupKey = info.sessionGroup ? `group:${info.sessionGroup}` : null;
@@ -782,7 +799,7 @@ async function resolveConflicts(step, lane, conflicts, mergeDir, ctx, env) {
     if (a === 'n') throw new Error('已被你终止');
     if (a === 'a') {
       const prompt = `你在一个 git 仓库里，正在合并两位工程师并行开发的代码，出现了冲突。\n冲突文件：\n${conflicts.map((f) => `- ${f}`).join('\n')}\n\n请逐个打开这些文件，理解双方的意图，保留两边需要的功能，删除全部冲突标记（<<<<<<< ======= >>>>>>>）。实施方案见 docs/orcha/PLAN.md（如有）。只解决冲突，不做其他改动。完成后列出每个文件的处理方式。`;
-      await callTool(resolveTool('@main', env.wf, env.cfg), prompt, { ...env, cwd: mergeDir, laneDir: mergeDir }, { stepId: `${step.id}-merge`, title: '解决合并冲突', mode: 'edit', ask: false, iterTag: iterTag(ctx) })
+      await callTool(resolveTool('@main', env.wf, env.cfg), prompt, { ...env, cwd: mergeDir, laneDir: mergeDir }, { stepId: `${step.id}-merge`, title: '解决合并冲突', mode: 'edit', ask: false, internal: true, iterTag: iterTag(ctx) })
         .catch((e) => { throw Object.assign(e, { keepWorktrees: true }); });
     } else {
       await ui.choose({ question: `请在这个文件夹里解决冲突（删除冲突标记）后点继续：${mergeDir}`, options: [{ key: 'c', label: '已解决，继续' }], path: mergeDir, stepId: step.id });
@@ -861,7 +878,7 @@ async function runOne(step, ctx, env, depth, inLane = false, siblings = null) {
   }
   const warn = (t) => ui.event('info', { level: 'warn', text: t });
   const isRedo = ctx.redoTo === step.id;
-  const info = { stepId: step.id, title: step.title || step.id, role: step.role, mode: step.mode || 'read', model: step.model || null, expectModel: step.expectModel || null, timeoutMin: step.timeoutMin, ask: step.ask, maxAsks: step.maxAsks, extraArgs: step.args, expect: step.expect,
+  const info = { stepId: step.id, title: step.title || step.id, role: step.role, mode: step.mode || 'read', model: step.model || null, expectModel: step.expectModel || null, reviewedBy: step.reviewedBy || null, timeoutMin: step.timeoutMin, ask: step.ask, maxAsks: step.maxAsks, extraArgs: step.args, expect: step.expect,
     sessionGroup: step.session || null, isRedo, redoFeedback: isRedo ? ctx.feedback : '',
     iter: ctx.iter, iterTag: iterTag(ctx), dirs: uniqDirs([...env.dirs, ...resolveDirs(step.dirs, env.rootCwd, ctx)]) };
 
@@ -1051,7 +1068,7 @@ async function runPost(env, postOpts = {}) {
   env.ui.event('step', { stepId: '_post', title, type: 'post', depth: 0 });
   // 起草用工作流 roles.main（没有则主工具）；每个编号单独的提示词/输出文件，互不覆盖
   const tool = resolveTool('main', env.wf, env.cfg);
-  const draft = (prompt, key) => callTool(tool, prompt, env, { stepId: '_post', title: `起草 Jira 回写 ${key}`, mode: 'read', ask: false, role: 'main', iterTag: `.${key}` });
+  const draft = (prompt, key) => callTool(tool, prompt, env, { stepId: '_post', title: `起草 Jira 回写 ${key}`, mode: 'read', ask: false, internal: true, role: 'main', iterTag: `.${key}` });
   let failed = false;
   try {
     env.postResult = await runPostActions(env, draft, postOpts);

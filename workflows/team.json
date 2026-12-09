@@ -89,6 +89,7 @@
           "title": "Planner：实施方案",
           "role": "lead",
           "session": "planner",
+          "reviewedBy": "critic",
           "expect": { "includes": "# 实施方案", "minChars": 800 },
           "prompt": [
             "你是 Planner。根据 docs/orcha/SPEC.md（需求规格）、需求素材和项目代码，输出《实施方案》（Markdown），第一行必须是：# 实施方案",
@@ -131,6 +132,7 @@
           "id": "design",
           "title": "Planner：前端设计稿",
           "role": "lead",
+          "reviewedBy": "critic",
           "when": "!has('plan', '无前端改动')",
           "expect": { "includes": "# 前端设计稿", "minChars": 500 },
           "use": ["frontend-design:frontend-design（视觉与交互设计）", "figma 相关 skill / MCP（读取原型）"],
@@ -167,6 +169,7 @@
           "id": "api",
           "title": "Planner：前后端接口约定",
           "role": "lead",
+          "reviewedBy": "critic",
           "expect": { "includes": "# 前后端接口约定", "minChars": 800 },
           "prompt": [
             "根据 docs/orcha/PLAN.md 和 docs/orcha/DESIGN.md（如有），输出《前后端接口约定》（Markdown），第一行必须是：# 前后端接口约定",
@@ -265,6 +268,7 @@
           "title": "Claude（ralph）：后端",
           "role": "backend",
           "mode": "edit",
+          "reviewedBy": "review",
           "timeoutMin": 360,
           "prompt": [
             "/oh-my-claudecode:ralph 【后端任务】严格按照 docs/orcha/API.md（前后端接口约定）和 docs/orcha/PLAN.md 完成后端实现，需求细节见 docs/orcha/SPEC.md。",
@@ -278,6 +282,7 @@
           "title": "Gemini：前端及交互",
           "role": "frontend",
           "mode": "edit",
+          "reviewedBy": "review",
           "timeoutMin": 240,
           "when": "!has('plan', '无前端改动')",
           "prompt": [
@@ -316,6 +321,7 @@
           "title": "Claude 修复高危问题",
           "role": "lead",
           "mode": "edit",
+          "reviewedBy": "review",
           "session": "fix",
           "when": "has('review', 'VERDICT: FAIL')",
           "use": ["superpowers:receiving-code-review"],
