@@ -501,6 +501,32 @@ function postRules(env, info) {
   return lines.join('\n');
 }
 
+/** T2.3 识别限额报错（如 GLM 5小时限额 429/1308）并按 +08:00 解析重置时间 */
+export function parseQuotaError(text) {
+  const s = String(text || '');
+  const isQuota = /\b429\b|\[1308\]|使用上限|限额将在|rate.?limit|quota.?exceeded/i.test(s);
+  if (!isQuota) return { isQuota: false, resetAtMs: null };
+  const m = s.match(/(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})/);
+  const resetAtMs = m ? Date.parse(`${m[1]}T${m[2]}+08:00`) : null;
+  return { isQuota: true, resetAtMs: Number.isFinite(resetAtMs) ? resetAtMs : null };
+}
+
+function sleepAbortable(ms, signal) {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new Error('已停止'));
+    const onAbort = () => { clearTimeout(t); reject(new Error('已停止')); };
+    const t = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
+    t.unref?.();
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function fmtHHmm(ms) {
+  const d = new Date(ms);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
 async function callTool(toolId, basePrompt, env, info) {
   const def = toolDef(env.cfg, toolId);
   const resumable = canResume(def);
@@ -535,14 +561,16 @@ async function callTool(toolId, basePrompt, env, info) {
   };
 
   const qa = [];
-  // 两种自动重跑各一次：输出不合格（带提醒重跑）、自动执行阶段的执行失败；另加一次续接失败兜底
-  let retry = 0, retriedBad = false, retriedFail = false, resumeFallbackTried = false;
+  // 两种自动重跑各一次：输出不合格（带提醒重跑）、自动执行阶段的执行失败；另加一次续接失败兜底与限额等待重试
+  let retry = 0, retriedBad = false, retriedFail = false, resumeFallbackTried = false, quotaRetries = 0;
   let note = '', badReason = '', modeHint = info.isRedo ? 'redo' : 'start';
   for (let round = 0; ; round++) {
     const useResume = resumable && !!curSess?.id;
     let sendPrompt;
     if (!useResume) {
       sendPrompt = fullPrompt + note + (qa.length ? `\n\n【需求方已回答的问题】\n${qa.join('\n\n')}` : '');
+    } else if (modeHint === 'quota') {
+      sendPrompt = `刚才触发了接口限额，现在限额已恢复。请从上次中断处继续完成当前任务，输出完整交付物。${suffix}`;
     } else if (modeHint === 'ask') {
       sendPrompt = `【需求方已回答的问题】\n${qa[qa.length - 1]}\n\n请基于以上回答继续完成当前任务，输出完整交付物。${suffix}`;
     } else if (modeHint === 'bad') {
@@ -550,14 +578,40 @@ async function callTool(toolId, basePrompt, env, info) {
     } else if (modeHint === 'redo' && info.redoFeedback) {
       sendPrompt = `需求方对上一版提出了以下修改意见，请在此基础上修订并输出完整结果：\n\n${info.redoFeedback}${postRules(env, info)}${suffix}`;
     } else {
-      // 跨步显式绑定（如 quick 的 fix 续接 impl）或无修改意见的重做：发送本步自己的提示词
+      // 跨步显式绑定或无修改意见的重做：发送本步自己的提示词
       sendPrompt = fullPrompt;
     }
 
     const { out, ok: ran, err, sessionId, cumTokens, cumCost } = await callOnce(toolId, sendPrompt, env, {
       ...info, dirs, round, retry, resumeSession: useResume ? curSess : null,
     });
-    if (ran && sessionId) saveSess(sessionId, cumTokens, cumCost);
+    // 失败时也保存已拿到的会话 ID，避免限额等待后丢失会话
+    if (sessionId) saveSess(sessionId, cumTokens, cumCost);
+
+    // T2.3 限额判断放在续接兜底之前：否则会立刻开新会话再撞一次 429
+    if (!ran) {
+      const q = parseQuotaError(`${err || ''}\n${out || ''}`);
+      const maxQuotaRetries = env.cfg?.maxQuotaRetries ?? 5;
+      if (q.isQuota && quotaRetries < maxQuotaRetries) {
+        const baseBackoff = env.cfg?.quotaBackoffMs ?? 30000;
+        const maxBackoff = env.cfg?.quotaMaxBackoffMs ?? 30 * 60000;
+        const waitMs = q.resetAtMs != null
+          ? Math.max(0, q.resetAtMs - Date.now() + (env.cfg?.quotaBufferMs ?? 2000))
+          : Math.min(maxBackoff, baseBackoff * (2 ** quotaRetries));
+        quotaRetries++;
+        const untilMs = Date.now() + waitMs;
+        const hhmm = fmtHHmm(untilMs);
+        const waitText = `限额等待至 ${hhmm}`;
+        env.ui.event('quota-wait', { tool: toolId, stepId: info.stepId, until: new Date(untilMs).toISOString(), text: waitText });
+        env.ui.event('info', { level: 'warn', text: `[${toolId}] 触发限额，${waitText}（等待 ${Math.ceil(waitMs / 1000)}s 后复用同一会话重试）` });
+        env.log.push({ step: info.stepId, tool: toolId, quotaWaitUntil: new Date(untilMs).toISOString(), waitMs, at: new Date().toISOString() });
+        saveRun(env);
+        await sleepAbortable(waitMs, env.signal);
+        env.ui.event('quota-wait', { tool: toolId, stepId: info.stepId, until: null, text: '' });
+        modeHint = curSess?.id ? 'quota' : 'start';
+        retry++; round--; continue;
+      }
+    }
 
     // 续接已有会话失败时，自动丢弃坏会话并用完整提示词开新会话重试一次，绝不让流程挂掉
     if (!ran && useResume && !resumeFallbackTried) {

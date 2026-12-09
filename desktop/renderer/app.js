@@ -437,7 +437,7 @@ const JOBS = new Map();   // jobId → 任务信息（来自 job:update）
 const VIEWS = new Map();  // jobId → RunView
 let SEL = null;           // 当前查看的任务
 const statusText = { queued: '排队中', running: '运行中', waiting: '等你拍板', done: '完成', 'done-arbitrated': '完成（AI拍板）', 'awaiting-approval': '待拍板', failed: '失败', stopped: '已停止' };
-const jobStatusText = (j) => (j.status === 'done' && j.unmet ? '完成（未达标）' : statusText[j.status] || j.status);
+const jobStatusText = (j) => (j.status === 'running' && j.waitHint ? j.waitHint : j.status === 'done' && j.unmet ? '完成（未达标）' : statusText[j.status] || j.status);
 
 // 新建任务表单
 function formCwd() { return $('#run-cwd').value.trim(); }

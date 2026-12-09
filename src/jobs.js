@@ -73,7 +73,15 @@ export class JobManager {
     const cfg = loadConfig();
     let wf;
     try { wf = loadWorkflow(j.cwd, j.workflow); } catch (e) { return this.finish(j, { ok: false, error: e.message }); }
-    const ui = { ...j.ui, event: (type, data) => { if (type === 'run-start') { j.runDir = data.runDir; this.onChange(this.view(j)); } j.ui.event(type, data); } };
+    const ui = {
+      ...j.ui,
+      event: (type, data) => {
+        if (type === 'run-start') { j.runDir = data.runDir; this.onChange(this.view(j)); }
+        else if (type === 'quota-wait') { j.waitHint = data.text || ''; this.onChange(this.view(j)); }
+        else if (type === 'tool-start' && j.waitHint) { j.waitHint = ''; this.onChange(this.view(j)); }
+        j.ui.event(type, data);
+      },
+    };
     runWorkflow(wf, { task: j.task, inputs: j.inputs, cfg, cwd: j.cwd, ui, dryRun: j.dryRun, autoApprove: j.autoApprove, post: j.post, signal: j.controller.signal, resume: j.resume })
       .then((r) => this.finish(j, r), (e) => this.finish(j, { ok: false, error: e.message }));
   }

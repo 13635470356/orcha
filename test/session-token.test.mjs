@@ -9,7 +9,7 @@ process.env.ORCHA_HOME = path.join(tmp, 'home');
 
 const SRC = new URL('../src/', import.meta.url).href;
 const { createStreamHandler, isNoisyStreamEvent, diffTokens } = await import(SRC + 'stream.js');
-const { runWorkflow, canResume, encodeClaudeProjectDir, readClaudeSessionUsage, fillArgs, planResume } = await import(SRC + 'runner.js');
+const { runWorkflow, canResume, encodeClaudeProjectDir, readClaudeSessionUsage, fillArgs, planResume, parseQuotaError } = await import(SRC + 'runner.js');
 const { computeStats, fmtTokens } = await import(SRC + 'stats.js');
 const { KNOWN_TOOLS } = await import(SRC + 'registry.js');
 const { toolDef } = await import(SRC + 'config.js');
@@ -224,6 +224,14 @@ process.stdin.on('end', () => {
     console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: sid, model: 'test-model', tools: [] }));
     console.log(JSON.stringify({ type: 'result', session_id: sid, result: 'VERDICT: APPROVE', total_cost_usd: 0.1, is_error: false, model_usage_since_last_result: { 'test-model': { inputTokens: 100, cacheReadInputTokens: 100, outputTokens: 10, costUSD: 0.1 } } }));
     return;
+  }
+
+  if (stdin.includes('TRIGGER_QUOTA') && process.env.QUOTA_FLAG && !fs.existsSync(process.env.QUOTA_FLAG)) {
+    fs.writeFileSync(process.env.QUOTA_FLAG, '1');
+    const resetStr = process.env.QUOTA_RESET_STR || '2026-12-08 05:45:44';
+    console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: sid, model: 'glm-5.4', tools: [] }));
+    console.log(JSON.stringify({ type: 'result', session_id: sid, result: \`(429) · [1308][已达到 5 小时的使用上限。您的限额将在 \${resetStr} 重置。]\`, is_error: true }));
+    process.exit(1);
   }
 
   if (stdin.includes('TRIGGER_DRIFT')) {
@@ -617,6 +625,30 @@ const mkCfg = () => ({
   check('T2.2c 红线关键词强制兜底 ESCALATE 并支持 awaiting-approval 续跑',
     !rC.ok && runC.status === 'awaiting-approval' && runC.arbiter?.verdict === 'ESCALATE' && runC.arbiter?.redlineHits?.includes('退款') && Boolean(deferC) && resumeC.step.id === 'loop',
     JSON.stringify({ status: runC.status, arbiter: runC.arbiter, resumeStep: resumeC.step.id }));
+}
+
+// ── 13. T2.3 限额感知（429/1308 按 +08:00 解析并复用同一会话重试） ──
+{
+  const sample = '(429) · [1308][已达到 5 小时的使用上限。您的限额将在 2026-12-08 05:45:44 重置。]';
+  const parsed = parseQuotaError(sample);
+  check('T2.3 解析真实 429/1308 报错时间（+08:00）',
+    parsed.isQuota && parsed.resetAtMs === Date.parse('2026-12-08T05:45:44+08:00'),
+    JSON.stringify(parsed));
+
+  const proj = path.join(tmp, 'p-t23'); fs.mkdirSync(proj);
+  const qFlag = path.join(tmp, 't23-quota.flag');
+  const cfg23 = mkCfg();
+  cfg23.quotaBufferMs = 20;
+  cfg23.custom.cl.env = { TEST_LOG: logFile, TEST_MODE: 'claude', QUOTA_FLAG: qFlag, QUOTA_RESET_STR: '2026-12-08 05:45:44' };
+  const wf = { name: 't23-test', steps: [{ id: 's1', role: 'cl', ask: false, prompt: 'TRIGGER_QUOTA' }] };
+  const ui23 = mkUi();
+  const r23 = await runWorkflow(wf, { task: 't23', cfg: cfg23, cwd: proj, ui: ui23, autoApprove: true });
+  const run23 = JSON.parse(fs.readFileSync(path.join(r23.runDir, 'run.json'), 'utf8'));
+  check('T2.3 触发 429 等待后用同一会话 ID 续接成功且发出 quota-wait 事件',
+    r23.ok && run23.calls.length === 2 && !run23.calls[0].ok && run23.calls[1].ok && run23.calls[1].resumed
+    && run23.calls[0].sessionId === run23.calls[1].sessionId
+    && ui23.ev.some(([t, d]) => t === 'quota-wait' && d.text.startsWith('限额等待至 ')),
+    JSON.stringify({ calls: run23.calls.map((c) => ({ ok: c.ok, sid: c.sessionId, resumed: c.resumed })) }));
 }
 
 fs.rmSync(tmp, { recursive: true, force: true });
