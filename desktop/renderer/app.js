@@ -767,12 +767,18 @@ async function loadSchedules() {
       h('div', { style: 'min-width:0' },
         h('div', { class: 'nm' }, x.name, h('span', { class: 'chip acc' }, x.whenText), h('span', { class: 'chip' + (x.approval === 'wait' ? ' you' : '') }, x.approval === 'wait' ? '等我拍板' : '无人值守'),
           (x.post?.branch || x.post?.autoBranch) ? h('span', { class: 'chip' }, `🌿 ${x.post.branch || '需求分支'}`) : null,
+          x.splitBy === 'jira' ? h('span', { class: 'chip acc', title: x.jql || '' }, '按Jira拆单') : null,
           x.post?.commit ? h('span', { class: 'chip' }, '自动提交') : null, x.post?.jira ? h('span', { class: 'chip' }, '回写Jira') : null,
           x.lastStatus ? h('span', { class: `st-badge ${x.lastStatus === 'missed' ? 'stopped' : x.lastStatus}` }, `上次：${schedStatus[x.lastStatus] || x.lastStatus}`) : null),
         h('div', { class: 'ds' }, h('span', {}, `📁 ${x.project}`), h('span', {}, `⇄ ${baseName(x.workflow).replace(/\.json$/, '')}`), h('span', {}, `下次：${x.enabled ? fmtTime(x.nextRun) : '已停用'}`)),
         h('div', { class: 'ds', title: x.task }, h('span', { style: 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap' }, x.task))),
       h('div', { class: 'wf-actions' },
-        h('button', { class: 'btn small', onclick: guard(async () => { const j = await call('sched:runNow', x.id); onJob(j); go('run'); selectJob(j.id); }) }, '立即运行'),
+        h('button', { class: 'btn small', onclick: guard(async () => {
+          const j = await call('sched:runNow', x.id);
+          if (!j) { toast('JQL 未查到匹配的 Jira 单子，未启动任务'); return; }
+          onJob(j); go('run'); selectJob(j.id);
+          if (j._batchCount > 1) toast(`已按 Jira 拆分为 ${j._batchCount} 个串行任务`);
+        }) }, '立即运行'),
         (x.history || []).length ? h('button', { class: 'btn small', onclick: () => (hist.hidden = !hist.hidden) }, '历史') : null,
         h('button', { class: 'btn small', onclick: () => openScheduleEditor(x) }, '编辑'),
         h('button', { class: 'btn small danger', onclick: guard(async () => {
@@ -890,6 +896,14 @@ async function openScheduleEditor(x = {}) {
   };
   renderApproval();
   const postBox = makePostBox(x.post);
+  const splitJira = h('input', { type: 'checkbox', checked: x.splitBy === 'jira' });
+  const jqlInp = h('textarea', { rows: 2, class: 'mono', placeholder: '例如：project = WUYE AND assignee = currentUser() AND status in (新建, 处理中) ORDER BY priority DESC' });
+  jqlInp.value = x.jql || '';
+  const jqlWrap = h('div', { style: 'padding-left:22px', hidden: !splitJira.checked }, jqlInp, h('small', { style: 'color:var(--text-3)' }, '到点时按 JQL 查询 Jira 单子，每单生成 1 个独立 run，同目录自动串行执行。'));
+  splitJira.addEventListener('change', () => { jqlWrap.hidden = !splitJira.checked; });
+  const splitBox = h('div', { style: 'display:flex;flex-direction:column;gap:8px' },
+    h('label', { class: 'check' }, splitJira, ' 按 Jira JQL 一单一 run 拆分'),
+    jqlWrap);
 
   const m = openModal({
     title: st.id ? '编辑定时任务' : '新建定时任务', wide: true,
@@ -898,6 +912,7 @@ async function openScheduleEditor(x = {}) {
       h('div', { class: 'row' }, h('label', { class: 'field grow' }, h('span', {}, '项目文件夹'), h('div', { class: 'row', style: 'gap:6px' }, cwd, h('button', { class: 'btn', onclick: guard(async () => { const d = await pickProjectDialog(cwd.value); if (d) { cwd.value = d; loadWfs(); } }) }, '选择…'))),
         h('label', { class: 'field grow' }, h('span', {}, '工作流'), wfSel)),
       h('label', { class: 'field' }, h('span', {}, '需求'), task),
+      h('div', { class: 'field' }, h('span', {}, '批量拆分（可选）'), splitBox),
       h('div', { class: 'field' }, h('span', {}, '需求素材（可选）'), filesBox, h('div', { class: 'inputs-actions' }, A.desktop ? h('button', { class: 'btn small', onclick: guard(async () => { const ps = await call('os:pickFiles'); if (Array.isArray(ps)) { st.inputs.files.push(...ps); renderFiles(); } }) }, '＋ 添加文件') : h('small', { style: 'color:var(--text-3)' }, '网页模式请在"任务"页添加文件后点"设为定时任务…"')), links),
       h('label', { class: 'field' }, h('span', {}, '代码目录（可选）'), dirs),
       h('div', { class: 'field' }, h('span', {}, '什么时候执行'), kindSeg, whenBox, preview),
@@ -906,6 +921,7 @@ async function openScheduleEditor(x = {}) {
     ],
     footer: [h('button', { class: 'btn', onclick: () => m.close() }, '取消'), h('button', { class: 'btn primary', onclick: guard(async () => {
       const saved = await call('sched:save', { id: st.id, name: name.value.trim(), cwd: cwd.value.trim(), workflow: wfSel.value, task: task.value.trim(),
+        splitBy: splitJira.checked ? 'jira' : '', jql: jqlInp.value.trim(),
         inputs: { files: st.inputs.files, links: links.value.split(/\s+/).filter(Boolean), dirs: dirs.value.split('\n').map((x) => x.trim()).filter(Boolean) }, when: st.when, approval: st.approval, post: postBox.get(), enabled: x.enabled ?? true });
       m.close();
       toast(`已保存，下次执行：${fmtTime(saved.nextRun)}`);

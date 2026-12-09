@@ -27,6 +27,18 @@ const srv = http.createServer((req, res) => {
     reqLog.push(`${req.method} ${req.url.split('?')[0]}`);
     const send = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(obj === undefined ? '' : JSON.stringify(obj)); };
     if (authFail) return send(401, { err: 'no' });
+    if (req.url.startsWith('/rest/api/2/search') && req.method === 'GET') {
+      const u = new URL(req.url, 'http://127.0.0.1');
+      const jql = u.searchParams.get('jql') || '';
+      const maxR = Number(u.searchParams.get('maxResults') || 50);
+      const matched = jql.includes('EMPTY_RESULT')
+        ? []
+        : Object.values(issues).filter((it) => !jql.includes('BATCH8') || it.key.startsWith('BATCH-')).slice(0, maxR);
+      return send(200, {
+        total: matched.length,
+        issues: matched.map((it) => ({ key: it.key, fields: { summary: it.summary, status: { name: it.status } } })),
+      });
+    }
     const m = req.url.match(/^\/rest\/api\/2\/issue\/([^/?]+)(\/[a-z]+)?/);
     const is = m && issues[decodeURIComponent(m[1])];
     if (!is) return send(404, { err: 'nf' });
@@ -437,6 +449,39 @@ process.stdin.on('end', () => {
       issues[issueKey].status === '开发联测' && issues[issueKey].cause.includes('【问题原因】'),
       `${issues[issueKey].status} ${JSON.stringify(run.postResult?.jira)}`);
   }
+}
+
+// 场景 W：T4.1 一单一 run（searchIssues + expandScheduleTasks + upsertSchedule）
+{
+  const S = await import(SRC + 'schedule.js');
+  for (let i = 1; i <= 8; i++) addIssue(`BATCH-${i}`, { summary: `批量缺陷 ${i}`, status: '处理中' });
+  const { conf } = J.getJiraConfig(cfg('WUYE,BATCH'));
+  const found = await J.searchIssues(conf, 'project = BATCH AND labels = BATCH8');
+  check('W T4.1 searchIssues 返回 8 条单子', found.length === 8 && found[0].key === 'BATCH-1' && found[7].key === 'BATCH-8', String(found.length));
+
+  const dirW = path.join(root, 'sched-w');
+  fs.mkdirSync(dirW, { recursive: true });
+  let jqlErr = '';
+  try {
+    S.upsertSchedule({ name: 'bad', cwd: dirW, workflow: 'quick', task: '修复 bug', splitBy: 'jira', jql: '', when: { kind: 'daily', time: '09:00' } });
+  } catch (e) { jqlErr = e.message; }
+  check('W T4.1 splitBy=jira 缺少 JQL 时拦截', jqlErr.includes('JQL'), jqlErr);
+
+  const saved = S.upsertSchedule({
+    name: '每晚修 Bug', cwd: dirW, workflow: 'quick', task: '按 jira-fix-bug 修复问题',
+    splitBy: 'jira', jql: 'project = BATCH AND labels = BATCH8', when: { kind: 'daily', time: '22:00' },
+  });
+  check('W T4.1 计划持久化 splitBy 与 jql', saved.splitBy === 'jira' && saved.jql.includes('BATCH8'));
+
+  const logs = [];
+  const expanded = await S.expandScheduleTasks(saved, cfg('WUYE,BATCH'), { onLog: (lvl, msg) => logs.push({ lvl, msg }) });
+  check('W T4.1 8 单批次展开为 8 个独立子任务且带单号约束',
+    expanded.length === 8
+    && expanded.every((it, idx) => it.issueKey === `BATCH-${idx + 1}` && it.task.includes(`本次只处理 BATCH-${idx + 1}（批量缺陷 ${idx + 1}）`) && it.scheduleName.includes(`BATCH-${idx + 1}`)),
+    JSON.stringify({ count: expanded.length, first: expanded[0] }));
+
+  const emptyExpanded = await S.expandScheduleTasks({ ...saved, jql: 'EMPTY_RESULT' }, cfg('WUYE,BATCH'));
+  check('W T4.1 JQL 返回 0 单时不启动运行', emptyExpanded.length === 0);
 }
 
 srv.close();

@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { HOME_DIR } from './config.js';
+import { getJiraConfig, searchIssues } from './jira.js';
 
 const FILE = () => path.join(HOME_DIR, 'schedules.json');
 const LOCK = () => path.join(HOME_DIR, 'scheduler.lock');
@@ -97,13 +98,17 @@ function saveSchedules(list) {
 }
 /**
  * 计划字段：id, name, enabled, cwd, workflow(文件路径或名称), task, inputs{files,links},
- *           when, approval('wait' 等我拍板 | 'auto' 无人值守), nextRun, lastRun, lastStatus, lastRunDir, history[]
+ *           when, approval('wait' 等我拍板 | 'auto' 无人值守), splitBy(''|'jira'), jql,
+ *           nextRun, lastRun, lastStatus, lastRunDir, history[]
  */
 export function upsertSchedule(s) {
   if (!s.name?.trim()) throw new Error('请填写名称');
   if (!s.cwd || !fs.existsSync(s.cwd)) throw new Error('项目文件夹不存在');
   if (!s.workflow) throw new Error('请选择工作流');
   if (!s.task?.trim()) throw new Error('请填写需求');
+  const splitBy = s.splitBy === 'jira' ? 'jira' : '';
+  const jql = String(s.jql || '').trim();
+  if (splitBy === 'jira' && !jql) throw new Error('按 Jira 拆单时请填写 JQL 查询语句');
   validateWhen(s.when);
   const list = loadSchedules();
   const i = list.findIndex((x) => x.id === s.id);
@@ -113,6 +118,8 @@ export function upsertSchedule(s) {
     ...prev, ...s,
     id: s.id || crypto.randomBytes(5).toString('hex'),
     approval: s.approval === 'wait' ? 'wait' : 'auto',
+    splitBy,
+    jql: splitBy === 'jira' ? jql : '',
     enabled: s.enabled !== false && !!next,
     nextRun: next ? next.toISOString() : null,
     history: prev.history || [],
@@ -121,6 +128,29 @@ export function upsertSchedule(s) {
   if (i >= 0) list[i] = item; else list.push(item);
   saveSchedules(list);
   return item;
+}
+
+/**
+ * 展开定时任务为待提交的子任务列表：
+ * - 普通计划：返回 1 条（原任务）
+ * - splitBy === 'jira'：按 JQL 查询 Jira 单子，每单生成 1 条（原需求 + 本次只处理 <KEY>），由 JobManager 同目录自动串行执行
+ */
+export async function expandScheduleTasks(x, cfg, { onLog = () => {} } = {}) {
+  if (x.splitBy !== 'jira') return [{ task: x.task, scheduleName: x.name, issueKey: null }];
+  const { conf } = getJiraConfig(cfg || {});
+  const miss = ['baseUrl', 'user', 'pass'].filter((k) => !conf[k]);
+  if (miss.length) throw new Error(`按 Jira 拆单失败：缺少 Jira 配置（${miss.join('、')}）`);
+  const issues = await searchIssues(conf, x.jql);
+  if (!issues.length) {
+    onLog('info', `计划"${x.name}" JQL 未查到匹配单子，本次不启动运行`);
+    return [];
+  }
+  onLog('info', `计划"${x.name}" 按 Jira 拆单查到 ${issues.length} 个单子：${issues.map((it) => it.key).join(', ')}`);
+  return issues.map((it) => ({
+    task: `${String(x.task || '').trim()}\n\n本次只处理 ${it.key}${it.summary ? `（${it.summary}）` : ''}。`,
+    scheduleName: `${x.name} · ${it.key}`,
+    issueKey: it.key,
+  }));
 }
 export function deleteSchedule(id) { saveSchedules(loadSchedules().filter((s) => s.id !== id)); }
 export function setEnabled(id, enabled) {

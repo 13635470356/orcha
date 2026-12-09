@@ -91,15 +91,28 @@ export function createApi({ send, platform = {}, scheduler = true, owner = 'desk
     },
   });
 
-  // 定时任务：到点后作为一个普通任务提交（同一项目在跑就排队）
+  // 定时任务：到点后作为一个普通任务提交（同一项目在跑就排队；splitBy='jira' 时按 JQL 一单一 run 展开）
   let sched = null;
   const schedLog = [];
+  const pushSchedLog = (level, text) => {
+    schedLog.unshift({ at: new Date().toISOString(), level, text });
+    schedLog.length = Math.min(schedLog.length, 100);
+    send('sched:log', { level, text });
+  };
+  const launchSchedule = async (x) => {
+    const items = await S.expandScheduleTasks(x, loadConfig(), { onLog: pushSchedLog });
+    return items.map((it) => jobs.start({
+      cwd: x.cwd, workflow: x.workflow, task: it.task, inputs: x.inputs,
+      autoApprove: x.approval !== 'wait', post: x.post,
+      source: 'schedule', scheduleId: x.id, scheduleName: it.scheduleName,
+    }));
+  };
   if (scheduler) {
     sched = S.startScheduler({
       owner,
-      onLog: (level, text) => { schedLog.unshift({ at: new Date().toISOString(), level, text }); schedLog.length = Math.min(schedLog.length, 100); send('sched:log', { level, text }); },
+      onLog: pushSchedLog,
       onDue: async (x) => {
-        jobs.start({ cwd: x.cwd, workflow: x.workflow, task: x.task, inputs: x.inputs, autoApprove: x.approval !== 'wait', post: x.post, source: 'schedule', scheduleId: x.id, scheduleName: x.name });
+        await launchSchedule(x);
         send('sched:changed', {});
       },
     });
@@ -279,10 +292,11 @@ export function createApi({ send, platform = {}, scheduler = true, owner = 'desk
     'sched:save': (x) => { const r = S.upsertSchedule(x); sched?.tick(); send('sched:changed', {}); return r; },
     'sched:delete': (id) => { S.deleteSchedule(id); send('sched:changed', {}); return true; },
     'sched:enable': (id, on) => { const r = S.setEnabled(id, on); send('sched:changed', {}); return r; },
-    'sched:runNow': (id) => {
+    'sched:runNow': async (id) => {
       const x = S.loadSchedules().find((y) => y.id === id);
       if (!x) throw new Error('计划不存在');
-      return jobs.start({ cwd: x.cwd, workflow: x.workflow, task: x.task, inputs: x.inputs, autoApprove: x.approval !== 'wait', post: x.post, source: 'schedule', scheduleId: x.id, scheduleName: x.name });
+      const started = await launchSchedule(x);
+      return started.length ? { ...started[0], _batchCount: started.length } : null;
     },
     'sched:preview': (when) => {
       S.validateWhen(when);

@@ -112,6 +112,19 @@ export async function getIssue(conf, key) {
   };
 }
 
+/** 按 JQL 查询单子列表（供定时任务按 Jira 一单一 run 拆分使用） */
+export async function searchIssues(conf, jql, { maxResults = 50 } = {}) {
+  const q = String(jql || '').trim();
+  if (!q) throw new JiraError('JQL 查询语句为空');
+  const limit = Math.max(1, Math.min(200, +maxResults || 50));
+  const data = await requestJira(conf, 'GET', `/rest/api/2/search?jql=${encodeURIComponent(q)}&fields=summary,status&maxResults=${limit}`);
+  return (data?.issues || []).map((it) => ({
+    key: it.key,
+    summary: cleanName(it.fields?.summary),
+    status: cleanName(it.fields?.status?.name),
+  }));
+}
+
 /** 敏感信息检查：命中返回原因，否则返回空串。rawText 中出现过的账号类串（≥5 位且含数字）也不允许出现 */
 export function findSensitive(text, rawText, key) {
   for (const p of SENSITIVE_PATTERNS) {

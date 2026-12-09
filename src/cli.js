@@ -27,7 +27,7 @@ orcha — 本机 AI 编程 CLI 编排器
   orcha stats [--days 30]           各工具/角色的调用次数、成功率、耗时、费用、提问次数
   orcha schedule list                查看定时任务
   orcha schedule add --name 名称 --task "需求" [--workflow quick] [--cwd 项目路径] [--dir 代码目录 ...]
-         (--daily 09:00 | --weekdays 09:00 | --every 3 | --at 2026-11-25T09:00 | --cron "0 9 * * 1-5") [--wait] [--branch [名称] | --no-branch] [--commit] [--jira]
+         (--daily 09:00 | --weekdays 09:00 | --every 3 | --at 2026-11-25T09:00 | --cron "0 9 * * 1-5") [--wait] [--split-jira --jql "<JQL>"] [--branch [名称] | --no-branch] [--commit] [--jira]
   orcha schedule rm|enable|disable <id>
   orcha scheduler                   后台执行定时任务（无界面，全部按无人值守执行；桌面版开着时不需要它）
   orcha ui [--port 7788]            网页模式：在浏览器里使用图形界面（无需安装桌面版）
@@ -202,7 +202,7 @@ export async function main(argv) {
           : opts.weekdays ? { kind: 'weekly', days: [1, 2, 3, 4, 5], time: opts.weekdays } : { kind: 'daily', time: opts.daily || '09:00' };
         const wcwd = path.resolve(opts.cwd || cwd);
         const wf = loadWorkflow(wcwd, opts.workflow || 'quick');
-        const x = S.upsertSchedule({ name: opts.name, cwd: wcwd, workflow: wf.__file, task: opts['task-file'] ? fs.readFileSync(opts['task-file'], 'utf8') : opts.task, inputs: { files: (opts.file || []).map((f) => path.resolve(cwd, f)), links: opts.link || [], dirs: (opts.dir || []).map((d) => path.resolve(cwd, d)) }, when, approval: opts.wait ? 'wait' : 'auto', post: postFromOpts(opts) });
+        const x = S.upsertSchedule({ name: opts.name, cwd: wcwd, workflow: wf.__file, task: opts['task-file'] ? fs.readFileSync(opts['task-file'], 'utf8') : opts.task, inputs: { files: (opts.file || []).map((f) => path.resolve(cwd, f)), links: opts.link || [], dirs: (opts.dir || []).map((d) => path.resolve(cwd, d)) }, when, approval: opts.wait ? 'wait' : 'auto', splitBy: (opts['split-jira'] || opts.jql) ? 'jira' : '', jql: typeof opts.jql === 'string' ? opts.jql : '', post: postFromOpts(opts) });
         console.log(c.green(`已添加 ${x.id}：${S.describeWhen(x.when)}，下次 ${new Date(x.nextRun).toLocaleString()}`));
         if (x.approval === 'wait') console.log(c.yellow('"等我拍板"的计划需要桌面版开着（或 orcha ui），由界面弹窗拍板。'));
       } else if (sub === 'rm') { S.deleteSchedule(pos[2]); console.log('已删除'); }
@@ -237,7 +237,10 @@ export async function main(argv) {
         onLog: (lvl, t) => console.log(`${stamp()} ${lvl === 'warn' ? c.yellow(t) : t}`),
         onDue: async (x) => {
           if (x.approval === 'wait') console.log(c.yellow(`${stamp()} 计划"${x.name}"设置为"等我拍板"，命令行后台模式没有界面，改为无人值守执行`));
-          mgr.start({ cwd: x.cwd, workflow: x.workflow, task: x.task, inputs: x.inputs, autoApprove: true, post: x.post, source: 'schedule', scheduleId: x.id, scheduleName: x.name });
+          const items = await S.expandScheduleTasks(x, loadConfig(), { onLog: (lvl, t) => console.log(`${stamp()} ${lvl === 'warn' ? c.yellow(t) : t}`) });
+          for (const it of items) {
+            mgr.start({ cwd: x.cwd, workflow: x.workflow, task: it.task, inputs: x.inputs, autoApprove: true, post: x.post, source: 'schedule', scheduleId: x.id, scheduleName: it.scheduleName });
+          }
         },
       });
       console.log(c.green('orcha 定时任务后台已启动，按 Ctrl+C 退出。'));
