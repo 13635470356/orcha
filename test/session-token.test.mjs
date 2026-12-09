@@ -238,6 +238,19 @@ process.stdin.on('end', () => {
     process.exit(1);
   }
 
+  if (stdin.includes('ECHO_ENV')) {
+    const picked = {
+      bg: process.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS || null,
+      win: process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW || null,
+      pct: process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE || null,
+      sub: process.env.CLAUDE_CODE_SUBAGENT_MODEL || null,
+    };
+    console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: sid, model: 'glm-5.4', tools: [] }));
+    console.log(JSON.stringify({ type: 'assistant', parent_tool_use_id: null, message: { id: 'e1', model: 'glm-5.4', content: [{ type: 'text', text: JSON.stringify(picked) }] } }));
+    console.log(JSON.stringify({ type: 'result', session_id: sid, result: JSON.stringify(picked), is_error: false }));
+    return;
+  }
+
   if (stdin.includes('TRIGGER_BUDGET_OVER')) {
     console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: sid, model: 'glm-5.4', tools: [] }));
     console.log(JSON.stringify({ type: 'assistant', parent_tool_use_id: null, message: { id: 'b1', model: 'glm-5.4', usage: { input_tokens: 450, cache_read_input_tokens: 400, output_tokens: 50 }, content: [{ type: 'text', text: 'turn 1 (900 tokens)' }] } }));
@@ -782,6 +795,54 @@ const mkCfg = () => ({
   check('T4.2 接近阈值发出告警、超过硬阈值终止并记录 stopReason=budget',
     !rB.ok && rB.stopReason === 'budget' && runB.stopReason === 'budget' && warned && aborted && runB.calls[0]?.budgetExceeded?.tokens >= 1450,
     JSON.stringify({ ok: rB.ok, stopReason: runB.stopReason, warned, aborted, exc: runB.calls[0]?.budgetExceeded }));
+}
+
+// ── 18. T4.3 后台专用上下文与子代理模型 env（深合并 + 仅注入后台、不影响交互步） ──
+{
+  const cfgEnv = mkCfg();
+  cfgEnv.custom.cl.env = { ...cfgEnv.custom.cl.env, CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1' };
+  cfgEnv.custom.cl.interactiveArgs = ['{{PROMPT}}'];
+  cfgEnv.overrides = {
+    cl: {
+      env: {
+        CLAUDE_CODE_AUTO_COMPACT_WINDOW: 200000,
+        CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: 75,
+        CLAUDE_CODE_SUBAGENT_MODEL: 'sonnet',
+      },
+    },
+  };
+  const mergedCl = toolDef(cfgEnv, 'cl');
+  check('T4.3 toolDef 深合并保留禁用后台任务并规范化字符串值',
+    mergedCl.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS === '1'
+    && mergedCl.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW === '200000'
+    && mergedCl.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE === '75'
+    && mergedCl.env.CLAUDE_CODE_SUBAGENT_MODEL === 'sonnet',
+    JSON.stringify(mergedCl.env));
+
+  const wsE = path.join(tmp, 'ws-env');
+  fs.mkdirSync(wsE, { recursive: true });
+  let interactiveEnvArg = 'unset';
+  const uiE = {
+    ...mkUi(),
+    interactive: async (opts) => {
+      interactiveEnvArg = opts.env;
+      fs.writeFileSync(path.join(wsE, 'out.md'), 'interactive ok');
+      return 0;
+    },
+  };
+  const wfE = {
+    name: 't43-env',
+    roles: { dev: 'cl' },
+    steps: [
+      { id: 'bg', title: '后台步', role: 'dev', ask: false, prompt: 'ECHO_ENV' },
+      { id: 'fg', title: '交互步', type: 'interactive', role: 'dev', output: 'out.md', prompt: 'hi' },
+    ],
+  };
+  const rE = await runWorkflow(wfE, { task: 'env-test', cfg: cfgEnv, cwd: wsE, ui: uiE, autoApprove: false });
+  const bgOut = JSON.parse(fs.readFileSync(path.join(rE.runDir, 'outputs', 'bg.cl.md'), 'utf8'));
+  check('T4.3 后台子进程收到 overrides.env 且交互步骤不透传后台 env',
+    rE.ok && bgOut.bg === '1' && bgOut.win === '200000' && bgOut.pct === '75' && bgOut.sub === 'sonnet' && interactiveEnvArg === undefined,
+    JSON.stringify({ ok: rE.ok, bgOut, interactiveEnvArg }));
 }
 
 fs.rmSync(tmp, { recursive: true, force: true });

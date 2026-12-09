@@ -120,7 +120,14 @@ export function toolDef(cfg, id) {
   if (!base) return null;
   const ov = cfg.overrides?.[id] || {};
   const merged = { id, ...base, ...ov };
-  if (base.env || ov.env) merged.env = { ...(base.env || {}), ...(ov.env || {}) };
+  if (base.env || ov.env) {
+    const env = { ...(base.env || {}) };
+    for (const [k, v] of Object.entries(ov.env || {})) {
+      if (v == null) delete env[k];
+      else env[k] = String(v);
+    }
+    merged.env = env;
+  }
   return merged;
 }
 
