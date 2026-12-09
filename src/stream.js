@@ -85,6 +85,7 @@ function claudeHandler(ui, tool, stepId, state, prevCum = null, prevCumCost = nu
   let hasResult = false;
   let anonIdx = 0;
   const msgUsage = new Map();
+  const seenReqIds = new Set();
   const seenMainModelIds = new Set();
   let firstMainModel = null;
   let driftReported = false;
@@ -124,19 +125,23 @@ function claudeHandler(ui, tool, stepId, state, prevCum = null, prevCumCost = nu
           }
         }
       }
-      // 中断兜底：对全部 assistant 消息（含 parent_tool_use_id 不为空的子代理消息）按 message.id 去重累加 usage
+      // 中断兜底 & 预算计数：对全部 assistant 消息（含子代理）按 message.id 去重累加 usage 与请求数
+      const key = ev.message?.id || ev.uuid || `anon-${++anonIdx}`;
+      seenReqIds.add(key);
+      state.requests = seenReqIds.size;
       const u = ev.message?.usage;
+      let fb = null;
       if (u && typeof u === 'object') {
-        const key = ev.message?.id || ev.uuid || `anon-${++anonIdx}`;
         const tot = (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.output_tokens || 0);
         const prev = msgUsage.get(key);
         const prevTot = prev ? (prev.input_tokens || 0) + (prev.cache_creation_input_tokens || 0) + (prev.cache_read_input_tokens || 0) + (prev.output_tokens || 0) : -1;
         if (tot >= prevTot) msgUsage.set(key, u);
-        if (!hasResult) {
-          const fb = sumFallbackUsage();
-          if (fb) { state.tokens = fb; state.partial = true; }
-        }
+        fb = sumFallbackUsage();
+        if (!hasResult && fb) { state.tokens = fb; state.partial = true; }
+      } else {
+        fb = sumFallbackUsage();
       }
+      opts?.onUsageTick?.({ tokens: fb?.total || 0, requests: seenReqIds.size });
       const blocks = ev.message?.content;
       if (Array.isArray(blocks)) {
         const texts = [];

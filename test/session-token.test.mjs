@@ -238,6 +238,18 @@ process.stdin.on('end', () => {
     process.exit(1);
   }
 
+  if (stdin.includes('TRIGGER_BUDGET_OVER')) {
+    console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: sid, model: 'glm-5.4', tools: [] }));
+    console.log(JSON.stringify({ type: 'assistant', parent_tool_use_id: null, message: { id: 'b1', model: 'glm-5.4', usage: { input_tokens: 450, cache_read_input_tokens: 400, output_tokens: 50 }, content: [{ type: 'text', text: 'turn 1 (900 tokens)' }] } }));
+    setTimeout(() => {
+      console.log(JSON.stringify({ type: 'assistant', parent_tool_use_id: null, message: { id: 'b2', model: 'glm-5.4', usage: { input_tokens: 300, cache_read_input_tokens: 200, output_tokens: 50 }, content: [{ type: 'text', text: 'turn 2 (1450 total)' }] } }));
+    }, 30);
+    setTimeout(() => {
+      console.log(JSON.stringify({ type: 'result', session_id: sid, result: 'should not finish', is_error: false }));
+    }, 3000);
+    return;
+  }
+
   if (stdin.includes('TRIGGER_DRIFT')) {
     console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: sid, model: 'glm-5.4', tools: [] }));
     console.log(JSON.stringify({ type: 'assistant', parent_tool_use_id: null, message: { id: 'dm1', model: 'glm-5.4', content: [{ type: 'text', text: 'step1' }] } }));
@@ -749,6 +761,27 @@ const mkCfg = () => ({
   check('T3.5 team build 阶段 fix 已去掉 session 且提示词含 {{diff}} 与调用链要求',
     !teamFix.session && teamFix.prompt.join('\n').includes('{{diff}}') && teamFix.prompt.join('\n').includes('调用链')
     && teamRev.prompt.join('\n').includes('{{diff}}'));
+}
+
+// ── 17. T4.2 步骤预算护栏（80% 接近告警 + 硬阈值终止 stopReason='budget'） ──
+{
+  const wsB = path.join(tmp, 'ws-budget');
+  fs.mkdirSync(wsB, { recursive: true });
+  const uiB = mkUi();
+  const wfB = {
+    name: 't42-budget',
+    roles: { dev: 'cl' },
+    steps: [
+      { id: 's1', title: '预算测试', role: 'dev', ask: false, budget: { maxTokens: 1000, warnRatio: 0.8 }, prompt: 'TRIGGER_BUDGET_OVER' },
+    ],
+  };
+  const rB = await runWorkflow(wfB, { task: 'budget', cfg: mkCfg(), cwd: wsB, ui: uiB, autoApprove: true });
+  const runB = JSON.parse(fs.readFileSync(path.join(rB.runDir, 'run.json'), 'utf8'));
+  const warned = uiB.ev.some(([t, d]) => t === 'info' && d.level === 'warn' && d.text.includes('预算接近上限'));
+  const aborted = uiB.ev.some(([t, d]) => t === 'info' && d.level === 'err' && d.text.includes('超出预算上限'));
+  check('T4.2 接近阈值发出告警、超过硬阈值终止并记录 stopReason=budget',
+    !rB.ok && rB.stopReason === 'budget' && runB.stopReason === 'budget' && warned && aborted && runB.calls[0]?.budgetExceeded?.tokens >= 1450,
+    JSON.stringify({ ok: rB.ok, stopReason: runB.stopReason, warned, aborted, exc: runB.calls[0]?.budgetExceeded }));
 }
 
 fs.rmSync(tmp, { recursive: true, force: true });

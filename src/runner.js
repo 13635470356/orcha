@@ -470,6 +470,17 @@ export function detectSkillConfirmGate(out) {
   return { hit: true, choice };
 }
 
+/** T4.2 解析步骤预算（默认关闭；支持 step.budget / step.maxTokens / step.maxRequests / wf.budget） */
+function resolveBudget(info, wf) {
+  const sb = info?.budget && typeof info.budget === 'object' ? info.budget : {};
+  const wb = wf?.budget && typeof wf.budget === 'object' ? wf.budget : {};
+  const maxTokens = Number(info?.maxTokens ?? sb.maxTokens ?? wb.maxTokens ?? 0) || 0;
+  const maxRequests = Number(info?.maxRequests ?? sb.maxRequests ?? wb.maxRequests ?? 0) || 0;
+  const warnRatio = Number(sb.warnRatio ?? wb.warnRatio ?? 0.8);
+  if (maxTokens <= 0 && maxRequests <= 0) return null;
+  return { maxTokens, maxRequests, warnRatio: warnRatio > 0 && warnRatio < 1 ? warnRatio : 0.8 };
+}
+
 /** 输出是否满足步骤的 expect 约定；返回不合格原因，合格返回空串 */
 function checkExpect(expect, out) {
   if (!expect) return '';
@@ -540,6 +551,9 @@ async function callOnce(toolId, prompt, env, info) {
     else env.signal.addEventListener('abort', onParentAbort, { once: true });
   }
   let driftAborted = false;
+  const budget = resolveBudget(info, env.wf);
+  let budgetWarned = false;
+  let budgetAborted = null;
   const handle = createStreamHandler(def.stream, ui, toolId, info.stepId, state, resumeSess?.cumTokens || null, resumeSess?.cumCost ?? null, {
     expectModel,
     onModelDrift: ({ expected, actual }) => {
@@ -550,6 +564,28 @@ async function callOnce(toolId, prompt, env, info) {
         driftAborted = true;
         env.stopReason = 'provider-drift';
         callAc.abort('provider-drift');
+      }
+    },
+    onUsageTick: ({ tokens, requests }) => {
+      if (!budget || budgetAborted) return;
+      const tokOver = budget.maxTokens > 0 && tokens > budget.maxTokens;
+      const reqOver = budget.maxRequests > 0 && requests > budget.maxRequests;
+      if (tokOver || reqOver) {
+        budgetAborted = { tokens, requests, maxTokens: budget.maxTokens, maxRequests: budget.maxRequests };
+        env.stopReason = 'budget';
+        const msg = `[${toolId}] 步骤"${info.title}"超出预算上限（当前 ${tokens} tokens / ${requests} 次请求，上限 ${budget.maxTokens || '不限'} tokens / ${budget.maxRequests || '不限'} 次），已终止`;
+        ui.event('info', { level: 'err', text: msg });
+        env.log.push({ step: info.stepId, tool: toolId, budgetExceeded: budgetAborted, at: new Date().toISOString() });
+        callAc.abort('budget');
+        return;
+      }
+      const tokNear = budget.maxTokens > 0 && tokens >= Math.floor(budget.maxTokens * budget.warnRatio);
+      const reqNear = budget.maxRequests > 0 && requests >= Math.ceil(budget.maxRequests * budget.warnRatio);
+      if (!budgetWarned && (tokNear || reqNear)) {
+        budgetWarned = true;
+        const msg = `[${toolId}] 步骤"${info.title}"预算接近上限（当前 ${tokens} tokens / ${requests} 次请求，上限 ${budget.maxTokens || '不限'} tokens / ${budget.maxRequests || '不限'} 次）`;
+        ui.event('info', { level: 'warn', text: msg });
+        env.log.push({ step: info.stepId, tool: toolId, budgetWarn: { tokens, requests, maxTokens: budget.maxTokens, maxRequests: budget.maxRequests }, at: new Date().toISOString() });
       }
     },
   });
@@ -580,7 +616,7 @@ async function callOnce(toolId, prompt, env, info) {
   const out = (hasParser ? state.result ?? '' : res.stdout).trim();
   const outFile = path.join(runDir, 'outputs', `${base}.md`);
   fs.writeFileSync(outFile, out);
-  const ok = !driftAborted && !res.timedOut && res.code === 0 && !state.isError && !!out;
+  const ok = !driftAborted && !budgetAborted && !res.timedOut && res.code === 0 && !state.isError && !!out;
   const sessionId = state.sessionId || resumeSess?.id || null;
   // 中断无 result 且流内 assistant.usage 全为 0 时（如部分代理），尝试从 Claude 会话 jsonl 回填
   if (!state.tokens && sessionId && def.stream === 'claude-json') {
@@ -588,7 +624,7 @@ async function callOnce(toolId, prompt, env, info) {
     if (fb) { state.tokens = fb; state.partial = true; }
   }
   const models = state.models && Object.keys(state.models).length ? state.models : undefined;
-  Object.assign(call, { outFile, streamFile, ok, ms, cost: state.cost ?? null, tokens: state.tokens ?? null, ...(state.partial ? { partial: true } : {}), ...(models ? { models } : {}), ...(state.modelDrift ? { modelDrift: state.modelDrift } : {}), sessionId, timedOut: res.timedOut }); saveRun(env);
+  Object.assign(call, { outFile, streamFile, ok, ms, cost: state.cost ?? null, tokens: state.tokens ?? null, ...(state.requests ? { requests: state.requests } : {}), ...(state.partial ? { partial: true } : {}), ...(models ? { models } : {}), ...(state.modelDrift ? { modelDrift: state.modelDrift } : {}), ...(budgetAborted ? { budgetExceeded: budgetAborted } : {}), sessionId, timedOut: res.timedOut }); saveRun(env);
   ui.event('tool-done', { tool: toolId, stepId: info.stepId, ok, ms, code: res.code, timedOut: res.timedOut, cost: state.cost ?? null, tokens: state.tokens ?? null, sessionId, resumed: call.resumed, outFile });
   recordStat({
     workflow: env.wfName, step: info.stepId, role: info.role, tool: toolId, kind: 'headless', mode: info.mode, round: info.round || 0, ms, ok, code: res.code, timedOut: res.timedOut, outChars: out.length,
@@ -599,6 +635,9 @@ async function callOnce(toolId, prompt, env, info) {
   if (driftAborted) {
     const d = state.modelDrift || {};
     throw Object.assign(new Error(`主会话模型漂移：预期 ${Array.isArray(d.expected) ? d.expected.join('/') : d.expected}，实际 ${d.actual}`), { stopReason: 'provider-drift' });
+  }
+  if (budgetAborted) {
+    throw Object.assign(new Error(`步骤"${info.title}"超出预算上限（${budgetAborted.tokens}/${budgetAborted.maxTokens || '不限'} tokens，${budgetAborted.requests}/${budgetAborted.maxRequests || '不限'} 次请求）`), { stopReason: 'budget' });
   }
   const err = res.timedOut ? '超时' : state.isError ? (state.errorText || out || (res.stderr || '').trim()) : (res.stderr || '').trim() || (res.code !== 0 ? `退出码 ${res.code}` : '');
   return { out, ok, err, sessionId, cumTokens: state.cumTokens || resumeSess?.cumTokens || null, cumCost: state.cumCost ?? resumeSess?.cumCost ?? null };
@@ -1211,7 +1250,7 @@ async function runOne(step, ctx, env, depth, inLane = false, siblings = null) {
   }
   const warn = (t) => ui.event('info', { level: 'warn', text: t });
   const isRedo = ctx.redoTo === step.id;
-  const info = { stepId: step.id, title: step.title || step.id, role: step.role, mode: step.mode || 'read', docsOnly: !!step.docsOnly, model: step.model || null, expectModel: step.expectModel || null, reviewedBy: step.reviewedBy || null, timeoutMin: step.timeoutMin, ask: step.ask, maxAsks: step.maxAsks, extraArgs: step.args, expect: step.expect,
+  const info = { stepId: step.id, title: step.title || step.id, role: step.role, mode: step.mode || 'read', docsOnly: !!step.docsOnly, model: step.model || null, expectModel: step.expectModel || null, reviewedBy: step.reviewedBy || null, budget: step.budget || null, maxTokens: step.maxTokens || null, maxRequests: step.maxRequests || null, timeoutMin: step.timeoutMin, ask: step.ask, maxAsks: step.maxAsks, extraArgs: step.args, expect: step.expect,
     sessionGroup: step.session || null, isRedo, redoFeedback: isRedo ? ctx.feedback : '',
     iter: ctx.iter, iterTag: iterTag(ctx), dirs: uniqDirs([...env.dirs, ...resolveDirs(step.dirs, env.rootCwd, ctx)]) };
 
