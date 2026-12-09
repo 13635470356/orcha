@@ -9,7 +9,7 @@ process.env.ORCHA_HOME = path.join(tmp, 'home');
 
 const SRC = new URL('../src/', import.meta.url).href;
 const { createStreamHandler, isNoisyStreamEvent, diffTokens } = await import(SRC + 'stream.js');
-const { runWorkflow, canResume, encodeClaudeProjectDir, readClaudeSessionUsage, fillArgs } = await import(SRC + 'runner.js');
+const { runWorkflow, canResume, encodeClaudeProjectDir, readClaudeSessionUsage, fillArgs, planResume } = await import(SRC + 'runner.js');
 const { computeStats, fmtTokens } = await import(SRC + 'stats.js');
 const { KNOWN_TOOLS } = await import(SRC + 'registry.js');
 const { toolDef } = await import(SRC + 'config.js');
@@ -195,6 +195,22 @@ process.stdin.on('end', () => {
     reply = '独立分析结果';
   } else if (stdin.includes('兜底测试')) {
     reply = '新会话兜底成功';
+  }
+
+  if (stdin.includes('T21_CRITIC_I2_FAIL') && process.env.FAIL_ONCE_FILE && !fs.existsSync(process.env.FAIL_ONCE_FILE)) {
+    fs.writeFileSync(process.env.FAIL_ONCE_FILE, '1');
+    console.error('simulated critic failure on iter 2');
+    process.exit(1);
+  }
+  if (stdin.includes('T21_CRITIC_I1')) {
+    console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: sid, model: 'test-model', tools: [] }));
+    console.log(JSON.stringify({ type: 'result', session_id: sid, result: 'VERDICT: REVISE', total_cost_usd: 0.1, is_error: false, model_usage_since_last_result: { 'test-model': { inputTokens: 100, cacheReadInputTokens: 100, outputTokens: 10, costUSD: 0.1 } } }));
+    return;
+  }
+  if (stdin.includes('T21_CRITIC_I2')) {
+    console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: sid, model: 'test-model', tools: [] }));
+    console.log(JSON.stringify({ type: 'result', session_id: sid, result: 'VERDICT: APPROVE', total_cost_usd: 0.1, is_error: false, model_usage_since_last_result: { 'test-model': { inputTokens: 100, cacheReadInputTokens: 100, outputTokens: 10, costUSD: 0.1 } } }));
+    return;
   }
 
   if (stdin.includes('TRIGGER_DRIFT')) {
@@ -503,6 +519,41 @@ const mkCfg = () => ({
   check('T1.6 显式 reviewedBy 追加审查归属与 bug-fix 3.4 降级条款', implP.includes('外层「审核」（cx）') && implP.includes('bug-fix 3.4'), implP.slice(-300));
   check('T1.6 未声明 reviewedBy 不自动推断', !plainP.includes('外层独立审查'));
   check('T1.6 工具纪律仅追加给 claude-json，不追加给 codex', implP.includes('工具使用纪律') && plainP.includes('工具使用纪律') && !revP.includes('工具使用纪律'));
+}
+
+// ── 11. T2.1 loop 子步骤级续跑 ──
+{
+  const proj = path.join(tmp, 'p-t21'); fs.mkdirSync(proj);
+  const failFlag = path.join(tmp, 't21-fail-once.flag');
+  const cfg21 = mkCfg();
+  cfg21.custom.cl.env = { TEST_LOG: logFile, TEST_MODE: 'claude', FAIL_ONCE_FILE: failFlag };
+  const wf = {
+    name: 't21-test',
+    steps: [
+      {
+        id: 'consensus', title: '共识循环', type: 'loop', max: 3, until: "has('critic', 'VERDICT: APPROVE')",
+        steps: [
+          { id: 'plan', title: '方案', role: 'cl', ask: false, prompt: 'T21_PLAN_I{{iter}}' },
+          { id: 'critic', title: '审核', role: 'cl', ask: false, prompt: 'T21_CRITIC_I{{iter}} T21_CRITIC_I{{iter}}_FAIL' },
+        ],
+      },
+    ],
+  };
+  const r1 = await runWorkflow(wf, { task: 't21', cfg: cfg21, cwd: proj, ui: { event() {} }, autoApprove: true });
+  const run1 = JSON.parse(fs.readFileSync(path.join(r1.runDir, 'run.json'), 'utf8'));
+  const planInfo = planResume(r1.runDir, wf);
+  check('T2.1 第 2 轮 critic 失败后 loopState 精确指向 iter=2 stepId=critic',
+    !r1.ok && run1.ctx?.loopState?.consensus?.iter === 2 && run1.ctx?.loopState?.consensus?.stepId === 'critic'
+    && planInfo.loopResume?.iter === 2 && planInfo.loopResume?.stepId === 'critic',
+    JSON.stringify({ loopState: run1.ctx?.loopState, loopResume: planInfo.loopResume }));
+
+  const r2 = await runWorkflow(wf, { task: 't21', cfg: cfg21, cwd: proj, ui: { event() {} }, autoApprove: true, resume: { runId: path.basename(r1.runDir), adopt: false } });
+  const run2 = JSON.parse(fs.readFileSync(path.join(r2.runDir, 'run.json'), 'utf8'));
+  const planCalls = run2.calls.filter((c) => c.stepId === 'plan');
+  const criticCalls = run2.calls.filter((c) => c.stepId === 'critic');
+  check('T2.1 续跑从第 2 轮 critic 开始、不重跑 plan、轮次累计且完成后清理 loopState',
+    r2.ok && planCalls.length === 2 && criticCalls.length === 3 && criticCalls[2].iter === 2 && !run2.ctx?.loopState,
+    JSON.stringify({ ok: r2.ok, planIters: planCalls.map((c) => c.iter), criticIters: criticCalls.map((c) => ({ iter: c.iter, ok: c.ok })), loopState: run2.ctx?.loopState }));
 }
 
 fs.rmSync(tmp, { recursive: true, force: true });

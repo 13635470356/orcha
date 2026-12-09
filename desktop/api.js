@@ -217,7 +217,7 @@ export function createApi({ send, platform = {}, scheduler = true, owner = 'desk
       // 旧记录没存拍板方式：如果是定时任务跑出来的，按定时任务的设置
       const sched = scheduleOfRun(dir);
       const autoApprove = p.run.autoApprove ?? (sched ? sched.approval !== 'wait' : false);
-      return { step: p.step, index: p.index, total: wf.steps.length, adopt: p.adopt, autoApprove, post: p.run.post || sched?.post || {}, wfBranch: wf.branch || null, targetBranch: p.run.targetBranch || '' };
+      return { step: p.step, index: p.index, total: wf.steps.length, loopResume: p.loopResume || null, adopt: p.adopt, autoApprove, post: p.run.post || sched?.post || {}, wfBranch: wf.branch || null, targetBranch: p.run.targetBranch || '' };
     },
     'runs:postInfo': (cwd, id) => {
       const dir = resolveRunDir(cwd, id);

@@ -812,11 +812,22 @@ async function resolveConflicts(step, lane, conflicts, mergeDir, ctx, env) {
 }
 
 // ───────── 步骤执行 ─────────
-async function runSteps(steps, ctx, env, depth = 0, start = 0) {
-  for (let i = start; i < steps.length; i++) {
+async function runSteps(steps, ctx, env, depth = 0, start = 0, loopOpts = null) {
+  let i = start;
+  if (loopOpts?.startStepId === '__after_steps__') return;
+  if (loopOpts?.startStepId) {
+    const idx = steps.findIndex((s) => s.id === loopOpts.startStepId);
+    if (idx >= 0) i = idx;
+  }
+  for (; i < steps.length; i++) {
     if (env.signal?.aborted) throw new Error('已停止');
-    // 记下正在跑的顶层步骤：失败后"继续执行"从这里开始
+    // 记下正在跑的顶层步骤或循环内子步骤：失败后"继续执行"精确从这里恢复
     if (depth === 0) { env.next = steps[i].id; saveRun(env); }
+    if (loopOpts?.loopKey) {
+      ctx.loopState ||= {};
+      ctx.loopState[loopOpts.loopKey] = { ...(ctx.loopState[loopOpts.loopKey] || {}), iter: ctx.iter, stepId: steps[i].id };
+      saveRun(env);
+    }
     const r = await runOne(steps[i], ctx, env, depth, false, steps);
     if (r?.jump != null) { i = r.jump - 1; continue; }
     // 指定的拍板通过后进入自动执行阶段
@@ -968,29 +979,49 @@ async function runOne(step, ctx, env, depth, inLane = false, siblings = null) {
     if (step.artifact) addArtifact(env, { title: step.artifact, file: dest, stepId: step.id });
   } else if (type === 'loop') {
     const max = step.max ?? 3;
-    const prevIter = ctx.iter, prevPath = ctx.iterPath || [];
-    for (let k = 1; ; k++) {
-      ctx.iter = k;
-      ctx.iterPath = [...prevPath, k];
-      ui.event('info', { level: 'info', text: `↻ ${step.title || step.id}：第 ${k}/${max} 轮`, depth });
-      await runSteps(step.steps, ctx, env, depth + 1);
-      if (step.until && evalExpr(step.until, ctx, env.cwd)) { ui.event('info', { level: 'ok', text: `满足结束条件（${step.until}）` }); break; }
-      if (k >= max) {
-        const a = unattended(env) ? 'a' : await ui.choose({
-          question: `已到最大轮数 ${max}，仍未满足（${step.until}）`,
-          options: [{ key: 'c', label: '再来一轮' }, { key: 'a', label: '接受现状继续' }, { key: 'n', label: '终止' }], stepId: step.id,
-        });
-        if (a === 'n') throw new Error('已被你终止');
-        if (a === 'a') {
-          env.unmet.push({ step: step.id, until: step.until, rounds: k });
-          ui.event('info', { level: 'warn', text: `${step.title || step.id}：${max} 轮后仍未满足（${step.until}），按现状继续，本次运行会标记为"未达标"` });
-          break;
+    const prevIter = ctx.iter, prevPath = ctx.iterPath || [], prevLoopPath = ctx.loopPath || [];
+    const loopKey = [...prevLoopPath, step.id].join('/');
+    ctx.loopPath = [...prevLoopPath, step.id];
+    const saved = ctx.loopState?.[loopKey] || null;
+    const startK = saved?.iter > 0 ? saved.iter : 1;
+    let resumeStepId = saved?.stepId || null;
+    try {
+      for (let k = startK; ; k++) {
+        ctx.iter = k;
+        ctx.iterPath = [...prevPath, k];
+        ctx.loopState ||= {};
+        ctx.loopState[loopKey] = { ...(ctx.loopState[loopKey] || {}), iter: k, stepId: resumeStepId || step.steps?.[0]?.id || '__after_steps__' };
+        saveRun(env);
+        ui.event('info', { level: 'info', text: `↻ ${step.title || step.id}：第 ${k}/${max} 轮${resumeStepId && resumeStepId !== '__after_steps__' ? `（续跑子步骤 ${resumeStepId}）` : ''}`, depth });
+        await runSteps(step.steps, ctx, env, depth + 1, 0, { loopKey, startStepId: resumeStepId });
+        resumeStepId = null;
+        ctx.loopState[loopKey] = { ...(ctx.loopState[loopKey] || {}), iter: k, stepId: '__after_steps__' };
+        saveRun(env);
+        if (step.until && evalExpr(step.until, ctx, env.cwd)) { ui.event('info', { level: 'ok', text: `满足结束条件（${step.until}）` }); break; }
+        if (k >= max) {
+          const a = unattended(env) ? 'a' : await ui.choose({
+            question: `已到最大轮数 ${max}，仍未满足（${step.until}）`,
+            options: [{ key: 'c', label: '再来一轮' }, { key: 'a', label: '接受现状继续' }, { key: 'n', label: '终止' }], stepId: step.id,
+          });
+          if (a === 'n') throw new Error('已被你终止');
+          if (a === 'a') {
+            env.unmet.push({ step: step.id, until: step.until, rounds: k });
+            ui.event('info', { level: 'warn', text: `${step.title || step.id}：${max} 轮后仍未满足（${step.until}），按现状继续，本次运行会标记为"未达标"` });
+            break;
+          }
         }
       }
+      if (ctx.loopState) {
+        delete ctx.loopState[loopKey];
+        if (!Object.keys(ctx.loopState).length) delete ctx.loopState;
+      }
+    } finally {
+      ctx.iter = prevIter;
+      ctx.iterPath = prevPath;
+      ctx.loopPath = prevLoopPath;
+      if (prevIter == null) { delete ctx.iter; delete ctx.iterPath; }
+      if (!prevLoopPath.length) delete ctx.loopPath;
     }
-    ctx.iter = prevIter;
-    ctx.iterPath = prevPath;
-    if (prevIter == null) { delete ctx.iter; delete ctx.iterPath; }
   } else throw new Error(`未知步骤类型 ${type}`);
   env.log.push({ step: step.id, at: new Date().toISOString() });
   done();
@@ -1048,18 +1079,29 @@ export function planResume(runDir, wf) {
   if (run.next == null && !run.calls?.length) throw new Error('这次运行还没开始执行步骤就结束了，请用这个需求重新运行');
   const index = run.next != null ? wf.steps.findIndex((s) => s.id === run.next) : legacyNext(run, wf);
   if (index < 0 || index >= wf.steps.length) throw new Error(`工作流里找不到步骤 ${run.next}，工作流可能已被修改，无法继续`);
-  const ctx = run.ctx ? { ...run.ctx } : legacyCtx(run, runDir);
-  // 在循环里失败时 ctx 还带着轮次，续跑会从整个循环第 1 轮开始
-  delete ctx.iter; delete ctx.iterPath;
+  const ctx = run.ctx ? structuredClone(run.ctx) : legacyCtx(run, runDir);
+  // T2.1: 保留 ctx.loopState 以支持循环内子步骤级续跑；旧记录没有 loopState 时退回从第 1 轮开始
+  delete ctx.iter; delete ctx.iterPath; delete ctx.loopPath;
   const s = wf.steps[index];
   let adopt = null;
-  if ((s.type || 'agent') === 'agent') {
+  let loopResume = null;
+  const checkAdopt = (targetStep, extra = {}) => {
+    if ((targetStep?.type || 'agent') !== 'agent') return null;
     // 只看这一步最后一次调用：被停止的调用没有输出就不提供采用；提问（[[ASK]]）不算结果
-    const c = (run.calls || []).findLast((x) => x.stepId === s.id);
+    const c = (run.calls || []).findLast((x) => x.stepId === targetStep.id);
     const text = c?.outFile && fs.existsSync(c.outFile) ? fs.readFileSync(c.outFile, 'utf8').trim() : '';
-    if (text && !/\[\[ASK\]\]/.test(text)) adopt = { tool: c.tool, file: c.outFile, timedOut: !!c.timedOut };
+    if (text && !/\[\[ASK\]\]/.test(text)) return { tool: c.tool, file: c.outFile, timedOut: !!c.timedOut, stepId: targetStep.id, stepTitle: targetStep.title || targetStep.id, ...extra };
+    return null;
+  };
+  if ((s.type || 'agent') === 'agent') {
+    adopt = checkAdopt(s);
+  } else if (s.type === 'loop' && ctx.loopState?.[s.id]) {
+    const ls = ctx.loopState[s.id];
+    const sub = (s.steps || []).find((x) => x.id === ls.stepId);
+    loopResume = { loopId: s.id, iter: ls.iter || 1, stepId: sub?.id || ls.stepId || null, stepTitle: sub ? (sub.title || sub.id) : null };
+    if (sub) adopt = checkAdopt(sub, { inLoop: s.id });
   }
-  return { run, index, step: { id: s.id, title: s.title || s.id, type: s.type || 'agent' }, ctx, adopt };
+  return { run, index, step: { id: s.id, title: s.title || s.id, type: s.type || 'agent' }, loopResume, ctx, adopt };
 }
 
 /** 完成后的收尾动作：失败只记录和提示，不改变工作流的完成状态 */
@@ -1192,7 +1234,10 @@ export async function runWorkflow(wf, { task, inputs, cfg, cwd, ui, dryRun = fal
         });
         for (const b of env.baselines.filter((x) => x.partial)) ui.event('info', { level: 'warn', text: `${b.dir} 的运行前快照已不存在，代码变更只记录继续执行这部分` });
       }
-      ui.event('info', { level: 'info', text: `从第 ${plan.index + 1} 步"${plan.step.title}"继续执行（共 ${wf.steps.length} 步）` });
+      const lr = plan.loopResume;
+      ui.event('info', { level: 'info', text: lr
+        ? `从第 ${plan.index + 1} 步"${plan.step.title}"第 ${lr.iter} 轮${lr.stepTitle ? `的子步骤"${lr.stepTitle}"` : ''}继续执行（共 ${wf.steps.length} 步）`
+        : `从第 ${plan.index + 1} 步"${plan.step.title}"继续执行（共 ${wf.steps.length} 步）` });
     } else {
       env.dirs = uniqDirs(resolveDirs([...(wf.dirs || []), ...(inputs?.dirs || [])], cwd, ctx)).filter((d) => dirKey(d) !== dirKey(cwd));
       env.baselines = takeBaselines(env, wf, ctx);
@@ -1210,13 +1255,27 @@ export async function runWorkflow(wf, { task, inputs, cfg, cwd, ui, dryRun = fal
     let start = plan?.index ?? 0;
     if (plan && resume.adopt) {
       if (!plan.adopt) throw new Error(`步骤"${plan.step.title}"没有可采用的输出`);
-      const step = wf.steps[start];
       const out = fs.readFileSync(plan.adopt.file, 'utf8').trim();
-      ctx.steps[step.id] = { output: out, outputs: { [plan.adopt.tool]: out } };
-      artifactFromOutput(env, step, out);
-      env.log.push({ step: step.id, adopted: true, at: new Date().toISOString() });
-      ui.event('info', { level: 'ok', text: `已采用步骤"${plan.step.title}"之前的输出，从下一步继续` });
-      start++;
+      if (plan.adopt.inLoop) {
+        const loopStep = wf.steps[start];
+        const subIdx = (loopStep.steps || []).findIndex((x) => x.id === plan.adopt.stepId);
+        const subStep = subIdx >= 0 ? loopStep.steps[subIdx] : null;
+        if (!subStep) throw new Error(`循环"${loopStep.title || loopStep.id}"里找不到子步骤 ${plan.adopt.stepId}`);
+        ctx.steps[subStep.id] = { output: out, outputs: { [plan.adopt.tool]: out } };
+        artifactFromOutput(env, subStep, out);
+        env.log.push({ step: subStep.id, inLoop: loopStep.id, adopted: true, at: new Date().toISOString() });
+        const nextSub = loopStep.steps[subIdx + 1];
+        ctx.loopState ||= {};
+        ctx.loopState[loopStep.id] = { ...(ctx.loopState[loopStep.id] || { iter: plan.loopResume?.iter || 1 }), stepId: nextSub ? nextSub.id : '__after_steps__' };
+        ui.event('info', { level: 'ok', text: `已采用子步骤"${subStep.title || subStep.id}"之前的输出，从${nextSub ? `子步骤"${nextSub.title || nextSub.id}"` : '本轮结束判定'}继续` });
+      } else {
+        const step = wf.steps[start];
+        ctx.steps[step.id] = { output: out, outputs: { [plan.adopt.tool]: out } };
+        artifactFromOutput(env, step, out);
+        env.log.push({ step: step.id, adopted: true, at: new Date().toISOString() });
+        ui.event('info', { level: 'ok', text: `已采用步骤"${plan.step.title}"之前的输出，从下一步继续` });
+        start++;
+      }
     }
     await runSteps(wf.steps, ctx, env, 0, start);
     env.status = env.unmet.length ? 'done-unmet' : 'done';

@@ -1051,14 +1051,19 @@ async function openResume(run) {
     return box;
   };
   const postBox = makePostBox({ ...info.post, branch: info.post?.branch || info.targetBranch || '' }, info.wfBranch);
-  const stepName = `第 ${info.index + 1}/${info.total} 步"${info.step.title}"`;
+  const stepName = info.loopResume
+    ? `第 ${info.index + 1}/${info.total} 步"${info.step.title}"第 ${info.loopResume.iter} 轮${info.loopResume.stepTitle ? `的子步骤"${info.loopResume.stepTitle}"` : ''}`
+    : `第 ${info.index + 1}/${info.total} 步"${info.step.title}"`;
+  const adoptTitle = info.adopt?.stepTitle || info.step.title;
   const adoptBox = info.adopt ? [h('div', { class: 'section-t' }, '失败的这一步'), radios([
     [false, '重新执行这一步', `从${stepName}开始重新执行。`],
     [true, '采用它已有的输出，从下一步继续', `${info.adopt.tool} 留下了输出${info.adopt.timedOut ? '（被判超时，但可能已经做完）' : ''}，先看一眼再决定。`],
-  ], 'adopt'), h('button', { class: 'link', onclick: () => viewFile(info.adopt.file, `${info.step.title} 的输出`) }, '查看它已有的输出')] : [];
+  ], 'adopt'), h('button', { class: 'link', onclick: () => viewFile(info.adopt.file, `${adoptTitle} 的输出`) }, '查看它已有的输出')] : [];
   const m = openModal({
     title: '继续执行', wide: true,
-    body: [h('p', { class: 'hint' }, `从${stepName}继续，之前完成的步骤及其结果保留；在循环里失败时整个循环从第 1 轮开始。结果续写到这条记录里。`),
+    body: [h('p', { class: 'hint' }, info.loopResume
+      ? `从${stepName}继续，之前完成的轮次和步骤结果均保留（轮次累计不归零）。结果续写到这条记录里。`
+      : `从${stepName}继续，之前完成的步骤及其结果保留；无子步骤记录的旧循环记录会从第 1 轮开始。结果续写到这条记录里。`),
       ...adoptBox,
       h('div', { class: 'section-t' }, '拍板方式'), radios([[true, '无人值守', '自动通过拍板，子 agent 的问题按它的推荐处理，失败直接终止。'], [false, '等我拍板', '遇到拍板、提问和失败时弹窗等你处理。']], 'auto'),
       h('div', { class: 'section-t' }, '完成后'), postBox.box],
