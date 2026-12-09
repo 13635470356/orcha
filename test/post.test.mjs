@@ -380,6 +380,65 @@ check('IP 内网拦截', /内网 IP/.test(J.findSensitive('部署在 10.1.2.3', 
   check('U 没有仓库标为未完成', r.incomplete === true && r.notes.some((n) => /没有 git 仓库/.test(n)), JSON.stringify(r));
 }
 
+// 场景 V（T2.2 + C-4 规则）：done-arbitrated（AI 拍板）无论 quick 还是 team，完成后均执行完整提交、推送和 Jira 回写
+{
+  const { runWorkflow } = await import(SRC + 'runner.js');
+  const arbTool = path.join(root, 'fake-arbiter-tool.mjs');
+  fs.writeFileSync(arbTool, `
+import fs from 'node:fs';
+let inp = '';
+process.stdin.on('data', (c) => (inp += c));
+process.stdin.on('end', () => {
+  if (inp.includes('起草修复说明')) {
+    console.log('【问题原因】\\n页码换算错误（回归）\\n【解决方案】\\n修改 a.txt\\n【影响范围】\\n仅影响列表页\\n【预防措施】\\n增加边界检查\\n【备注】\\n修复页码偏移');
+  } else if (inp.includes('你是独立仲裁者')) {
+    console.log('1. 条目：ACCEPT 风险可控\\nARBITER: APPROVE_WITH_RISKS');
+  } else if (inp.includes('REVIEW_FAIL')) {
+    console.log('【P0/P1 阻断问题】\\n1. P1 列表排序抖动\\nVERDICT: FAIL');
+  } else {
+    fs.writeFileSync('a.txt', 'fixed by arbitrated run\\n');
+    console.log('已完成修改 a.txt');
+  }
+});
+`);
+  for (const wfName of ['quick', 'team']) {
+    const { dir, bare } = setupRepo(`V_${wfName}`, `feature/v-${wfName}`);
+    const issueKey = wfName === 'quick' ? 'WUYE-901' : 'WUYE-902';
+    addIssue(issueKey);
+    const cfgV = {
+      ...cfg(),
+      main: 'devtool',
+      detected: { devtool: { path: process.execPath }, revtool: { path: process.execPath } },
+      custom: {
+        devtool: { name: 'Dev', bins: ['node'], args: [arbTool], promptVia: 'stdin' },
+        revtool: { name: 'Rev', bins: ['node'], args: [arbTool], promptVia: 'stdin' },
+      },
+      overrides: {},
+      defaultTimeoutMin: 2,
+    };
+    const wf = {
+      name: wfName,
+      roles: { main: 'devtool', dev: 'devtool', reviewer: 'revtool' },
+      steps: [
+        { id: 'impl', title: '实现', role: 'dev', mode: 'edit', ask: false, prompt: '{{task}}' },
+        {
+          id: 'loop', title: '审核', type: 'loop', max: 1, until: "has('review', 'VERDICT: PASS')",
+          steps: [{ id: 'review', title: '审核', role: 'reviewer', ask: false, prompt: 'REVIEW_FAIL' }],
+        },
+      ],
+    };
+    const r = await runWorkflow(wf, { task: `${issueKey} 列表分页错误`, cfg: cfgV, cwd: dir, ui: mkUi(), autoApprove: true, post: { commit: true, jira: true } });
+    const run = JSON.parse(fs.readFileSync(path.join(r.runDir, 'run.json'), 'utf8'));
+    const c = run.postResult?.commit?.[0];
+    check(`V(${wfName}) AI拍板状态=done-arbitrated 且完整提交推送`,
+      r.ok && run.status === 'done-arbitrated' && c?.pushed === true && sh(bare, 'rev-parse', `feature/v-${wfName}`) === c?.commit,
+      JSON.stringify({ status: run.status, commit: c }));
+    check(`V(${wfName}) AI拍板回写 Jira 并流转开发联测`,
+      issues[issueKey].status === '开发联测' && issues[issueKey].cause.includes('【问题原因】'),
+      `${issues[issueKey].status} ${JSON.stringify(run.postResult?.jira)}`);
+  }
+}
+
 srv.close();
 console.log(fails ? `\n${fails} 项失败` : '\n全部通过');
 process.exitCode = fails ? 1 : 0;

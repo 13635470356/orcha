@@ -436,7 +436,7 @@ renderInputs();
 const JOBS = new Map();   // jobId → 任务信息（来自 job:update）
 const VIEWS = new Map();  // jobId → RunView
 let SEL = null;           // 当前查看的任务
-const statusText = { queued: '排队中', running: '运行中', waiting: '等你拍板', done: '完成', failed: '失败', stopped: '已停止' };
+const statusText = { queued: '排队中', running: '运行中', waiting: '等你拍板', done: '完成', 'done-arbitrated': '完成（AI拍板）', 'awaiting-approval': '待拍板', failed: '失败', stopped: '已停止' };
 const jobStatusText = (j) => (j.status === 'done' && j.unmet ? '完成（未达标）' : statusText[j.status] || j.status);
 
 // 新建任务表单
@@ -736,7 +736,7 @@ class RunView {
         p.dot.className = 'dot ' + (d.ok ? 'ok' : 'err');
         break;
       }
-      case 'done': this.allRunning('done'); if (d.unmet) this.mainLog('warn', '⚠ 有循环到最大轮数仍未满足结束条件，本次运行标记为"完成（未达标）"'); this.mainLog('ok', '✔ 工作流完成'); this.activate('artifacts'); this.endTabs(); break;
+      case 'done': this.allRunning('done'); if (d.arbitrated) this.mainLog('warn', '⚖ 已由 AI 仲裁放行（决议见 docs/orcha/DECISIONS.md），本次运行标记为"完成（AI拍板）"'); else if (d.unmet) this.mainLog('warn', '⚠ 有循环到最大轮数仍未满足结束条件，本次运行标记为"完成（未达标）"'); this.mainLog('ok', '✔ 工作流完成'); this.activate('artifacts'); this.endTabs(); break;
       case 'error': this.allRunning('failed'); this.mainLog('bad', `✘ ${d.message}`); this.endTabs(); break;
     }
   }
@@ -752,7 +752,7 @@ A.on('run:event', ({ jobId, type, data }) => {
 
 // ───────── 定时任务页 ─────────
 const fmtTime = (iso) => (iso ? new Date(iso).toLocaleString() : '-');
-const schedStatus = { done: '完成', 'done-unmet': '完成（未达标）', failed: '失败', stopped: '已停止', missed: '错过' };
+const schedStatus = { done: '完成', 'done-unmet': '完成（未达标）', 'done-arbitrated': '完成（AI拍板）', 'awaiting-approval': '待拍板', failed: '失败', stopped: '已停止', missed: '错过' };
 async function loadSchedules() {
   const [list, log] = await Promise.all([call('sched:list'), call('sched:log')]);
   const box = $('#sched-list'); box.innerHTML = '';
@@ -1028,6 +1028,7 @@ async function openRun(id) {
     h('div', { class: 'kv' }, h('div', {}, '工作流'), h('div', {}, run.workflow), h('div', {}, '开始'), h('div', {}, run.startedAt ? new Date(run.startedAt).toLocaleString() : '-'),
       h('div', {}, '结束'), h('div', {}, run.endedAt ? new Date(run.endedAt).toLocaleString() : '-'),
       run.stopReason ? h('div', {}, '停止原因') : null, run.stopReason ? h('div', {}, `${stopReasonLabel[run.stopReason] || run.stopReason} (${run.stopReason})`) : null,
+      run.arbiter ? h('div', {}, 'AI 仲裁') : null, run.arbiter ? h('div', {}, `${run.arbiter.verdict}${run.arbiter.tool ? ` · ${run.arbiter.tool}` : ''}${run.arbiter.reason ? `（${run.arbiter.reason}）` : ''}`) : null,
       (run.targetBranch || run.postResult?.branch) ? h('div', {}, '需求分支') : null, (run.targetBranch || run.postResult?.branch) ? h('div', { class: 'mono' }, run.targetBranch || run.postResult?.branch) : null,
       tokSummary ? h('div', {}, 'Token') : null, tokSummary ? h('div', { title: tokTitle(runTok) }, tokSummary) : null,
       run.error ? h('div', {}, '错误') : null, run.error ? h('div', { style: 'color:var(--err)' }, run.error) : null),

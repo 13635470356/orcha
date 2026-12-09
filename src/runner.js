@@ -279,6 +279,7 @@ function saveRun(env) {
     fs.writeFileSync(path.join(env.runDir, 'run.json'), JSON.stringify({
       id: path.basename(env.runDir), workflow: env.wfName, workflowFile: env.wf.__file, task: env.task, inputs: env.inputs,
       dirs: env.dirs, unmet: env.unmet?.length ? env.unmet : undefined,
+      arbiter: env.arbiter || undefined,
       startedAt: env.startedAt, updatedAt: env.updatedAt, endedAt: env.endedAt, status: env.status,
       stopReason: env.stopReason || undefined, error: env.error,
       calls: env.calls, artifacts: env.artifacts, log: env.log,
@@ -811,6 +812,131 @@ async function resolveConflicts(step, lane, conflicts, mergeDir, ctx, env) {
   }
 }
 
+// ───────── T2.2 未达标时 AI 仲裁与红线兜底 ─────────
+export const DEFAULT_REDLINE_KEYWORDS = ['退款', '扣款', '支付', '金额', '余额', '删除数据', '不可逆', '权限', '鉴权', '密钥', 'SPEC 修订', 'SPEC修订', 'SPEC-AMENDMENTS'];
+
+/** 从审查输出里提取【必须修改】/【必须修复】/【P0/P1】条目作为 blockers */
+export function extractBlockers(text) {
+  const s = String(text || '').trim();
+  if (!s) return '';
+  const m = s.match(/【(?:必须修改|必须修复|P0\/P1[^】]*)】([\s\S]*?)(?=\n\s*【|\n\s*VERDICT:|$)/);
+  if (m && m[1].trim()) return m[1].trim().slice(0, 3000);
+  const lines = s.split(/\r?\n/).filter((l) => /\bP[01]\b|必须修改|必须修复/i.test(l));
+  return (lines.length ? lines.join('\n') : s.slice(-1500)).trim();
+}
+
+/** 识别循环内的审查步骤和产出步骤（用于提取 blockers 和确保仲裁工具不是作者） */
+function loopReviewAndAuthor(step, ctx, env) {
+  const sub = step.steps || [];
+  const until = String(step.until || '');
+  let reviewStep = sub.find((s) => until.includes(`'${s.id}'`) || until.includes(`"${s.id}"`))
+    || sub.findLast((s) => s.role === 'reviewer' || /review|critic/i.test(s.id));
+  const reviewOut = reviewStep ? (ctx.steps[reviewStep.id]?.output || '') : '';
+  const authorSteps = sub.filter((s) => (s.type || 'agent') === 'agent' && s !== reviewStep && s.role !== 'reviewer');
+  const authorTools = new Set();
+  for (const s of authorSteps) authorTools.add(resolveTool(s.tool || s.role, env.wf, env.cfg));
+  // 如果循环前一步是 impl（如 quick），也加入 authorTools，确保仲裁方与实现方异构
+  if (ctx.steps.impl) {
+    const implStep = findStep(env.wf.steps, 'impl');
+    if (implStep) authorTools.add(resolveTool(implStep.tool || implStep.role, env.wf, env.cfg));
+  }
+  const authorOut = authorSteps.map((s) => ctx.steps[s.id]?.output).filter(Boolean).join('\n\n')
+    || ctx.steps.impl?.output || '';
+  return { reviewStep, reviewOut, authorTools, authorOut };
+}
+
+/** 解析仲裁工具：roles.arbiter > roles.reviewer > roles.creative，且不能与产出方工具相同 */
+function pickArbiterTool(env, authorTools) {
+  const roles = env.wf?.roles || {};
+  const candidates = [roles.arbiter, roles.reviewer, roles.creative].filter(Boolean);
+  for (const ref of candidates) {
+    const id = ref === '@main' ? env.cfg.main : (roles[ref] ? (roles[ref] === '@main' ? env.cfg.main : roles[ref]) : ref);
+    if (!id || !env.cfg.detected?.[id]) continue;
+    if (!authorTools.has(id)) return id;
+  }
+  return null;
+}
+
+/** 引擎关键词红线兜底：命中红线或存在未决 SPEC 修订时强制升级人工 */
+export function checkRedlines(blockers, reviewText, env) {
+  const extra = [].concat(env.cfg?.arbiter?.redlines || [], env.wf?.arbiter?.redlines || []).filter(Boolean);
+  const keywords = [...new Set([...DEFAULT_REDLINE_KEYWORDS, ...extra])];
+  const hay = `${blockers || ''}\n${reviewText || ''}`;
+  const hit = keywords.filter((kw) => kw && hay.includes(kw));
+  const amendFile = path.join(env.cwd, 'docs', 'orcha', 'SPEC-AMENDMENTS.md');
+  if (fs.existsSync(amendFile)) {
+    const t = fs.readFileSync(amendFile, 'utf8').trim();
+    if (t && !/^(无|暂无|无待确认修订)$/.test(t)) hit.push('SPEC-AMENDMENTS.md 待确认修订');
+  }
+  return [...new Set(hit)];
+}
+
+/** 追加 AI 仲裁决议到 docs/orcha/DECISIONS.md */
+function appendDecisionDoc(env, rec) {
+  const file = path.join(env.cwd, 'docs', 'orcha', 'DECISIONS.md');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const header = fs.existsSync(file) ? '' : '# AI 仲裁决议记录\n\n';
+  const entry = [
+    `## ${rec.at} · ${env.wfName} / ${rec.step}`,
+    `- **结论**：${rec.verdict}（仲裁工具：${rec.tool}，已跑 ${rec.rounds} 轮）`,
+    `- **任务**：${String(env.task || '').split(/\r?\n/)[0].slice(0, 120)}`,
+    rec.blockers ? `\n### 剩余未满足项\n${rec.blockers}` : '',
+    `\n### 仲裁意见与缓解措施\n${rec.output}`,
+    '\n---\n',
+  ].filter(Boolean).join('\n');
+  fs.appendFileSync(file, header + entry);
+  addArtifact(env, { title: 'AI 仲裁决议', file, stepId: '_arbiter' });
+  return file;
+}
+
+/** 无人值守到达循环上限时调用独立 AI 仲裁 */
+async function runArbiter(step, ctx, env, { blockers, reviewOut, authorOut, authorTools, rounds, extraUsed }) {
+  const redlineHits = checkRedlines(blockers, '', env);
+  const arbiterTool = pickArbiterTool(env, authorTools);
+  if (!arbiterTool) {
+    return { verdict: 'ESCALATE', tool: null, reason: '无可用的独立仲裁工具（仲裁方不能与产出方相同）', output: '', redlineHits };
+  }
+  const specFile = path.join(env.cwd, 'docs', 'orcha', 'SPEC.md');
+  const keywords = [...new Set([...DEFAULT_REDLINE_KEYWORDS, ...(env.cfg?.arbiter?.redlines || []), ...(env.wf?.arbiter?.redlines || [])])];
+  const prompt = [
+    `你是独立仲裁者（Arbiter），当前循环步骤「${step.title || step.id}」已达最大轮数（${rounds} 轮）仍未满足结束条件（${step.until}）。请以全新视角审慎拍板，不要修改任何文件。`,
+    `【红线清单】凡涉及以下任一项的未决问题，严禁放行，必须判 ESCALATE 升级给人：${keywords.join('、')}。`,
+    `【裁决规则】`,
+    `- 对每条剩余阻断项逐条给出：ACCEPT（可接受风险并写明缓解措施）、FIX（必须再修一轮，仅限局部可闭环问题；注意额外修一轮最多只能用一次${extraUsed ? '，且本次已用过，不可再选 ONE_MORE_ROUND' : ''}）或 ESCALATE（触及红线或无法把握，升级给人）；`,
+    `- 最后一行必须独占一行输出以下三种之一：`,
+    `  ARBITER: APPROVE_WITH_RISKS`,
+    `  ARBITER: ONE_MORE_ROUND`,
+    `  ARBITER: ESCALATE`,
+    '',
+    `## 需求\n${env.task}`,
+    fs.existsSync(specFile) ? `\n## 需求规格路径\ndocs/orcha/SPEC.md` : '',
+    `\n## 剩余阻断项（blockers）\n${blockers || '（见下方最后一份审查）'}`,
+    `\n## 最后一份审查输出\n${reviewOut.slice(-6000) || '（无）'}`,
+    `\n## 产出方交付说明 / 处理表\n${authorOut.slice(-6000) || '（无）'}`,
+  ].filter(Boolean).join('\n');
+
+  const out = await callTool(arbiterTool, prompt, env, {
+    stepId: `${step.id}-arbiter`, title: `AI 仲裁（${step.title || step.id}）`,
+    role: 'arbiter', mode: 'read', ask: false, sessionGroup: null, isRedo: false, internal: true, iter: rounds, iterTag: iterTag(ctx),
+  });
+  const m = out.match(/ARBITER:\s*(APPROVE_WITH_RISKS|ONE_MORE_ROUND|ESCALATE)\b/i);
+  let verdict = m ? m[1].toUpperCase() : 'ESCALATE';
+  let reason = '';
+  // 引擎红线关键词兜底：命中红线一律升级给人，绝不放行
+  if (redlineHits.length && verdict !== 'ESCALATE') {
+    verdict = 'ESCALATE';
+    reason = `触发红线兜底（${redlineHits.join('、')}），升级人工拍板`;
+  } else if (verdict === 'ONE_MORE_ROUND' && extraUsed) {
+    verdict = 'ESCALATE';
+    reason = 'AI 仲裁已用过一次额外修复轮仍未收敛，升级人工拍板';
+  } else if (!m) {
+    reason = '仲裁输出缺少明确的 ARBITER 结论，默认升级人工拍板';
+  } else if (verdict === 'ESCALATE') {
+    reason = 'AI 仲裁判定需人工拍板';
+  }
+  return { verdict, tool: arbiterTool, reason, output: out, redlineHits };
+}
+
 // ───────── 步骤执行 ─────────
 async function runSteps(steps, ctx, env, depth = 0, start = 0, loopOpts = null) {
   let i = start;
@@ -999,15 +1125,49 @@ async function runOne(step, ctx, env, depth, inLane = false, siblings = null) {
         saveRun(env);
         if (step.until && evalExpr(step.until, ctx, env.cwd)) { ui.event('info', { level: 'ok', text: `满足结束条件（${step.until}）` }); break; }
         if (k >= max) {
-          const a = unattended(env) ? 'a' : await ui.choose({
-            question: `已到最大轮数 ${max}，仍未满足（${step.until}）`,
-            options: [{ key: 'c', label: '再来一轮' }, { key: 'a', label: '接受现状继续' }, { key: 'n', label: '终止' }], stepId: step.id,
-          });
-          if (a === 'n') throw new Error('已被你终止');
-          if (a === 'a') {
+          const { reviewOut, authorOut, authorTools } = loopReviewAndAuthor(step, ctx, env);
+          const blockers = extractBlockers(reviewOut);
+          if (!unattended(env)) {
+            const blockerHint = blockers ? `\n\n剩余未满足项：\n${blockers.slice(0, 800)}` : '';
+            const a = await ui.choose({
+              question: `已到最大轮数 ${max}，仍未满足（${step.until}）${blockerHint}`,
+              options: [{ key: 'c', label: '再来一轮' }, { key: 'a', label: '接受现状继续' }, { key: 'n', label: '终止' }], stepId: step.id,
+            });
+            if (a === 'n') throw new Error('已被你终止');
+            if (a === 'a') {
+              env.unmet.push({ step: step.id, until: step.until, rounds: k, ...(blockers ? { blockers } : {}) });
+              ui.event('info', { level: 'warn', text: `${step.title || step.id}：${max} 轮后仍未满足（${step.until}），按现状继续，本次运行会标记为"未达标"` });
+              break;
+            }
+          } else if (env.dryRun) {
             env.unmet.push({ step: step.id, until: step.until, rounds: k });
-            ui.event('info', { level: 'warn', text: `${step.title || step.id}：${max} 轮后仍未满足（${step.until}），按现状继续，本次运行会标记为"未达标"` });
             break;
+          } else {
+            // T2.2 无人值守到达上限：由独立 AI 仲裁（红线兜底一律升级人工）
+            const extraUsed = !!ctx.loopState?.[loopKey]?.arbiterExtraUsed;
+            const arb = await runArbiter(step, ctx, env, { blockers, reviewOut, authorOut, authorTools, rounds: k, extraUsed });
+            const at = new Date().toISOString();
+            env.arbiter = { step: step.id, tool: arb.tool, verdict: arb.verdict, rounds: k, blockers, reason: arb.reason || undefined, redlineHits: arb.redlineHits?.length ? arb.redlineHits : undefined, output: arb.output, at };
+            env.log.push({ step: step.id, arbiter: arb.verdict, tool: arb.tool, reason: arb.reason || undefined, at });
+            saveRun(env);
+            if (arb.verdict === 'APPROVE_WITH_RISKS') {
+              appendDecisionDoc(env, env.arbiter);
+              env.unmet.push({ step: step.id, until: step.until, rounds: k, blockers, arbitrated: true });
+              ui.event('info', { level: 'warn', text: `AI 仲裁（${arb.tool}）接受风险并放行，决议已写入 docs/orcha/DECISIONS.md` });
+              break;
+            }
+            if (arb.verdict === 'ONE_MORE_ROUND') {
+              ctx.loopState[loopKey] = { ...(ctx.loopState[loopKey] || {}), iter: k, stepId: '__after_steps__', arbiterExtraUsed: true };
+              const fixLines = arb.output.split(/\r?\n/).filter((l) => /\bFIX\b/i.test(l)).join('\n');
+              ctx.feedback = [ctx.feedback, fixLines ? `【AI 仲裁要求再修项】\n${fixLines}` : `【AI 仲裁意见】\n${arb.output.slice(0, 2000)}`].filter(Boolean).join('\n\n');
+              saveRun(env);
+              ui.event('info', { level: 'warn', text: `AI 仲裁（${arb.tool}）要求只针对 FIX 项再修 1 轮（最多一次）` });
+              continue;
+            }
+            // ESCALATE：调用 ui.defer 并以 awaiting-approval 结束本次运行（D-10），不占并发名额，等你处理后续跑
+            const deferReason = arb.reason || 'AI 仲裁升级人工拍板';
+            await ui.defer?.({ stepId: step.id, title: step.title || step.id, reason: deferReason, blockers, arbiterOutput: arb.output });
+            throw Object.assign(new Error(`需要人工拍板：${deferReason}`), { awaitingApproval: true });
           }
         }
       }
@@ -1075,7 +1235,7 @@ export function planResume(runDir, wf) {
   // 状态停在"运行中"但进程已不在或心跳超过 5 分钟，也允许继续
   const hbAge = Date.now() - Date.parse(run.updatedAt || run.startedAt || 0);
   const stale = run.status === 'running' && (!pidAlive(run.pid) || hbAge > 5 * 60 * 1000);
-  if (!['failed', 'stopped'].includes(run.status) && !stale) throw new Error(`这条记录的状态是"${run.status}"，只有失败、已停止或已中断的运行可以继续执行`);
+  if (!['failed', 'stopped', 'awaiting-approval'].includes(run.status) && !stale) throw new Error(`这条记录的状态是"${run.status}"，只有失败、已停止、待拍板或已中断的运行可以继续执行`);
   if (run.next == null && !run.calls?.length) throw new Error('这次运行还没开始执行步骤就结束了，请用这个需求重新运行');
   const index = run.next != null ? wf.steps.findIndex((s) => s.id === run.next) : legacyNext(run, wf);
   if (index < 0 || index >= wf.steps.length) throw new Error(`工作流里找不到步骤 ${run.next}，工作流可能已被修改，无法继续`);
@@ -1278,10 +1438,13 @@ export async function runWorkflow(wf, { task, inputs, cfg, cwd, ui, dryRun = fal
       }
     }
     await runSteps(wf.steps, ctx, env, 0, start);
-    env.status = env.unmet.length ? 'done-unmet' : 'done';
+    const hardUnmet = env.unmet.filter((u) => !u.arbitrated);
+    const hasArbitrated = env.unmet.some((u) => u.arbitrated) || env.arbiter?.verdict === 'APPROVE_WITH_RISKS';
+    env.status = hardUnmet.length ? 'done-unmet' : hasArbitrated ? 'done-arbitrated' : 'done';
     const bpEnd = resolveBranchPlan(env);
     if (!dryRun) {
-      if (env.status === 'done' && (bpEnd.enabled || env.post.commit || env.post.jira)) {
+      // C-4 拍板规则：AI 拍板（done-arbitrated）无论 quick 还是 team，只要完成都与 done 一样执行完整提交/推送/回写 Jira
+      if ((env.status === 'done' || env.status === 'done-arbitrated') && (bpEnd.enabled || env.post.commit || env.post.jira)) {
         await runPost(env);
       } else if (env.status === 'done-unmet') {
         if (shouldCommitOnUnmet(env)) {
@@ -1296,9 +1459,15 @@ export async function runWorkflow(wf, { task, inputs, cfg, cwd, ui, dryRun = fal
         }
       }
     }
-    ui.event('done',{ runDir, unmet: env.unmet.length > 0 });
-    return { ok: true, runDir, unmet: env.unmet.length > 0 };
+    ui.event('done', { runDir, status: env.status, unmet: hardUnmet.length > 0, arbitrated: env.status === 'done-arbitrated' });
+    return { ok: true, status: env.status, runDir, unmet: hardUnmet.length > 0, arbitrated: env.status === 'done-arbitrated' };
   } catch (e) {
+    if (e?.awaitingApproval) {
+      env.status = 'awaiting-approval';
+      env.error = e.message;
+      ui.event('info', { level: 'warn', text: `⏸ ${e.message}（本次运行已暂停释放并发名额，处理后可从记录页“继续执行”）` });
+      return { ok: false, status: 'awaiting-approval', awaitingApproval: true, runDir, error: e.message };
+    }
     if (env.signal?.aborted) {
       env.status = 'stopped';
       const rsn = typeof env.signal.reason === 'string' && env.signal.reason ? env.signal.reason : 'user-stop';
@@ -1310,7 +1479,7 @@ export async function runWorkflow(wf, { task, inputs, cfg, cwd, ui, dryRun = fal
     }
     env.error = e.message;
     ui.event('error', { message: e.message, runDir });
-    return { ok: false, runDir, error: e.message, stopReason: env.stopReason || null };
+    return { ok: false, status: env.status, runDir, error: e.message, stopReason: env.stopReason || null };
   } finally {
     activeEnvs.delete(env);
     // 本次运行带来的全部代码改动（与运行前的工作区快照对比，不含你运行前已有的改动）

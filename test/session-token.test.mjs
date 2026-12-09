@@ -169,8 +169,21 @@ process.stdin.on('end', () => {
     const cumIn = resumeId ? 2500 : 1000;
     const cumCache = resumeId ? 1400 : 400;
     const cumOut = resumeId ? 30 : 10;
+    let text = isFix2 ? 'VERDICT: PASS' : (seq === 3 ? 'VERDICT: FAIL\\n有1个问题' : 'VERDICT: PASS');
+    if (stdin.includes('你是独立仲裁者')) {
+      const v = process.env.ARBITER_VERDICT || 'APPROVE_WITH_RISKS';
+      text = v === 'ONE_MORE_ROUND'
+        ? '1. 条目A：FIX 修复空指针\\nARBITER: ONE_MORE_ROUND'
+        : v === 'ESCALATE'
+          ? '1. 条目A：ESCALATE 需人工确认\\nARBITER: ESCALATE'
+          : '1. 条目A：ACCEPT 缓解措施：已有降级兜底\\nARBITER: APPROVE_WITH_RISKS';
+    } else if (stdin.includes('T22_ALWAYS_FAIL_REDLINE')) {
+      text = '【P0/P1 阻断问题】\\n1. P0 退款金额计算边界缺失\\nVERDICT: FAIL';
+    } else if (stdin.includes('T22_ALWAYS_FAIL')) {
+      text = '【P0/P1 阻断问题】\\n1. P1 列表排序在并发场景略有抖动\\nVERDICT: FAIL';
+    }
     console.log(JSON.stringify({ type: 'thread.started', thread_id: sid }));
-    console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: isFix2 ? 'VERDICT: PASS' : (seq === 3 ? 'VERDICT: FAIL\\n有1个问题' : 'VERDICT: PASS') } }));
+    console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text } }));
     console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: cumIn, cached_input_tokens: cumCache, cache_write_input_tokens: 0, output_tokens: cumOut } }));
     return;
   }
@@ -554,6 +567,56 @@ const mkCfg = () => ({
   check('T2.1 续跑从第 2 轮 critic 开始、不重跑 plan、轮次累计且完成后清理 loopState',
     r2.ok && planCalls.length === 2 && criticCalls.length === 3 && criticCalls[2].iter === 2 && !run2.ctx?.loopState,
     JSON.stringify({ ok: r2.ok, planIters: planCalls.map((c) => c.iter), criticIters: criticCalls.map((c) => ({ iter: c.iter, ok: c.ok })), loopState: run2.ctx?.loopState }));
+}
+
+// ── 12. T2.2 未达标时 AI 仲裁三种结论 + 红线兜底 + awaiting-approval ──
+{
+  const makeWf = (reviewPrompt) => ({
+    name: 't22-quick',
+    roles: { dev: 'cl', reviewer: 'cx' },
+    steps: [
+      { id: 'impl', title: '实现', role: 'dev', ask: false, prompt: 'impl code' },
+      {
+        id: 'loop', title: '审核循环', type: 'loop', max: 1, until: "has('review', 'VERDICT: PASS')",
+        steps: [
+          { id: 'fix', title: '修复', role: 'dev', when: "has('review', 'VERDICT: FAIL')", ask: false, prompt: 'fix {{feedback}}' },
+          { id: 'review', title: '审核', role: 'reviewer', ask: false, prompt: reviewPrompt },
+        ],
+      },
+    ],
+  });
+
+  // 12a. APPROVE_WITH_RISKS -> done-arbitrated + DECISIONS.md
+  const pA = path.join(tmp, 'p-t22-a'); fs.mkdirSync(pA);
+  const cfgA = mkCfg(); cfgA.custom.cx.env = { TEST_LOG: logFile, TEST_MODE: 'codex', ARBITER_VERDICT: 'APPROVE_WITH_RISKS' };
+  const rA = await runWorkflow(makeWf('T22_ALWAYS_FAIL'), { task: 't22a', cfg: cfgA, cwd: pA, ui: { event() {} }, autoApprove: true });
+  const runA = JSON.parse(fs.readFileSync(path.join(rA.runDir, 'run.json'), 'utf8'));
+  const decFile = path.join(pA, 'docs', 'orcha', 'DECISIONS.md');
+  check('T2.2a APPROVE_WITH_RISKS 写入 DECISIONS.md 且状态为 done-arbitrated',
+    rA.ok && rA.status === 'done-arbitrated' && runA.status === 'done-arbitrated' && runA.arbiter?.tool === 'cx' && fs.existsSync(decFile) && fs.readFileSync(decFile, 'utf8').includes('APPROVE_WITH_RISKS'),
+    JSON.stringify({ status: runA.status, arbiter: runA.arbiter?.verdict, decExists: fs.existsSync(decFile) }));
+
+  // 12b. ONE_MORE_ROUND -> 最多只允许额外 1 轮，仍未满足升级为 awaiting-approval
+  const pB = path.join(tmp, 'p-t22-b'); fs.mkdirSync(pB);
+  const cfgB = mkCfg(); cfgB.custom.cx.env = { TEST_LOG: logFile, TEST_MODE: 'codex', ARBITER_VERDICT: 'ONE_MORE_ROUND' };
+  let deferB = 0;
+  const rB = await runWorkflow(makeWf('T22_ALWAYS_FAIL'), { task: 't22b', cfg: cfgB, cwd: pB, ui: { event() {}, async defer() { deferB++; } }, autoApprove: true });
+  const runB = JSON.parse(fs.readFileSync(path.join(rB.runDir, 'run.json'), 'utf8'));
+  const revCountB = runB.calls.filter((c) => c.stepId === 'review').length;
+  check('T2.2b ONE_MORE_ROUND 仅再修一轮，仍未达标则升级 awaiting-approval',
+    !rB.ok && rB.status === 'awaiting-approval' && runB.status === 'awaiting-approval' && revCountB === 2 && deferB === 1,
+    JSON.stringify({ status: runB.status, revCountB, deferB }));
+
+  // 12c. 红线兜底（退款/金额）：即使模型判 APPROVE_WITH_RISKS，引擎仍强制 ESCALATE -> awaiting-approval 且可 planResume
+  const pC = path.join(tmp, 'p-t22-c'); fs.mkdirSync(pC);
+  const cfgC = mkCfg(); cfgC.custom.cx.env = { TEST_LOG: logFile, TEST_MODE: 'codex', ARBITER_VERDICT: 'APPROVE_WITH_RISKS' };
+  let deferC = null;
+  const rC = await runWorkflow(makeWf('T22_ALWAYS_FAIL_REDLINE'), { task: 't22c', cfg: cfgC, cwd: pC, ui: { event() {}, async defer(p) { deferC = p; } }, autoApprove: true });
+  const runC = JSON.parse(fs.readFileSync(path.join(rC.runDir, 'run.json'), 'utf8'));
+  const resumeC = planResume(rC.runDir, makeWf('T22_ALWAYS_FAIL_REDLINE'));
+  check('T2.2c 红线关键词强制兜底 ESCALATE 并支持 awaiting-approval 续跑',
+    !rC.ok && runC.status === 'awaiting-approval' && runC.arbiter?.verdict === 'ESCALATE' && runC.arbiter?.redlineHits?.includes('退款') && Boolean(deferC) && resumeC.step.id === 'loop',
+    JSON.stringify({ status: runC.status, arbiter: runC.arbiter, resumeStep: resumeC.step.id }));
 }
 
 fs.rmSync(tmp, { recursive: true, force: true });

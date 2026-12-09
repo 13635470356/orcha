@@ -223,10 +223,11 @@ export async function main(argv) {
               else if (type === 'tool-done') console.log(`${stamp()} ${tag} ${d.tool} ${d.ok ? '完成' : '失败'} ${(d.ms / 1000).toFixed(0)}s`);
               else if (type === 'artifact') console.log(`${stamp()} ${tag} 📄 ${d.title}：${d.file}`);
               else if (type === 'error') console.log(`${stamp()} ${tag} ${c.red('✘ ' + d.message)}`);
-              else if (type === 'done') console.log(`${stamp()} ${tag} ${d.unmet ? c.yellow('⚠ 完成（未达标）') : c.green('✔ 完成')} ${d.runDir}`);
+              else if (type === 'done') console.log(`${stamp()} ${tag} ${d.arbitrated ? c.yellow('⚖ 完成（AI拍板）') : d.unmet ? c.yellow('⚠ 完成（未达标）') : c.green('✔ 完成')} ${d.runDir}`);
             },
             approve: async () => ({ decision: 'y' }), answer: async () => 'auto', confirm: async () => false,
             choose: async ({ options }) => options[0].key, pickFile: async () => null, interactive: async () => 0,
+            defer: async ({ title, reason }) => console.log(`${stamp()} ${tag} ${c.yellow(`⏸ 需要人工拍板（${title}）：${reason || ''}`)}`),
           };
         },
         onChange: (j) => { if (j.status === 'queued' && j.queuedReason) console.log(`${stamp()} [${j.project}#${j.id}] 排队：${j.queuedReason}`); },

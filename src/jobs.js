@@ -47,7 +47,7 @@ export class JobManager {
     this.jobs.set(job.id, job);
     this.order.push(job.id);
     // 只保留最近 50 个已结束的任务
-    const ended = this.order.filter((id) => ['done', 'failed', 'stopped'].includes(this.jobs.get(id).status));
+    const ended = this.order.filter((id) => ['done', 'done-arbitrated', 'awaiting-approval', 'failed', 'stopped'].includes(this.jobs.get(id).status));
     for (const id of ended.slice(0, Math.max(0, ended.length - 50))) { this.jobs.delete(id); this.order = this.order.filter((x) => x !== id); }
     this.pump();
     return this.view(job);
@@ -79,12 +79,17 @@ export class JobManager {
   }
 
   finish(j, r) {
-    j.status = r.ok ? 'done' : j.controller?.signal.aborted ? 'stopped' : 'failed';
+    j.status = r.status === 'awaiting-approval' ? 'awaiting-approval'
+      : r.status === 'done-arbitrated' ? 'done-arbitrated'
+        : r.ok ? 'done'
+          : j.controller?.signal.aborted ? 'stopped' : 'failed';
     j.unmet = !!r.unmet;   // 完成了，但有循环到上限仍未满足结束条件
+    j.arbitrated = !!r.arbitrated || j.status === 'done-arbitrated';
     j.error = r.error || null;
     j.runDir = r.runDir || j.runDir;
     j.endedAt = new Date().toISOString();
-    if (j.scheduleId) recordResult(j.scheduleId, { status: j.unmet ? 'done-unmet' : j.status, runDir: j.runDir, error: j.error, at: j.startedAt, jobId: j.id });
+    const recStatus = j.status === 'done' && j.unmet ? 'done-unmet' : j.status;
+    if (j.scheduleId) recordResult(j.scheduleId, { status: recStatus, runDir: j.runDir, error: j.error, at: j.startedAt, jobId: j.id });
     this.onChange(this.view(j));
     this.pump();
   }

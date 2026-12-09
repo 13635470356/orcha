@@ -59,6 +59,10 @@ export function createApi({ send, platform = {}, scheduler = true, owner = 'desk
       answer: (p) => request('answer', p),
       confirm: (p) => request('confirm', p),
       choose: (p) => request('choose', p),
+      defer: async (p) => {
+        send('run:event', { jobId: job.id, type: 'info', data: { level: 'warn', text: `⏸ ${p?.title || p?.stepId || ''} 需要人工拍板：${p?.reason || ''}` }, at: Date.now() });
+        platform.attention?.('approve', { ...p, project: path.basename(job.cwd) });
+      },
       async pickFile(p) { return platform.pickFile ? platform.pickFile(p) : request('pickFile', p); },
       // 前台子 agent：在新控制台窗口里运行真实 CLI；窗口关闭或你点"我已完成"都会继续
       async interactive({ tool, name, exe, args, cwd, promptFile, signal }) {
@@ -83,7 +87,7 @@ export function createApi({ send, platform = {}, scheduler = true, owner = 'desk
     makeUi,
     onChange: (job) => {
       send('job:update', job);
-      if (['done', 'failed'].includes(job.status)) platform.notifyDone?.(job);
+      if (['done', 'done-arbitrated', 'awaiting-approval', 'failed'].includes(job.status)) platform.notifyDone?.(job);
     },
   });
 

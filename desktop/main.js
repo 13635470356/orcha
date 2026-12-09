@@ -59,7 +59,11 @@ const api = createApi({
     },
     notifyDone(job) {
       if (win && win.isVisible() && win.isFocused()) return;
-      notify(`[${job.project}] ${job.scheduleName ? `定时任务"${job.scheduleName}"` : '任务'}${job.status === 'done' ? (job.unmet ? '已完成（未达标）' : '已完成') : `失败：${job.error || ''}`}`);
+      const st = job.status === 'done' ? (job.unmet ? '已完成（未达标）' : '已完成')
+        : job.status === 'done-arbitrated' ? '已完成（AI拍板）'
+          : job.status === 'awaiting-approval' ? '需要人工拍板（已暂停等待）'
+            : `失败：${job.error || ''}`;
+      notify(`[${job.project}] ${job.scheduleName ? `定时任务"${job.scheduleName}"` : '任务'}${st}`);
     },
     setOpenAtLogin(on) { app.setLoginItemSettings({ openAtLogin: on, args: ['--hidden'] }); },
     openPath: (p) => shell.openPath(p),

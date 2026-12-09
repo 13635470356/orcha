@@ -65,7 +65,9 @@ export function createCliUi() {
           break;
         }
         case 'artifact': console.log(c.green(`${pad()}📄 产出物「${d.title}」：${path.relative(process.cwd(), d.file)}`)); break;
-        case 'done': if (d.unmet) console.log(c.yellow('\n⚠ 有循环到最大轮数仍未满足结束条件，本次运行标记为"完成（未达标）"'));
+        case 'done':
+          if (d.arbitrated) console.log(c.yellow('\n⚖ 已由 AI 仲裁放行（决议见 docs/orcha/DECISIONS.md），本次运行标记为"完成（AI拍板）"'));
+          else if (d.unmet) console.log(c.yellow('\n⚠ 有循环到最大轮数仍未满足结束条件，本次运行标记为"完成（未达标）"'));
           console.log(c.green(c.bold(`\n✔ 工作流完成。全部提示词/输出在 ${path.relative(process.cwd(), d.runDir)}，用 orcha stats 查看工具表现`))); break;
         case 'error': console.error(c.red(`\n✘ ${d.message}`)); break;
       }
@@ -102,6 +104,9 @@ export function createCliUi() {
     async confirm({ question }) { return (await pick(c.yellow(`${question} [y/n] > `), ['y', 'n'])) === 'y'; },
     async choose({ question, options }) {
       return pick(c.yellow(`${question}。${options.map((o) => `[${o.key}]${o.label}`).join(' / ')} > `), options.map((o) => o.key));
+    },
+    async defer({ title, reason }) {
+      console.log(c.yellow(`\n⏸ 步骤「${title}」需要人工拍板（${reason || '升级人工处理'}），运行将结束并标记为 awaiting-approval，处理后可续跑。`));
     },
     async pickFile() { return ask('文件路径：'); },
     async interactive({ exe, args, cwd }) {
