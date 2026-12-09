@@ -96,6 +96,12 @@ export function evalExpr(expr, ctx, cwd) {
     has: (id, text) => (ctx.steps[id]?.output ?? '').includes(text),
     ran: (id) => id in ctx.steps,
     changed: (prefix = '') => gitChanged(cwd).some((f) => f.replaceAll('\\', '/').startsWith(prefix)),
+    fileExists: (p) => fs.existsSync(path.resolve(cwd, p)),
+    fileHas: (p, text) => {
+      const abs = path.resolve(cwd, p);
+      if (!fs.existsSync(abs)) return false;
+      try { return fs.readFileSync(abs, 'utf8').includes(text); } catch { return false; }
+    },
   };
   // eslint-disable-next-line no-new-func
   return !!new Function('h', `with (h) { return (${expr}); }`)(helpers);
@@ -506,7 +512,7 @@ function withLock(env, fn) { const r = env.askQ.p.then(fn); env.askQ.p = r.catch
 function postRules(env, info) {
   const { commit, jira } = env.post || {};
   const bp = resolveBranchPlan(env);
-  if (env.dryRun || info.mode !== 'edit' || info.stepId === '_post' || !(commit || jira || bp.enabled)) return '';
+  if (env.dryRun || info.mode !== 'edit' || info.docsOnly || info.stepId === '_post' || !(commit || jira || bp.enabled)) return '';
   const actions = [bp.enabled && '管理需求分支', commit && '提交并推送本次改动', jira && '回写 Jira 并流转状态'].filter(Boolean).join('、');
   const lines = ['', '', '---', `【完成后的收尾】工作流由 orcha 统一${actions}：`];
   if (bp.enabled) lines.push(`- 不要自己切换或新建 git 分支（orcha 会统一管理需求分支${bp.branch ? `：${bp.branch}` : ''}）；`);
@@ -1064,10 +1070,11 @@ function findStep(steps, id) {
   return null;
 }
 
-/** 判断步骤本身（或并行子步骤）是否会修改代码 */
+/** 判断步骤本身（或并行子步骤）是否会修改代码（docsOnly: true 的文档修订步骤不触发需求分支准备） */
 function stepEditsCode(step) {
+  if (step.docsOnly) return false;
   if (step.mode === 'edit') return true;
-  return step.type === 'parallel' && Array.isArray(step.steps) && step.steps.some((s) => s.mode === 'edit');
+  return step.type === 'parallel' && Array.isArray(step.steps) && step.steps.some((s) => s.mode === 'edit' && !s.docsOnly);
 }
 
 /** 首次进入改代码步骤前：锁定需求分支名，并为非惰性仓库提前切分支，避免中途中断污染主干 */
@@ -1105,7 +1112,7 @@ async function runOne(step, ctx, env, depth, inLane = false, siblings = null) {
   }
   const warn = (t) => ui.event('info', { level: 'warn', text: t });
   const isRedo = ctx.redoTo === step.id;
-  const info = { stepId: step.id, title: step.title || step.id, role: step.role, mode: step.mode || 'read', model: step.model || null, expectModel: step.expectModel || null, reviewedBy: step.reviewedBy || null, timeoutMin: step.timeoutMin, ask: step.ask, maxAsks: step.maxAsks, extraArgs: step.args, expect: step.expect,
+  const info = { stepId: step.id, title: step.title || step.id, role: step.role, mode: step.mode || 'read', docsOnly: !!step.docsOnly, model: step.model || null, expectModel: step.expectModel || null, reviewedBy: step.reviewedBy || null, timeoutMin: step.timeoutMin, ask: step.ask, maxAsks: step.maxAsks, extraArgs: step.args, expect: step.expect,
     sessionGroup: step.session || null, isRedo, redoFeedback: isRedo ? ctx.feedback : '',
     iter: ctx.iter, iterTag: iterTag(ctx), dirs: uniqDirs([...env.dirs, ...resolveDirs(step.dirs, env.rootCwd, ctx)]) };
 
@@ -1133,27 +1140,46 @@ async function runOne(step, ctx, env, depth, inLane = false, siblings = null) {
     ctx.steps[step.id] = { output: out, outputs: { interactive: out } };
     artifactFromOutput(env, step, out);
   } else if (type === 'approve') {
-    // review 可以是一个步骤，也可以是多个（合在一起给你看，只能整体通过或退回，不能直接编辑）
-    const reviews = [].concat(step.review);
-    const multi = reviews.length > 1;
-    const one = reviews[0];
-    const file = path.join(env.runDir, `${multi ? step.id : one}.md`);
-    const content = multi
-      ? reviews.map((id) => `# 〔${findStep(env.wf.steps, id)?.title || id}〕\n\n${ctx.steps[id]?.output ?? '(本次没有产出)'}`).join('\n\n---\n\n')
-      : ctx.steps[one]?.output ?? '';
+    // T3.0: 支持 files（以磁盘文件为准展示拍板内容），也可与 review 步骤输出合并展示
+    const files = step.files ? [].concat(step.files).map((f) => render(String(f), ctx)) : [];
+    const reviews = step.review ? [].concat(step.review) : [];
+    const hasFiles = files.length > 0;
+    const multi = hasFiles ? (files.length + reviews.length > 1) : reviews.length > 1;
+    const one = reviews[0] || '';
+    const file = path.join(env.runDir, `${multi || hasFiles ? step.id : one}.md`);
+    let content;
+    if (hasFiles) {
+      const sections = [];
+      for (const rel of files) {
+        const abs = path.resolve(env.cwd, rel);
+        if (fs.existsSync(abs)) {
+          const text = fs.readFileSync(abs, 'utf8').trim();
+          if (text) sections.push(`# 〔${rel}〕\n\n${text}`);
+        }
+      }
+      for (const id of reviews) {
+        if (ctx.steps[id]?.output?.trim()) sections.push(`# 〔${findStep(env.wf.steps, id)?.title || id}〕\n\n${ctx.steps[id].output}`);
+      }
+      content = sections.join('\n\n---\n\n');
+    } else {
+      content = multi
+        ? reviews.map((id) => `# 〔${findStep(env.wf.steps, id)?.title || id}〕\n\n${ctx.steps[id]?.output ?? '(本次没有产出)'}`).join('\n\n---\n\n')
+        : ctx.steps[one]?.output ?? '';
+    }
     fs.writeFileSync(file, content);
     // 退回点：redo 列表（可多选一）；没写时退回到被审步骤
-    const redo = step.redo || (multi ? [] : [{ to: one, label: '重做' }]);
+    const redo = step.redo || (multi || hasFiles ? [] : [{ to: one, label: '重做' }]);
     const bp = !env.branchPrepared ? resolveBranchPlan(env) : null;
     const suggestedBranch = bp?.enabled ? bp.branch : '';
+    const editable = !multi && !hasFiles;
     const res = unattended(env) ? { decision: 'y' }
       : await ui.approve({
-        stepId: step.id, title: step.title || step.id, review: one, content, file, editable: !multi,
+        stepId: step.id, title: step.title || step.id, review: one, content, file, editable,
         redo: redo.map(({ to, label }) => ({ to, label })),
         ...(suggestedBranch ? { branch: suggestedBranch } : {}),
       });
     if (res.decision === 'n') { done('failed'); throw new Error('已被你终止'); }
-    if (res.decision === 'e' && !multi) {
+    if (res.decision === 'e' && editable) {
       const edited = res.content ?? fs.readFileSync(file, 'utf8');
       fs.writeFileSync(file, edited);
       (ctx.steps[one] ||= { outputs: {} }).output = edited;

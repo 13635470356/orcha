@@ -673,6 +673,32 @@ const mkCfg = () => ({
     JSON.stringify({ calls: run25.calls.length, out1 }));
 }
 
+// ── 15. T3.0 approve.files、docsOnly 不切分支、fileHas 条件判定 ──
+{
+  const proj = path.join(tmp, 'p-t30'); fs.mkdirSync(proj);
+  fs.mkdirSync(path.join(proj, 'docs', 'orcha'), { recursive: true });
+  fs.writeFileSync(path.join(proj, 'docs', 'orcha', 'PLAN.md'), '# 实施方案\n无前端改动\n最新就地修订内容_V2');
+  let approvedContent = '', approvedBranch = '';
+  const wf = {
+    name: 't30-test',
+    branch: { auto: true, prefix: 'feature/' },
+    steps: [
+      { id: 'revise-doc', title: '修订文档', role: 'cl', mode: 'edit', docsOnly: true, ask: false, prompt: 'revise doc' },
+      { id: 'fe', title: '前端', role: 'cl', when: "!fileHas('docs/orcha/PLAN.md', '无前端改动')", ask: false, prompt: 'fe' },
+      { id: 'gate', title: '拍板', type: 'approve', files: ['docs/orcha/PLAN.md'], review: ['revise-doc'] },
+    ],
+  };
+  const ui30 = {
+    event() {},
+    async approve(p) { approvedContent = p.content; approvedBranch = p.branch || ''; return { decision: 'y' }; },
+  };
+  const r30 = await runWorkflow(wf, { task: 't30 test', cfg: mkCfg(), cwd: proj, ui: ui30, autoApprove: false });
+  const run30 = JSON.parse(fs.readFileSync(path.join(r30.runDir, 'run.json'), 'utf8'));
+  check('T3.0 approve.files 展示磁盘文件内容', approvedContent.includes('最新就地修订内容_V2') && approvedContent.includes('〔docs/orcha/PLAN.md〕'), approvedContent.slice(0, 120));
+  check('T3.0 docsOnly 步骤不触发分支准备，分支仍在 gate-plan 确认', Boolean(approvedBranch) && !run30.branchPrepared, JSON.stringify({ approvedBranch, branchPrepared: run30.branchPrepared }));
+  check('T3.0 fileHas 正确跳过前端步骤', run30.log.some((l) => l.step === 'fe' && l.skipped === true) && !run30.calls.some((c) => c.stepId === 'fe'));
+}
+
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(fails ? `\n${fails} 项失败` : '\n全部通过');
 process.exitCode = fails ? 1 : 0;
