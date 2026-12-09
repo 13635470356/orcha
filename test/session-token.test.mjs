@@ -699,6 +699,21 @@ const mkCfg = () => ({
   check('T3.0 fileHas 正确跳过前端步骤', run30.log.some((l) => l.step === 'fe' && l.skipped === true) && !run30.calls.some((c) => c.stepId === 'fe'));
 }
 
+// ── 16. T3.1 team.json 去掉 planner 会话续接、落盘 PLAN-GEMINI.md、不再全文内联 ──
+{
+  const teamWf = JSON.parse(fs.readFileSync(new URL('../workflows/team.json', import.meta.url), 'utf8'));
+  const saveGem = teamWf.steps.find((s) => s.id === 'save-plan-gemini');
+  const cons = teamWf.steps.find((s) => s.id === 'consensus').steps;
+  const planS = cons.find((s) => s.id === 'plan');
+  const designS = cons.find((s) => s.id === 'design');
+  const apiS = cons.find((s) => s.id === 'api');
+  const allP = [planS, designS, apiS].map((s) => (s.prompt || []).join('\n')).join('\n');
+  check('T3.1 team plan 已去掉 session、新增 save-plan-gemini 且无全文内联',
+    !planS.session && saveGem?.type === 'write' && saveGem?.to === 'docs/orcha/PLAN-GEMINI.md'
+    && !allP.includes('{{steps.plan-gemini.output}}') && !allP.includes('{{steps.plan.output}}')
+    && !allP.includes('{{steps.design.output}}') && !allP.includes('{{steps.api.output}}'));
+}
+
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(fails ? `\n${fails} 项失败` : '\n全部通过');
 process.exitCode = fails ? 1 : 0;
