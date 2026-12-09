@@ -41,9 +41,45 @@ function render(tpl, ctx) {
 }
 const promptText = (p) => (Array.isArray(p) ? p.join('\n') : p || '');
 
+/** 生成“当前改动相对运行前快照”的 diff 文件并返回相对 cwd 的路径（支持多仓库/惰性子仓库） */
+function buildCurrentDiffFile(env, ctx) {
+  const tag = `${iterTag(ctx)}${env?.fileTag || ''}`;
+  const diffFile = path.join(env.runDir, 'diffs', `current${tag}.diff`);
+  if (env.dryRun) return relPath(env.cwd, diffFile);
+  fs.mkdirSync(path.dirname(diffFile), { recursive: true });
+  const parts = [];
+  for (const b of env.baselines || []) {
+    try {
+      if (b.lazy) {
+        const headNow = b.base || G.git(b.dir, ['rev-parse', '--verify', '-q', 'HEAD']).out.trim();
+        if (!headNow) continue;
+        const pre = new Set(b.preFiles || []);
+        const now = (G.statusFiles(b.dir) || []).filter((f) => !pre.has(f) && !f.split('/').some((seg) => seg === '.orcha' || seg === '.omc'));
+        if (!now.length) continue;
+        const after = G.snapshot(b.dir, 'orcha: diff');
+        const d = G.diff(b.dir, headNow, after, now).trim();
+        if (d) parts.push(`### 仓库 ${b.name || path.basename(b.dir)} (${b.dir})\n${d}`);
+      } else if (b.base) {
+        const after = G.snapshot(b.dir, 'orcha: diff');
+        const changed = G.listChangedFiles(b.dir, b.base, after).filter((f) => !f.split('/').some((seg) => seg === '.orcha' || seg === '.omc'));
+        if (!changed.length) continue;
+        const d = G.diff(b.dir, b.base, after, changed).trim();
+        if (d) parts.push(`### 仓库 ${b.name || path.basename(b.dir)} (${b.dir})\n${d}`);
+      }
+    } catch { /* 单个仓库失败不影响其他仓库 */ }
+  }
+  fs.writeFileSync(diffFile, (parts.length ? parts.join('\n\n') : '(当前无代码改动)') + '\n');
+  return relPath(env.cwd, diffFile);
+}
+
 /** 步骤提示词 = prompt + use 提示（让子 agent 主动使用它自己的 skill / 斜杠命令 / MCP） */
-function stepPrompt(step, ctx) {
-  let p = render(promptText(step.prompt), ctx);
+function stepPrompt(step, ctx, env = null) {
+  const raw = promptText(step.prompt);
+  let renderCtx = ctx;
+  if (env && /\{\{\s*diff\s*\}\}/.test(raw)) {
+    renderCtx = { ...ctx, diff: buildCurrentDiffFile(env, ctx) };
+  }
+  let p = render(raw, renderCtx);
   if (step.use?.length) p += `\n\n【建议用到的能力】本步骤建议使用你已安装的以下能力（skill / 斜杠命令 / 子代理 / MCP 工具），没有就用常规方式完成；其他已安装的能力照常按需使用，不受此限制：\n- ${step.use.join('\n- ')}`;
   return p;
 }
@@ -831,7 +867,7 @@ async function runOne(step, ctx, env, depth, inLane = false, siblings = null) {
 
   if (type === 'agent') {
     const id = resolveTool(step.tool || step.role, env.wf, env.cfg, warn);
-    const out = await callTool(id, stepPrompt(step, ctx), env, info);
+    const out = await callTool(id, stepPrompt(step, ctx, env), env, info);
     ctx.steps[step.id] = { output: out, outputs: { [id]: out } };
     artifactFromOutput(env, step, out);
   } else if (type === 'parallel' && step.steps) {
@@ -840,7 +876,7 @@ async function runOne(step, ctx, env, depth, inLane = false, siblings = null) {
     if (step.mode === 'edit') throw new Error(`并行步骤 ${step.id} 要改代码时，请改用 steps + isolation:"worktree" 写法`);
     const refs = step.roles || step.tools;
     const ids = [...new Set(refs.map((r) => resolveTool(r, env.wf, env.cfg, warn)))];
-    const prompt = stepPrompt(step, ctx);
+    const prompt = stepPrompt(step, ctx, env);
     const settled = await Promise.allSettled(ids.map((id, k) => callTool(id, prompt, env, { ...info, role: refs[k], sessionGroup: null })));
     const bad = settled.find((x) => x.status === 'rejected');
     if (bad) throw bad.reason;

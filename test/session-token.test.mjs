@@ -465,6 +465,25 @@ const mkCfg = () => ({
   check('T1.4 有人值守漂移发告警但不终止', rAtt.ok && uiAtt.ev.some(([t, d]) => t === 'info' && d.level === 'warn' && d.text.includes('模型漂移')) && !runAtt.calls[0].models?.['claude-sonnet-5'], JSON.stringify({ ok: rAtt.ok, models: runAtt.calls[0].models }));
 }
 
+// ── 9. T1.5 {{diff}} 模板变量与 quick.json 配置校验 ──
+{
+  const quickWf = JSON.parse(fs.readFileSync(new URL('../workflows/quick.json', import.meta.url), 'utf8'));
+  const loopSteps = quickWf.steps.find((s) => s.id === 'loop').steps;
+  const fixStep = loopSteps.find((s) => s.id === 'fix');
+  const revStep = loopSteps.find((s) => s.id === 'review');
+  check('T1.5 quick fix 已去掉 session 且提示词含 {{diff}} 与调用链要求',
+    !fixStep.session && fixStep.prompt.join('\n').includes('{{diff}}') && fixStep.prompt.join('\n').includes('调用链'));
+  check('T1.5 quick review 含 P0/P1 分级门禁与 {{diff}}',
+    revStep.prompt.join('\n').includes('P0/P1') && revStep.prompt.join('\n').includes('{{diff}}') && revStep.prompt.join('\n').includes('{{steps.impl.output}}'));
+
+  // 在 dry-run 下验证 {{diff}} 渲染
+  const proj = path.join(tmp, 'p-t15'); fs.mkdirSync(proj);
+  const rDry = await runWorkflow(quickWf, { task: 't15 dry', cfg: mkCfg(), cwd: proj, ui: { event() {} }, dryRun: true, autoApprove: true });
+  const pFiles = fs.readdirSync(path.join(rDry.runDir, 'prompts'));
+  const revPrompt = fs.readFileSync(path.join(rDry.runDir, 'prompts', pFiles.find((f) => f.startsWith('review.'))), 'utf8');
+  check('T1.5 dry-run 拼装 {{diff}} 路径与分级门禁文本', revPrompt.includes('.orcha/runs/') && /diffs\/current(\.i\d+)?\.diff/.test(revPrompt) && revPrompt.includes('P0/P1'), revPrompt.slice(0, 200));
+}
+
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(fails ? `\n${fails} 项失败` : '\n全部通过');
 process.exitCode = fails ? 1 : 0;
