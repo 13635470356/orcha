@@ -9,7 +9,7 @@ process.env.ORCHA_HOME = path.join(tmp, 'home');
 
 const SRC = new URL('../src/', import.meta.url).href;
 const { createStreamHandler, isNoisyStreamEvent, diffTokens } = await import(SRC + 'stream.js');
-const { runWorkflow, canResume, encodeClaudeProjectDir, readClaudeSessionUsage, fillArgs, planResume, parseQuotaError, detectSkillConfirmGate } = await import(SRC + 'runner.js');
+const { runWorkflow, canResume, encodeClaudeProjectDir, readClaudeSessionUsage, fillArgs, planResume, parseQuotaError, detectSkillConfirmGate, simpleTextDiff } = await import(SRC + 'runner.js');
 const { computeStats, fmtTokens } = await import(SRC + 'stats.js');
 const { KNOWN_TOOLS } = await import(SRC + 'registry.js');
 const { toolDef } = await import(SRC + 'config.js');
@@ -728,6 +728,19 @@ const mkCfg = () => ({
     gatePlan.files.includes('docs/orcha/SPEC-AMENDMENTS.md')
     && cons.find((s) => s.id === 'plan-revise').prompt.join('\n').includes('SPEC-AMENDMENTS.md')
     && criticS.prompt.join('\n').includes('SPEC-AMENDMENTS.md'));
+
+  // T3.4 校验：architect 首轮 + CODEFACTS + {{docDiff}} + 前端标签按需触发
+  const archS = cons.find((s) => s.id === 'architect');
+  const saveCf = cons.find((s) => s.id === 'save-codefacts');
+  const uxS = cons.find((s) => s.id === 'ux-review');
+  const dRevS = cons.find((s) => s.id === 'design-revise');
+  check('T3.4 architect 首轮 + CODEFACTS + 差量复审 + 前端标签条件正确',
+    archS.when === 'iter === 1' && saveCf?.to === 'docs/orcha/CODEFACTS.md' && saveCf?.when === 'iter === 1'
+    && criticS.prompt.join('\n').includes('{{docDiff}}') && criticS.prompt.join('\n').includes('【前端】')
+    && dRevS.when.includes("has('critic', '【前端】')") && uxS.when.includes("has('critic', '【前端】')"));
+
+  const diffOut = simpleTextDiff('docs/orcha/PLAN.md', 'line1\nold line\nline3', 'line1\nnew line\nline3');
+  check('T3.4 simpleTextDiff 生成准确文本差异', diffOut.includes('-old line') && diffOut.includes('+new line'), diffOut);
 }
 
 fs.rmSync(tmp, { recursive: true, force: true });

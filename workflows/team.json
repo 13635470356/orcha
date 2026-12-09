@@ -184,7 +184,7 @@
           "mode": "edit",
           "docsOnly": true,
           "reviewedBy": "critic",
-          "when": "iter > 1 && !fileHas('docs/orcha/PLAN.md', '无前端改动')",
+          "when": "iter > 1 && !fileHas('docs/orcha/PLAN.md', '无前端改动') && has('critic', '【前端】')",
           "expect": { "includes": "审查意见处理" },
           "prompt": [
             "你是 Planner，现在是第 {{iter}} 轮修订。请直接就地修改 docs/orcha/DESIGN.md（只改审查意见涉及的条款，不整篇重写，不改业务代码，保持 ≤ 40KB，版本号只改文件头）。",
@@ -246,8 +246,9 @@
         },
         {
           "id": "architect",
-          "title": "Architect：架构审查",
+          "title": "Architect：架构审查与代码事实索引（首轮）",
           "role": "architect",
+          "when": "iter === 1",
           "ask": false,
           "prompt": [
             "你是 Architect，只审查不修改任何文件。对照 docs/orcha/SPEC.md 和项目代码，审查 docs/orcha/PLAN.md、docs/orcha/DESIGN.md（如有）、docs/orcha/API.md：",
@@ -255,15 +256,25 @@
             "2. 给出最有力的反方论证（steelman）：这个方案最可能在哪里失败；",
             "3. 关键取舍是否讲清楚，三份文档之间是否一致（字段、接口、文件分工）；",
             "4. 前后端并行开发时会不会改到同一个文件、接口约定是否足够让双方独立开发。",
-            "按【必须修改】【建议】两级列出，每条写清依据（文件和位置）和修改建议。"
+            "按【必须修改】【建议】两级列出，每条写清依据（file:line）和修改建议。",
+            "最后必须附一段结构化的\"## 代码事实索引\"（将保存为 docs/orcha/CODEFACTS.md 供后续轮次直接引用，避免重复探索代码）：列出本次涉及的关键模块、核心表/接口/方法/状态机及准确位置（每条必须带 file:line 证据）。"
           ]
+        },
+        {
+          "id": "save-codefacts",
+          "title": "保存代码事实索引",
+          "type": "write",
+          "when": "iter === 1",
+          "from": "architect",
+          "to": "docs/orcha/CODEFACTS.md",
+          "artifact": "代码事实索引"
         },
         {
           "id": "ux-review",
           "title": "Gemini：交互和文案审查",
           "role": "creative",
           "ask": false,
-          "when": "!fileHas('docs/orcha/PLAN.md', '无前端改动')",
+          "when": "!fileHas('docs/orcha/PLAN.md', '无前端改动') && (iter === 1 || has('critic', '【前端】'))",
           "prompt": [
             "你是交互和文案顾问，只提建议不要修改任何文件。从使用者的角度审 docs/orcha/DESIGN.md（前端设计稿），对照需求素材里的原型（如有）：",
             "1. 交互：哪里会让人困惑、多余的步骤、缺少的反馈或状态；",
@@ -281,17 +292,23 @@
           "expect": { "includes": "VERDICT:" },
           "use": ["strict-gate-review", "code-review-and-quality"],
           "prompt": [
-            "你是 Critic，严格的方案审核者，只审核不要修改任何文件。对照需求规格 docs/orcha/SPEC.md、待确认修订 docs/orcha/SPEC-AMENDMENTS.md（如有，与 SPEC.md 合并作为本轮审查口径）和当前项目代码，审核 docs/orcha/PLAN.md、docs/orcha/DESIGN.md（如有）、docs/orcha/API.md，并核实下面 Architect 和 Gemini 的意见是否成立。",
-            "重点：是否准确覆盖需求（遗漏、理解偏差、擅自扩大范围）、与现有代码/数据/接口是否冲突、前后端接口是否完整一致、边界与异常场景、风险与回滚、验收标准是否可测试、能否直接按文档开发而不需要再问人。",
+            "你是 Critic，严格的方案审核者，只审核不要修改任何文件（当前第 {{iter}} 轮）。对照需求规格 docs/orcha/SPEC.md、待确认修订 docs/orcha/SPEC-AMENDMENTS.md（如有，与 SPEC.md 合并作为审查口径）以及首轮沉淀的代码事实索引 docs/orcha/CODEFACTS.md（如有，优先引用以减少重复翻代码），审核 docs/orcha/PLAN.md、docs/orcha/DESIGN.md（如有）、docs/orcha/API.md。",
+            "【差量复审规则（第 2 轮起）】",
+            "- 本轮文档差异文件：{{docDiff}}（第 1 轮或为空时退回全量审查，流程不中断）；",
+            "- 第 2 轮起：先逐条核对上一轮【必须修改】是否已关闭，再阅读 {{docDiff}} 复核本轮改动；新发现的问题只有 P0（会导致资金/数据错误、安全越权、核心流程不可用或前后端接口无法编译对接）才列入【必须修改】，其余放【建议修改】；",
+            "- 第 1 轮：全面核实需求覆盖、架构冲突、接口一致性、边界异常、回滚与可测试验收标准，并核实 Architect 和 Gemini 意见是否成立。",
             "【SPEC 修订口径】如果 PLAN/API 与 SPEC 的差异已明确记录在 docs/orcha/SPEC-AMENDMENTS.md（或 PLAN 的“SPEC 待确认修订”）且合理自洽，视为待拍板确认项，不再列入【必须修改】；若存在未记录的 SPEC 矛盾，请提示写入 docs/orcha/SPEC-AMENDMENTS.md。",
-            "按【必须修改】【建议修改】两级列出，每条写清依据和修改建议。只把会导致实现出错、返工或需求不符的问题放进【必须修改】。",
-            "最后一行必须是 VERDICT: APPROVE（没有必须修改的问题）或 VERDICT: REVISE。",
+            "【分类标签】每条【必须修改】和【建议修改】都必须打上【前端】或【后端】（或【前端】【后端】）标签，方便只触发相关方修订。",
+            "按【必须修改】【建议修改】两级列出，每条写清标签、依据和修改建议。最后一行必须是 VERDICT: APPROVE（没有必须修改的问题）或 VERDICT: REVISE。",
             "",
-            "Architect 审查：",
+            "首轮 Architect 审查（第 2 轮起参考 docs/orcha/CODEFACTS.md）：",
             "{{steps.architect.output}}",
             "",
             "Gemini 体验审查（为空则忽略）：",
-            "{{steps.ux-review.output}}"
+            "{{steps.ux-review.output}}",
+            "",
+            "上一轮 Critic 审核（第 1 轮为空则忽略）：",
+            "{{steps.critic.output}}"
           ]
         }
       ]

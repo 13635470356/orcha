@@ -72,12 +72,111 @@ function buildCurrentDiffFile(env, ctx) {
   return relPath(env.cwd, diffFile);
 }
 
+/** T3.4 每轮循环结束保存 docs/orcha/*.md 文档快照，用于下一轮生成差量 {{docDiff}} */
+function snapshotOrchaDocs(env, iter) {
+  if (env.dryRun || !iter) return;
+  const docsDir = path.join(env.cwd, 'docs', 'orcha');
+  if (!fs.existsSync(docsDir)) return;
+  const snapDir = path.join(env.runDir, 'snapshots', `iter${iter}`);
+  try {
+    const files = fs.readdirSync(docsDir).filter((f) => f.endsWith('.md'));
+    if (!files.length) return;
+    fs.mkdirSync(snapDir, { recursive: true });
+    for (const f of files) fs.copyFileSync(path.join(docsDir, f), path.join(snapDir, f));
+  } catch { /* 快照失败不影响主流程 */ }
+}
+
+/** 零依赖逐行文本 diff（统一 diff 风格，带上下文行；大文件自动退回摘要防止 O(N^2)） */
+export function simpleTextDiff(name, oldText, newText) {
+  if (oldText === newText) return '';
+  const a = String(oldText || '').replace(/\r\n/g, '\n').split('\n');
+  const b = String(newText || '').replace(/\r\n/g, '\n').split('\n');
+  // 去掉首尾相同行，缩小 LCS 计算窗口
+  let pre = 0;
+  while (pre < a.length && pre < b.length && a[pre] === b[pre]) pre++;
+  let suf = 0;
+  while (suf < a.length - pre && suf < b.length - pre && a[a.length - 1 - suf] === b[b.length - 1 - suf]) suf++;
+  const am = a.slice(pre, a.length - suf);
+  const bm = b.slice(pre, b.length - suf);
+  const ops = [];
+  if (am.length * bm.length <= 2_000_000) {
+    const n = am.length, m = bm.length;
+    const dp = Array.from({ length: n + 1 }, () => new Int32Array(m + 1));
+    for (let i = n - 1; i >= 0; i--) {
+      for (let j = m - 1; j >= 0; j--) {
+        dp[i][j] = am[i] === bm[j] ? dp[i + 1][j + 1] + 1 : (dp[i + 1][j] >= dp[i][j + 1] ? dp[i + 1][j] : dp[i][j + 1]);
+      }
+    }
+    let i = 0, j = 0;
+    while (i < n && j < m) {
+      if (am[i] === bm[j]) { ops.push([' ', am[i]]); i++; j++; }
+      else if (dp[i + 1][j] >= dp[i][j + 1]) { ops.push(['-', am[i]]); i++; }
+      else { ops.push(['+', bm[j]]); j++; }
+    }
+    while (i < n) { ops.push(['-', am[i++]]); }
+    while (j < m) { ops.push(['+', bm[j++]]); }
+  } else {
+    for (const l of am) ops.push(['-', l]);
+    for (const l of bm) ops.push(['+', l]);
+  }
+  const out = [`--- a/${name}`, `+++ b/${name}`];
+  const ctx = 2;
+  let lastPrinted = -1;
+  for (let k = 0; k < ops.length; k++) {
+    if (ops[k][0] === ' ') continue;
+    const from = Math.max(0, k - ctx);
+    let to = k;
+    while (to + 1 < ops.length && (ops[to + 1][0] !== ' ' || (to + 2 < ops.length && ops[to + 2][0] !== ' '))) to++;
+    to = Math.min(ops.length - 1, to + ctx);
+    if (from > lastPrinted + 1) out.push(`@@ ~line ${pre + from + 1} @@`);
+    for (let p = Math.max(from, lastPrinted + 1); p <= to; p++) out.push(`${ops[p][0]}${ops[p][1]}`);
+    lastPrinted = to;
+    k = to;
+  }
+  return out.join('\n');
+}
+
+/** T3.4 生成本轮相对上一轮快照的 docs/orcha/*.md 文本 diff 文件，并返回相对 cwd 的路径（无快照时返回空串） */
+function buildDocDiffFile(env, ctx) {
+  const iter = ctx.iter || 1;
+  if (iter <= 1) return '';
+  const tag = `${iterTag(ctx)}${env?.fileTag || ''}`;
+  const diffFile = path.join(env.runDir, 'diffs', `docDiff${tag}.diff`);
+  if (env.dryRun) return relPath(env.cwd, diffFile);
+  let prevDir = null;
+  for (let p = iter - 1; p >= 1; p--) {
+    const d = path.join(env.runDir, 'snapshots', `iter${p}`);
+    if (fs.existsSync(d)) { prevDir = d; break; }
+  }
+  if (!prevDir) return '';
+  const docsDir = path.join(env.cwd, 'docs', 'orcha');
+  const names = new Set([
+    ...(fs.existsSync(prevDir) ? fs.readdirSync(prevDir).filter((f) => f.endsWith('.md')) : []),
+    ...(fs.existsSync(docsDir) ? fs.readdirSync(docsDir).filter((f) => f.endsWith('.md')) : []),
+  ]);
+  const parts = [];
+  for (const name of [...names].sort()) {
+    const oldP = path.join(prevDir, name);
+    const newP = path.join(docsDir, name);
+    const oldT = fs.existsSync(oldP) ? fs.readFileSync(oldP, 'utf8') : '';
+    const newT = fs.existsSync(newP) ? fs.readFileSync(newP, 'utf8') : '';
+    const d = simpleTextDiff(`docs/orcha/${name}`, oldT, newT);
+    if (d) parts.push(d);
+  }
+  if (!parts.length) return '';
+  fs.mkdirSync(path.dirname(diffFile), { recursive: true });
+  fs.writeFileSync(diffFile, parts.join('\n\n') + '\n');
+  return relPath(env.cwd, diffFile);
+}
+
 /** 步骤提示词 = prompt + use 提示（让子 agent 主动使用它自己的 skill / 斜杠命令 / MCP） */
 function stepPrompt(step, ctx, env = null) {
   const raw = promptText(step.prompt);
   let renderCtx = ctx;
-  if (env && /\{\{\s*diff\s*\}\}/.test(raw)) {
-    renderCtx = { ...ctx, diff: buildCurrentDiffFile(env, ctx) };
+  if (env && (/\{\{\s*diff\s*\}\}/.test(raw) || /\{\{\s*docDiff\s*\}\}/.test(raw))) {
+    renderCtx = { ...ctx };
+    if (/\{\{\s*diff\s*\}\}/.test(raw)) renderCtx.diff = buildCurrentDiffFile(env, ctx);
+    if (/\{\{\s*docDiff\s*\}\}/.test(raw)) renderCtx.docDiff = buildDocDiffFile(env, ctx);
   }
   let p = render(raw, renderCtx);
   if (step.use?.length) p += `\n\n【建议用到的能力】本步骤建议使用你已安装的以下能力（skill / 斜杠命令 / 子代理 / MCP 工具），没有就用常规方式完成；其他已安装的能力照常按需使用，不受此限制：\n- ${step.use.join('\n- ')}`;
@@ -1237,6 +1336,7 @@ async function runOne(step, ctx, env, depth, inLane = false, siblings = null) {
         ui.event('info', { level: 'info', text: `↻ ${step.title || step.id}：第 ${k}/${max} 轮${resumeStepId && resumeStepId !== '__after_steps__' ? `（续跑子步骤 ${resumeStepId}）` : ''}`, depth });
         await runSteps(step.steps, ctx, env, depth + 1, 0, { loopKey, startStepId: resumeStepId });
         resumeStepId = null;
+        snapshotOrchaDocs(env, k);
         ctx.loopState[loopKey] = { ...(ctx.loopState[loopKey] || {}), iter: k, stepId: '__after_steps__' };
         saveRun(env);
         if (step.until && evalExpr(step.until, ctx, env.cwd)) { ui.event('info', { level: 'ok', text: `满足结束条件（${step.until}）` }); break; }
