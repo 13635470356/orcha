@@ -20,13 +20,15 @@
 // 工作流字段 autoAfter: 顶层步骤 id。这一步通过后进入"自动执行阶段"：不再提问、不再拍板，一律按默认处理并记录
 // 额外代码目录 = 工作流 dirs + 运行时 inputs.dirs + 步骤 dirs：通过工具的 dirArgs 授权访问，并写进提示词
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { toolDef, HOME_DIR } from './config.js';
 import { runStreaming, gitChanged } from './proc.js';
 import * as G from './git.js';
 import { prepareInputs, hasAutoLinks } from './inputs.js';
 import { checkPostOptions, runPostActions, resolveBranchPlan, shouldCommitOnUnmet, prepareBranchesForBaselines } from './postrun.js';
-import { createStreamHandler, hasStreamParser, isNoisyStreamEvent } from './stream.js';
+import { createStreamHandler, hasStreamParser, isNoisyStreamEvent, makeTokens } from './stream.js';
 
 export { isNoisyStreamEvent };
 
@@ -92,7 +94,7 @@ export function canResume(def) {
   return Array.isArray(def.args) && def.args.includes('{{RESUME}}') && Array.isArray(def.resumeArgs) && def.resumeArgs.length > 0;
 }
 
-function fillArgs(template, def, mode, promptArg, dirs = [], sessionId = null) {
+function fillArgs(template, def, mode, promptArg, dirs = [], sessionId = null, explicitSessionId = null) {
   const tpl = sessionId && Array.isArray(def.resumeTemplate) ? def.resumeTemplate : template;
   const args = [];
   for (const a of tpl) {
@@ -101,11 +103,61 @@ function fillArgs(template, def, mode, promptArg, dirs = [], sessionId = null) {
     else if (a === '{{DIRS}}') { for (const d of dirs) args.push(...(def.dirArgs || []).map((x) => (x === '{{DIR}}' ? d : x))); }
     else if (a === '{{RESUME}}') {
       if (sessionId && def.resumeArgs?.length) args.push(...def.resumeArgs.map((x) => x.replaceAll('{{SESSION}}', sessionId)));
+    } else if (a === '{{SESSION_ID}}') {
+      if (explicitSessionId && def.sessionIdArgs?.length) args.push(...def.sessionIdArgs.map((x) => x.replaceAll('{{SESSION}}', explicitSessionId)));
     } else if (typeof a === 'string' && a.includes('{{SESSION}}')) {
       if (sessionId) args.push(a.replaceAll('{{SESSION}}', sessionId));
     } else args.push(a);
   }
   return args;
+}
+
+/** Claude Code 项目目录编码规则：非字母数字和连字符全部替换为 '-'（如 G:\a-b -> G--a-b） */
+export function encodeClaudeProjectDir(cwd) {
+  return path.resolve(cwd).replace(/[^A-Za-z0-9-]/g, '-');
+}
+
+/**
+ * 读取 Claude Code 会话 jsonl 及其 subagents/*.jsonl，按 message.id 去重后累加 Token。
+ * 找不到主会话文件时返回 null（调用方跳过并记日志）。
+ */
+export function readClaudeSessionUsage(cwd, sessionId, claudeHome = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude')) {
+  if (!cwd || !sessionId) return null;
+  const projDir = path.join(claudeHome, 'projects', encodeClaudeProjectDir(cwd));
+  const mainFile = path.join(projDir, `${sessionId}.jsonl`);
+  if (!fs.existsSync(mainFile)) return null;
+  const files = [mainFile];
+  const subDir = path.join(projDir, sessionId, 'subagents');
+  if (fs.existsSync(subDir)) {
+    try {
+      for (const f of fs.readdirSync(subDir)) if (f.endsWith('.jsonl')) files.push(path.join(subDir, f));
+    } catch { /* 忽略子代理目录读取失败 */ }
+  }
+  const byId = new Map();
+  let anonIdx = 0;
+  for (const f of files) {
+    let content;
+    try { content = fs.readFileSync(f, 'utf8'); } catch { continue; }
+    for (const line of content.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      let ev;
+      try { ev = JSON.parse(line); } catch { continue; }
+      if (ev.type !== 'assistant' || !ev.message?.usage) continue;
+      const u = ev.message.usage;
+      const key = ev.message.id || ev.uuid || `anon-${++anonIdx}`;
+      const tot = (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.output_tokens || 0);
+      const prev = byId.get(key);
+      const prevTot = prev ? (prev.input_tokens || 0) + (prev.cache_creation_input_tokens || 0) + (prev.cache_read_input_tokens || 0) + (prev.output_tokens || 0) : -1;
+      if (tot >= prevTot) byId.set(key, u);
+    }
+  }
+  let i = 0, c = 0, o = 0;
+  for (const u of byId.values()) {
+    i += (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0);
+    c += u.cache_read_input_tokens || 0;
+    o += u.output_tokens || 0;
+  }
+  return makeTokens(i, c, o);
 }
 
 const relPath = (cwd, p) => path.relative(cwd, p).split(path.sep).join('/');
@@ -321,6 +373,11 @@ async function callOnce(toolId, prompt, env, info) {
   fs.writeFileSync(outFile, out);
   const ok = !res.timedOut && res.code === 0 && !state.isError && !!out;
   const sessionId = state.sessionId || resumeSess?.id || null;
+  // 中断无 result 且流内 assistant.usage 全为 0 时（如部分代理），尝试从 Claude 会话 jsonl 回填
+  if (!state.tokens && sessionId && def.stream === 'claude-json') {
+    const fb = readClaudeSessionUsage(cwd, sessionId);
+    if (fb) { state.tokens = fb; state.partial = true; }
+  }
   Object.assign(call, { outFile, streamFile, ok, ms, cost: state.cost ?? null, tokens: state.tokens ?? null, ...(state.partial ? { partial: true } : {}), sessionId, timedOut: res.timedOut }); saveRun(env);
   ui.event('tool-done', { tool: toolId, stepId: info.stepId, ok, ms, code: res.code, timedOut: res.timedOut, cost: state.cost ?? null, tokens: state.tokens ?? null, sessionId, resumed: call.resumed, outFile });
   recordStat({
@@ -497,25 +554,38 @@ async function runInteractiveStep(step, ctx, env) {
   // 以 / 开头（斜杠命令/skill，如 /deep-interview）必须直接作为首条消息；否则让它读提示词文件
   const direct = step.promptAs === 'direct' || body.trimStart().startsWith('/');
   const first = direct ? (body + tail).replace(/\s*\n\s*/g, ' ') : fileInstruction(relPath(cwd, promptFile));
-  const args = [...fillArgs(def.interactiveArgs, def, step.mode || 'read', first, dirs), ...(step.args || [])];
+  const useSessionId = Array.isArray(def.sessionIdArgs) && def.sessionIdArgs.length > 0 && def.interactiveArgs.includes('{{SESSION_ID}}');
 
   if (step.output == null && env.laneDir) throw new Error('worktree 并行组里不能放 interactive 步骤');
   if (dryRun) {
-    ui.event('tool-start', { tool: toolId, stepId: step.id, interactive: true, cmd: `${path.basename(exe)} ${short(args)}` });
-    ui.event('tool-done', { tool: toolId, stepId: step.id, ok: true, ms: 0, dryRun: true });
+    const sid = useSessionId ? crypto.randomUUID() : null;
+    const args = [...fillArgs(def.interactiveArgs, def, step.mode || 'read', first, dirs, null, sid), ...(step.args || [])];
+    ui.event('tool-start', { tool: toolId, stepId: step.id, interactive: true, sessionId: sid, cmd: `${path.basename(exe)} ${short(args)}` });
+    ui.event('tool-done', { tool: toolId, stepId: step.id, ok: true, ms: 0, dryRun: true, sessionId: sid });
     return `[dry-run] ${toolId} 交互结果占位`;
   }
   for (;;) {
+    // 每次进入交互步（包括"重新进入"）都生成新的 UUID，用于事后只读回填用量
+    const sid = useSessionId ? crypto.randomUUID() : null;
+    const args = [...fillArgs(def.interactiveArgs, def, step.mode || 'read', first, dirs, null, sid), ...(step.args || [])];
     const t0 = Date.now();
-    ui.event('tool-start', { tool: toolId, stepId: step.id, interactive: true, cmd: `${path.basename(exe)} ${short(args)}`, promptFile });
+    ui.event('tool-start', { tool: toolId, stepId: step.id, interactive: true, sessionId: sid, cmd: `${path.basename(exe)} ${short(args)}`, promptFile });
     const code = await ui.interactive({ tool: toolId, name: def.name, exe, args, cwd, promptFile, signal: env.signal });
     if (env.signal?.aborted) throw new Error('已停止');
     const ms = Date.now() - t0;
     const found = step.output ? newestMatch(cwd, render(step.output, ctx), t0 - 1000) : fs.existsSync(outFile) ? outFile : null;
-    env.calls.push({ stepId: step.id, title: step.title || step.id, tool: toolId, interactive: true, promptFile, outFile: found, ok: !!found, ms, startedAt: new Date(t0).toISOString() });
+    let tokens = null;
+    if (sid && def.stream === 'claude-json') {
+      tokens = readClaudeSessionUsage(cwd, sid);
+      if (!tokens) env.log.push({ step: step.id, tool: toolId, note: `未找到交互会话用量文件（sessionId=${sid}），已跳过回填`, at: new Date().toISOString() });
+    }
+    env.calls.push({ stepId: step.id, title: step.title || step.id, tool: toolId, interactive: true, sessionId: sid, tokens, promptFile, outFile: found, ok: !!found, ms, startedAt: new Date(t0).toISOString() });
     saveRun(env);
-    ui.event('tool-done', { tool: toolId, stepId: step.id, ok: !!found, ms, interactive: true, outFile: found });
-    recordStat({ workflow: env.wfName, step: step.id, role: step.role, tool: toolId, kind: 'interactive', ms, ok: !!found, code });
+    ui.event('tool-done', { tool: toolId, stepId: step.id, ok: !!found, ms, interactive: true, sessionId: sid, tokens, outFile: found });
+    recordStat({
+      workflow: env.wfName, step: step.id, role: step.role, tool: toolId, kind: 'interactive', ms, ok: !!found, code,
+      tokensIn: tokens?.in ?? null, tokensCacheRead: tokens?.cacheRead ?? null, tokensOut: tokens?.out ?? null, tokensTotal: tokens?.total ?? null,
+    });
     if (found) {
       ui.event('info', { level: 'ok', text: `收集到结果：${relPath(cwd, found)}` });
       const text = fs.readFileSync(found, 'utf8');

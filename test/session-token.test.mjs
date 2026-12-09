@@ -9,7 +9,7 @@ process.env.ORCHA_HOME = path.join(tmp, 'home');
 
 const SRC = new URL('../src/', import.meta.url).href;
 const { createStreamHandler, isNoisyStreamEvent, diffTokens } = await import(SRC + 'stream.js');
-const { runWorkflow, canResume } = await import(SRC + 'runner.js');
+const { runWorkflow, canResume, encodeClaudeProjectDir, readClaudeSessionUsage } = await import(SRC + 'runner.js');
 const { computeStats, fmtTokens } = await import(SRC + 'stats.js');
 const { KNOWN_TOOLS } = await import(SRC + 'registry.js');
 
@@ -352,6 +352,66 @@ const mkCfg = () => ({
   const r2 = await runWorkflow(wf, { task: 'exit test', cfg: mkCfg(), cwd: proj, ui: { event() {} }, autoApprove: true, signal: ac2.signal });
   const run2 = JSON.parse(fs.readFileSync(path.join(r2.runDir, 'run.json'), 'utf8'));
   check('T1.0 app-exit 留痕', run2.status === 'stopped' && run2.stopReason === 'app-exit', JSON.stringify({ status: run2.status, stopReason: run2.stopReason }));
+}
+
+// ── 6. T1.3 交互步用量回填 ──
+{
+  const fakeClaudeHome = path.join(tmp, 'claude-home');
+  const proj = path.join(tmp, 'p-t13'); fs.mkdirSync(proj);
+  const enc = encodeClaudeProjectDir(proj);
+  check('T1.3 encodeClaudeProjectDir 编码', !/[\\/:.]/.test(enc) && enc.endsWith('p-t13'), enc);
+
+  const prevClaudeDir = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = fakeClaudeHome;
+  try {
+    const seenSids = [];
+    let attempt = 0;
+    const cfg13 = mkCfg();
+    cfg13.custom.cl.sessionIdArgs = ['--session-id', '{{SESSION}}'];
+    cfg13.custom.cl.interactiveArgs = ['{{SESSION_ID}}', '{{PROMPT}}'];
+    const wf = {
+      name: 't13-test',
+      steps: [{ id: 'interview', title: '访谈', type: 'interactive', role: 'cl', prompt: '/deep-interview {{task}}' }],
+    };
+    const ui = {
+      event() {},
+      async interactive({ args, cwd }) {
+        attempt++;
+        const si = args.indexOf('--session-id');
+        const sid = si >= 0 ? args[si + 1] : null;
+        seenSids.push(sid);
+        if (attempt === 2 && sid) {
+          // 第 2 次（重新进入）写入主会话 + subagent jsonl 与结果文件
+          const pdir = path.join(fakeClaudeHome, 'projects', encodeClaudeProjectDir(cwd));
+          fs.mkdirSync(path.join(pdir, sid, 'subagents'), { recursive: true });
+          fs.writeFileSync(path.join(pdir, `${sid}.jsonl`), [
+            JSON.stringify({ type: 'assistant', message: { id: 'i1', usage: { input_tokens: 100, cache_read_input_tokens: 400, output_tokens: 20 } } }),
+            JSON.stringify({ type: 'assistant', message: { id: 'i1', usage: { input_tokens: 100, cache_read_input_tokens: 400, output_tokens: 50 } } }),
+          ].join('\n'));
+          fs.writeFileSync(path.join(pdir, sid, 'subagents', 'agent-1.jsonl'),
+            JSON.stringify({ type: 'assistant', message: { id: 'sub1', usage: { input_tokens: 200, cache_creation_input_tokens: 50, cache_read_input_tokens: 1000, output_tokens: 30 } } }) + '\n');
+          // 找到 promptFile 里的输出路径或写默认 outputs/interview.cl.md
+          const runsDir = path.join(cwd, '.orcha', 'runs');
+          const rId = fs.readdirSync(runsDir)[0];
+          fs.writeFileSync(path.join(runsDir, rId, 'outputs', 'interview.cl.md'), '# 需求规格\nok');
+        }
+        return 0;
+      },
+      async choose() { return 'r'; }, // 第 1 次没找到结果，选择重新进入
+    };
+    const r = await runWorkflow(wf, { task: 't13', cfg: cfg13, cwd: proj, ui, autoApprove: false });
+    const run = JSON.parse(fs.readFileSync(path.join(r.runDir, 'run.json'), 'utf8'));
+    check('T1.3 每次进入（含重新进入）生成新 UUID 并传 --session-id', seenSids.length === 2 && seenSids[0] && seenSids[1] && seenSids[0] !== seenSids[1], JSON.stringify(seenSids));
+    check('T1.3 第 1 次找不到文件跳过并记日志，第 2 次回填主会话+子代理去重用量',
+      run.calls[0].tokens === null && run.log.some((l) => String(l.note || '').includes(seenSids[0]))
+      && run.calls[1].tokens?.in === 350 && run.calls[1].tokens?.cacheRead === 1400 && run.calls[1].tokens?.out === 80 && run.calls[1].tokens?.total === 1830,
+      JSON.stringify({ c0: run.calls[0].tokens, c1: run.calls[1].tokens }));
+    const st = computeStats(30);
+    check('T1.3 stats 含交互步用量', st.byTool.some((t) => t.name === 'cl (交互)' && t.tokensTotal === 1830), JSON.stringify(st.byTool));
+  } finally {
+    if (prevClaudeDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = prevClaudeDir;
+  }
 }
 
 fs.rmSync(tmp, { recursive: true, force: true });

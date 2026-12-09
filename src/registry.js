@@ -6,6 +6,7 @@
 //                 args 里没有 {{DIRS}} 的工具拿不到目录授权，只能从提示词里得知目录
 //   {{RESUME}} -> 续接已有会话时替换为 resumeArgs（其中 {{SESSION}} 换成会话 ID）；新建会话时删除
 //                 像 codex 这种用子命令恢复的工具，改用 resumeTemplate 替代整条 args
+//   {{SESSION_ID}} -> 交互模式显式指定会话 ID 时替换为 sessionIdArgs（其中 {{SESSION}} 换成 UUID）；未传时删除
 // stream: JSON 流解析器类型（claude-json | codex-json | agy-json | opencode-json | gemini-json | copilot-json）
 // promptVia:
 //   stdin -> 提示词通过标准输入传入（最稳，不受 Windows 命令行 8191 字符限制）
@@ -29,7 +30,8 @@ export const KNOWN_TOOLS = {
     editArgs: ['--permission-mode', 'bypassPermissions'],
     // --add-dir 是可变参数，会吞掉后面的非选项参数，所以交互模式下放在 {{PROMPT}} 之后
     dirArgs: ['--add-dir', '{{DIR}}'],
-    interactiveArgs: ['{{EDIT}}', '{{PROMPT}}', '{{DIRS}}'],
+    sessionIdArgs: ['--session-id', '{{SESSION}}'],
+    interactiveArgs: ['{{SESSION_ID}}', '{{EDIT}}', '{{PROMPT}}', '{{DIRS}}'],
     // 后台模式（-p）一轮结束进程就退出，后台子代理的结果收不回来：关掉后台任务，子代理一律前台等待
     env: { CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1' },
     strengths: '主控、长任务推理、整合',
