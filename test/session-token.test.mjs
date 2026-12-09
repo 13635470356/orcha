@@ -58,6 +58,23 @@ const mkUi = () => { const ev = []; return { ev, event: (t, d) => ev.push([t, d]
   h2('stdout', JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: '7788' } }));
   h2('stdout', JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 2500, cached_input_tokens: 1400, cache_write_input_tokens: 0, output_tokens: 30 } }));
   check('codex resume 增量扣减', s2.tokens.in === 500 && s2.tokens.cacheRead === 1000 && s2.tokens.out === 20 && s2.tokens.total === 1520, JSON.stringify(s2.tokens));
+
+  // T1.1: 重连后完成判成功
+  const s3 = {}, ui3 = mkUi();
+  const h3 = createStreamHandler('codex-json', ui3, 'codex', 'r3', s3);
+  h3('stdout', JSON.stringify({ type: 'thread.started', thread_id: 'cx-3' }));
+  h3('stdout', JSON.stringify({ type: 'error', message: 'Reconnecting... 1/5 (stream disconnected)' }));
+  h3('stdout', JSON.stringify({ type: 'error', message: 'Reconnecting... 2/5 (stream disconnected)' }));
+  h3('stdout', JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'VERDICT: PASS' } }));
+  h3('stdout', JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 1000, cached_input_tokens: 200, output_tokens: 10 } }));
+  check('codex 重连后完成判成功', !s3.isError && s3.result === 'VERDICT: PASS' && ui3.ev.some(([t, d]) => t === 'info' && d.level === 'warn'), JSON.stringify(s3));
+
+  // T1.1: 重连后 turn.failed 判失败
+  const s4 = {}, ui4 = mkUi();
+  const h4 = createStreamHandler('codex-json', ui4, 'codex', 'r4', s4);
+  h4('stdout', JSON.stringify({ type: 'error', message: 'Reconnecting... 1/5 (stream disconnected)' }));
+  h4('stdout', JSON.stringify({ type: 'turn.failed', error: { message: 'stream disconnected before completion' } }));
+  check('codex 重连后 turn.failed 判失败', s4.isError === true && s4.errorText.includes('stream disconnected'), JSON.stringify(s4));
 }
 
 // 2c. agy (step_update 增量优先，不把历史轮次重复计入)

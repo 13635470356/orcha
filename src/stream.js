@@ -121,15 +121,30 @@ function codexHandler(ui, tool, stepId, state, prevCum) {
         state.result = texts.join('\n\n');
         ui.event('tool-line', { tool, stepId, stream: 'stdout', text: it.text });
       }
-    } else if (ev.type === 'turn.completed' && ev.usage) {
-      // codex 的 turn.completed.usage 是整个线程的累计值，且 input_tokens 包含 cached_input_tokens
-      const u = ev.usage;
-      const cacheRead = u.cached_input_tokens || 0;
-      const inUncached = Math.max(0, (u.input_tokens || 0) - cacheRead) + (u.cache_write_input_tokens || 0);
-      const out = u.output_tokens || 0;
-      state.cumTokens = makeTokens(inUncached, cacheRead, out);
-      state.tokens = diffTokens(state.cumTokens, prevCum);
-    } else if (ev.type === 'turn.failed' || ev.type === 'error') {
+    } else if (ev.type === 'turn.completed') {
+      // 收到 turn.completed 说明本轮已成功完成，复位可能残留的瞬态错误标志
+      state.isError = false;
+      state.errorText = '';
+      if (ev.usage) {
+        // codex 的 turn.completed.usage 是整个线程的累计值，且 input_tokens 包含 cached_input_tokens
+        const u = ev.usage;
+        const cacheRead = u.cached_input_tokens || 0;
+        const inUncached = Math.max(0, (u.input_tokens || 0) - cacheRead) + (u.cache_write_input_tokens || 0);
+        const out = u.output_tokens || 0;
+        state.cumTokens = makeTokens(inUncached, cacheRead, out);
+        state.tokens = diffTokens(state.cumTokens, prevCum);
+      }
+    } else if (ev.type === 'error') {
+      const msg = ev.error?.message || ev.message || 'codex 执行失败';
+      if (/Reconnecting\.\.\.\s*\d+\/\d+/.test(msg)) {
+        // 瞬态重连只做提示，不置 isError
+        ui.event('info', { level: 'warn', text: `[${tool}] ${msg}` });
+      } else {
+        state.isError = true;
+        state.errorText = msg;
+        ui.event('tool-line', { tool, stepId, stream: 'stderr', text: msg });
+      }
+    } else if (ev.type === 'turn.failed') {
       state.isError = true;
       state.errorText = ev.error?.message || ev.message || 'codex 执行失败';
       ui.event('tool-line', { tool, stepId, stream: 'stderr', text: state.errorText });
