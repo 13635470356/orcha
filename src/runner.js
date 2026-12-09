@@ -94,14 +94,21 @@ export function canResume(def) {
   return Array.isArray(def.args) && def.args.includes('{{RESUME}}') && Array.isArray(def.resumeArgs) && def.resumeArgs.length > 0;
 }
 
-function fillArgs(template, def, mode, promptArg, dirs = [], sessionId = null, explicitSessionId = null) {
+/** 解析本次调用的模型：步骤 model > 工作流 models[role] > 工作流 models[toolId] > 工具配置 def.model */
+export function resolveModel(info, wf, def, toolId) {
+  return info?.model || (info?.role && wf?.models?.[info.role]) || wf?.models?.[toolId] || def?.model || null;
+}
+
+export function fillArgs(template, def, mode, promptArg, dirs = [], sessionId = null, explicitSessionId = null, model = null) {
   const tpl = sessionId && Array.isArray(def.resumeTemplate) ? def.resumeTemplate : template;
   const args = [];
   for (const a of tpl) {
     if (a === '{{EDIT}}') { if (mode === 'edit') args.push(...(def.editArgs || [])); }
     else if (a === '{{PROMPT}}') args.push(promptArg);
     else if (a === '{{DIRS}}') { for (const d of dirs) args.push(...(def.dirArgs || []).map((x) => (x === '{{DIR}}' ? d : x))); }
-    else if (a === '{{RESUME}}') {
+    else if (a === '{{MODEL}}') {
+      if (model && def.modelArgs?.length) args.push(...def.modelArgs.map((x) => x.replaceAll('{{MODEL}}', model)));
+    } else if (a === '{{RESUME}}') {
       if (sessionId && def.resumeArgs?.length) args.push(...def.resumeArgs.map((x) => x.replaceAll('{{SESSION}}', sessionId)));
     } else if (a === '{{SESSION_ID}}') {
       if (explicitSessionId && def.sessionIdArgs?.length) args.push(...def.sessionIdArgs.map((x) => x.replaceAll('{{SESSION}}', explicitSessionId)));
@@ -321,13 +328,15 @@ async function callOnce(toolId, prompt, env, info) {
     ui.event('info', { level: 'warn', text: `${toolId} 不支持授权额外代码目录，只能从提示词得知目录，可能无权访问` });
   }
   const resumeSess = info.resumeSession?.id ? info.resumeSession : null;
-  const args = [...fillArgs(def.args, def, info.mode, def.promptVia === 'arg' ? prompt : instr, dirs, resumeSess?.id || null), ...(info.extraArgs || [])];
+  const model = resolveModel(info, env.wf, def, toolId);
+  const args = [...fillArgs(def.args, def, info.mode, def.promptVia === 'arg' ? prompt : instr, dirs, resumeSess?.id || null, null, model), ...(info.extraArgs || [])];
   const stdin = def.promptVia === 'stdin' ? prompt : null;
 
   const call = {
     stepId: info.stepId, title: info.title, tool: toolId, iter: info.iter || null, round: info.round || 0,
     promptFile, lane: env.laneDir ? relPath(env.rootCwd, env.laneDir) : null, startedAt: new Date().toISOString(),
     resumed: !!resumeSess, sessionGroup: info.sessionGroup || null,
+    ...(model ? { expectedModel: model } : {}),
   };
   env.calls.push(call); saveRun(env);
   ui.event('tool-start', { tool: toolId, stepId: info.stepId, lane: call.lane, round: info.round, resumed: call.resumed, sessionId: resumeSess?.id || null, cmd: `${path.basename(exe)} ${short(args)}${stdin != null ? '  < 提示词(stdin)' : ''}`, promptFile });
@@ -555,11 +564,12 @@ async function runInteractiveStep(step, ctx, env) {
   const direct = step.promptAs === 'direct' || body.trimStart().startsWith('/');
   const first = direct ? (body + tail).replace(/\s*\n\s*/g, ' ') : fileInstruction(relPath(cwd, promptFile));
   const useSessionId = Array.isArray(def.sessionIdArgs) && def.sessionIdArgs.length > 0 && def.interactiveArgs.includes('{{SESSION_ID}}');
+  const model = resolveModel({ role: step.role, model: step.model }, wf, def, toolId);
 
   if (step.output == null && env.laneDir) throw new Error('worktree 并行组里不能放 interactive 步骤');
   if (dryRun) {
     const sid = useSessionId ? crypto.randomUUID() : null;
-    const args = [...fillArgs(def.interactiveArgs, def, step.mode || 'read', first, dirs, null, sid), ...(step.args || [])];
+    const args = [...fillArgs(def.interactiveArgs, def, step.mode || 'read', first, dirs, null, sid, model), ...(step.args || [])];
     ui.event('tool-start', { tool: toolId, stepId: step.id, interactive: true, sessionId: sid, cmd: `${path.basename(exe)} ${short(args)}` });
     ui.event('tool-done', { tool: toolId, stepId: step.id, ok: true, ms: 0, dryRun: true, sessionId: sid });
     return `[dry-run] ${toolId} 交互结果占位`;
@@ -567,7 +577,7 @@ async function runInteractiveStep(step, ctx, env) {
   for (;;) {
     // 每次进入交互步（包括"重新进入"）都生成新的 UUID，用于事后只读回填用量
     const sid = useSessionId ? crypto.randomUUID() : null;
-    const args = [...fillArgs(def.interactiveArgs, def, step.mode || 'read', first, dirs, null, sid), ...(step.args || [])];
+    const args = [...fillArgs(def.interactiveArgs, def, step.mode || 'read', first, dirs, null, sid, model), ...(step.args || [])];
     const t0 = Date.now();
     ui.event('tool-start', { tool: toolId, stepId: step.id, interactive: true, sessionId: sid, cmd: `${path.basename(exe)} ${short(args)}`, promptFile });
     const code = await ui.interactive({ tool: toolId, name: def.name, exe, args, cwd, promptFile, signal: env.signal });
@@ -786,7 +796,7 @@ async function runOne(step, ctx, env, depth, inLane = false, siblings = null) {
   }
   const warn = (t) => ui.event('info', { level: 'warn', text: t });
   const isRedo = ctx.redoTo === step.id;
-  const info = { stepId: step.id, title: step.title || step.id, role: step.role, mode: step.mode || 'read', timeoutMin: step.timeoutMin, ask: step.ask, maxAsks: step.maxAsks, extraArgs: step.args, expect: step.expect,
+  const info = { stepId: step.id, title: step.title || step.id, role: step.role, mode: step.mode || 'read', model: step.model || null, timeoutMin: step.timeoutMin, ask: step.ask, maxAsks: step.maxAsks, extraArgs: step.args, expect: step.expect,
     sessionGroup: step.session || null, isRedo, redoFeedback: isRedo ? ctx.feedback : '',
     iter: ctx.iter, iterTag: iterTag(ctx), dirs: uniqDirs([...env.dirs, ...resolveDirs(step.dirs, env.rootCwd, ctx)]) };
 

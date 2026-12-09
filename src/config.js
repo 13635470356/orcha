@@ -114,11 +114,14 @@ export function saveConfig(cfg) {
   return CONFIG_FILE;
 }
 
-/** 合并注册表 + 自定义 + 覆盖，得到某工具的最终定义 */
+/** 合并注册表 + 自定义 + 覆盖，得到某工具的最终定义（env 做深合并，保留内置环境变量） */
 export function toolDef(cfg, id) {
-  const base = KNOWN_TOOLS[id] || cfg.custom[id];
+  const base = KNOWN_TOOLS[id] || cfg.custom?.[id];
   if (!base) return null;
-  return { id, ...base, ...(cfg.overrides[id] || {}) };
+  const ov = cfg.overrides?.[id] || {};
+  const merged = { id, ...base, ...ov };
+  if (base.env || ov.env) merged.env = { ...(base.env || {}), ...(ov.env || {}) };
+  return merged;
 }
 
 export function allToolIds(cfg) {

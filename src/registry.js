@@ -7,6 +7,7 @@
 //   {{RESUME}} -> 续接已有会话时替换为 resumeArgs（其中 {{SESSION}} 换成会话 ID）；新建会话时删除
 //                 像 codex 这种用子命令恢复的工具，改用 resumeTemplate 替代整条 args
 //   {{SESSION_ID}} -> 交互模式显式指定会话 ID 时替换为 sessionIdArgs（其中 {{SESSION}} 换成 UUID）；未传时删除
+//   {{MODEL}}  -> 配置了模型（overrides.<工具>.model / 工作流 models.<角色> / 步骤 model）时替换为 modelArgs（其中 {{MODEL}} 换成模型名）；未配置时删除
 // stream: JSON 流解析器类型（claude-json | codex-json | agy-json | opencode-json | gemini-json | copilot-json）
 // promptVia:
 //   stdin -> 提示词通过标准输入传入（最稳，不受 Windows 命令行 8191 字符限制）
@@ -22,16 +23,17 @@ export const KNOWN_TOOLS = {
     bins: ['claude'],
     winExtraPaths: ['%USERPROFILE%\\.local\\bin\\claude.exe', '%APPDATA%\\npm\\claude.cmd'],
     versionArgs: ['--version'],
-    args: ['-p', '--output-format', 'stream-json', '--verbose', '{{RESUME}}', '{{EDIT}}', '{{DIRS}}'],
+    args: ['-p', '--output-format', 'stream-json', '--verbose', '{{MODEL}}', '{{RESUME}}', '{{EDIT}}', '{{DIRS}}'],
     stream: 'claude-json', // 解析事件流，实时显示工具调用/思考文本、提取会话 ID 和 Token
     promptVia: 'stdin',
+    modelArgs: ['--model', '{{MODEL}}'],
     resumeArgs: ['--resume', '{{SESSION}}'],
     // -p 模式没人能点"同意"，acceptEdits 会拒绝 git/node 等命令和工作目录外的操作，所以改代码时放开全部权限
     editArgs: ['--permission-mode', 'bypassPermissions'],
     // --add-dir 是可变参数，会吞掉后面的非选项参数，所以交互模式下放在 {{PROMPT}} 之后
     dirArgs: ['--add-dir', '{{DIR}}'],
     sessionIdArgs: ['--session-id', '{{SESSION}}'],
-    interactiveArgs: ['{{SESSION_ID}}', '{{EDIT}}', '{{PROMPT}}', '{{DIRS}}'],
+    interactiveArgs: ['{{SESSION_ID}}', '{{MODEL}}', '{{EDIT}}', '{{PROMPT}}', '{{DIRS}}'],
     // 后台模式（-p）一轮结束进程就退出，后台子代理的结果收不回来：关掉后台任务，子代理一律前台等待
     env: { CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1' },
     strengths: '主控、长任务推理、整合',
@@ -43,13 +45,14 @@ export const KNOWN_TOOLS = {
     bins: ['codex'],
     winExtraPaths: ['%APPDATA%\\npm\\codex.cmd'],
     versionArgs: ['--version'],
-    args: ['exec', '--json', '{{EDIT}}', '{{DIRS}}', '--skip-git-repo-check', '-'],
-    resumeTemplate: ['exec', '{{DIRS}}', 'resume', '--json', '--skip-git-repo-check', '{{SESSION}}', '-'],
+    args: ['exec', '{{MODEL}}', '--json', '{{EDIT}}', '{{DIRS}}', '--skip-git-repo-check', '-'],
+    resumeTemplate: ['exec', '{{MODEL}}', '{{DIRS}}', 'resume', '--json', '--skip-git-repo-check', '{{SESSION}}', '-'],
     stream: 'codex-json',
     promptVia: 'stdin',
+    modelArgs: ['-m', '{{MODEL}}'],
     editArgs: ['--full-auto'],
     dirArgs: ['--add-dir', '{{DIR}}'],
-    interactiveArgs: ['{{EDIT}}', '{{DIRS}}', '{{PROMPT}}'],
+    interactiveArgs: ['{{MODEL}}', '{{EDIT}}', '{{DIRS}}', '{{PROMPT}}'],
     strengths: '代码审核、参数检查',
     skillDirs: { skill: ['~/.codex/skills', '~/.agents/skills', './.agents/skills'], command: ['~/.codex/prompts'], rules: ['./AGENTS.md', '~/.codex/AGENTS.md'], mcp: ['~/.codex/config.toml'] },
   },
@@ -74,12 +77,13 @@ export const KNOWN_TOOLS = {
     bins: ['gemini'],
     winExtraPaths: ['%APPDATA%\\npm\\gemini.cmd'],
     versionArgs: ['--version'],
-    args: ['--output-format', 'stream-json', '{{RESUME}}', '{{EDIT}}'],
+    args: ['--output-format', 'stream-json', '{{MODEL}}', '{{RESUME}}', '{{EDIT}}'],
     stream: 'gemini-json',
     promptVia: 'stdin',
+    modelArgs: ['-m', '{{MODEL}}'],
     resumeArgs: ['--resume', '{{SESSION}}'],
     editArgs: ['--approval-mode', 'auto_edit'],
-    interactiveArgs: ['{{EDIT}}', '-i', '{{PROMPT}}'],
+    interactiveArgs: ['{{MODEL}}', '{{EDIT}}', '-i', '{{PROMPT}}'],
     strengths: '前端',
     skillDirs: { skill: ['~/.gemini/skills', './.gemini/skills'], command: ['~/.gemini/commands', './.gemini/commands'], plugin: ['~/.gemini/extensions'], rules: ['./GEMINI.md', '~/.gemini/GEMINI.md'], mcp: ['~/.gemini/settings.json'] },
   },

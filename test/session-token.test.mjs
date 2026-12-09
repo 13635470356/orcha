@@ -9,9 +9,10 @@ process.env.ORCHA_HOME = path.join(tmp, 'home');
 
 const SRC = new URL('../src/', import.meta.url).href;
 const { createStreamHandler, isNoisyStreamEvent, diffTokens } = await import(SRC + 'stream.js');
-const { runWorkflow, canResume, encodeClaudeProjectDir, readClaudeSessionUsage } = await import(SRC + 'runner.js');
+const { runWorkflow, canResume, encodeClaudeProjectDir, readClaudeSessionUsage, fillArgs } = await import(SRC + 'runner.js');
 const { computeStats, fmtTokens } = await import(SRC + 'stats.js');
 const { KNOWN_TOOLS } = await import(SRC + 'registry.js');
+const { toolDef } = await import(SRC + 'config.js');
 
 let fails = 0;
 const check = (name, ok, extra = '') => {
@@ -412,6 +413,22 @@ const mkCfg = () => ({
     if (prevClaudeDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
     else process.env.CLAUDE_CONFIG_DIR = prevClaudeDir;
   }
+}
+
+// ── 7. T1.7 modelArgs 与 toolDef env 深合并 ──
+{
+  const codexDef = toolDef({ custom: {}, overrides: { codex: { model: 'gpt-6.2-sol' } } }, 'codex');
+  const firstArgs = fillArgs(codexDef.args, codexDef, 'read', '', [], null, null, codexDef.model);
+  const resumeArgs = fillArgs(codexDef.args, codexDef, 'read', '', [], 'cx-1', null, codexDef.model);
+  check('T1.7 codex 首次与续接调用均带 -m 模型参数',
+    firstArgs.includes('-m') && firstArgs[firstArgs.indexOf('-m') + 1] === 'gpt-6.2-sol'
+    && resumeArgs.includes('-m') && resumeArgs[resumeArgs.indexOf('-m') + 1] === 'gpt-6.2-sol' && resumeArgs.includes('cx-1'),
+    JSON.stringify({ firstArgs, resumeArgs }));
+
+  const claudeDef = toolDef({ custom: {}, overrides: { claude: { env: { CLAUDE_CODE_SUBAGENT_MODEL: 'sonnet' } } } }, 'claude');
+  check('T1.7 toolDef env 深合并保留内置变量',
+    claudeDef.env?.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS === '1' && claudeDef.env?.CLAUDE_CODE_SUBAGENT_MODEL === 'sonnet',
+    JSON.stringify(claudeDef.env));
 }
 
 fs.rmSync(tmp, { recursive: true, force: true });
