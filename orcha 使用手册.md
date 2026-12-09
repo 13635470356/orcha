@@ -96,10 +96,11 @@ Windows 上可能遇到的问题：
 
 ### 继续执行失败的运行
 
-“记录”页里状态为“失败”或“已停止”的运行有“继续执行”按钮，从失败的那个顶层步骤接着跑，之前完成的步骤和它们的结果都保留。程序被直接关掉时，记录会一直停在“运行中”；只要写这条记录的进程已经不在了，它也能继续执行：
+“记录”页里状态为“失败”、“已停止”、“已中断（原因未知）”或“待拍板（`awaiting-approval`）”的运行有“继续执行”按钮，从停下的步骤接着跑，之前完成的步骤和它们的结果都保留。运行期间 orcha 每 60 秒更新一次 `run.json` 的 `updatedAt` 心跳，并在主动停止/应用退出/崩溃/超时/漂移/预算超限时写入 `stopReason`；程序被强制杀掉时，若记录不再处于当前进程活跃任务中且超过 5 分钟无心跳，会自动显示为“已中断（原因未知）”，同样可以直接继续执行：
 
 - 失败的是单工具 `agent` 步骤，并且它留下了输出（比如活其实干完了、只是被判超时），可以选“采用它已有的输出，从下一步继续”，也可以选“重新执行这一步”。弹窗里能先查看那份输出。
-- 失败发生在 `loop` 里时，整个循环从第 1 轮重新开始。
+- **循环子步精确续跑**：失败或中断发生在 `loop` 内部时，`run.json` 的 `ctx.loopState` 会记录具体停在“第几轮、哪一步”（例如第 2 轮 `critic`）。续跑直接从该轮次和该子步继续，不重跑前面已完成的子步（如第 2 轮的 `plan`），也不会覆盖轮次计数；缺少 `loopState` 的旧记录仍兼容退回从第 1 轮开始。
+- **待拍板续跑**：无人值守下 AI 仲裁触发红线或未收敛升级为“待拍板（`awaiting-approval`）”时，当前任务释放并发槽不卡队列；人工审阅后在“记录”页点“继续执行”即可继续后续步骤。
 - 拍板方式可以重新选，默认沿用原来那次运行的设置（定时任务跑出来的记录沿用定时任务的设置，续跑结果也会记进该定时任务的历史）。
 - 结果续写到原来那条记录里：续跑产生的提示词和输出文件名带 `.c1`、`.c2`（第几次续跑），不会覆盖原来的；`run.json` 的 `log` 里有 `resumed` 记录。代码变更仍然以最初运行前的快照为基准，覆盖整个过程。
 - 这个功能上线前产生的旧记录也能继续执行，但有两点限制：一是拍板时手改过的内容取不回，二是没有运行前快照，代码变更只记录续跑那部分，另存为 `changes*.resumed.diff`。
@@ -123,7 +124,7 @@ Windows 上可能遇到的问题：
 桌面版“任务”页里，每个任务单独选项目文件夹，可以连续提交多个任务。不同项目的任务同时运行；同一项目的任务自动排队，等前一个结束再开始，避免两个任务同时改一个工作区。这时“开始运行”按钮会变成“加入队列”。
 
 - **上限**：同时运行的任务默认最多 3 个，在“设置 → 运行与后台”里改，范围 1–10。超出的任务排队，左侧任务列表会写明排队原因。
-- **查看**：点任务列表里的任务，右边显示它自己的步骤、子 agent 日志和成果。状态有排队中、运行中、等你拍板、完成、失败、已停止。
+- **查看**：点任务列表里的任务，右边显示它自己的步骤、子 agent 日志和成果。状态有排队中、运行中、限额等待至 HH:mm、等你拍板、待拍板（`awaiting-approval`）、完成、完成（AI拍板）（`done-arbitrated`）、完成（未达标）、失败、已停止、已中断（原因未知）。
 - **拍板弹窗**：会写明来自哪个项目和哪个需求，并有“查看这个任务”链接。如果你正在编辑别的东西，弹窗不会打断你：右下角会显示“N 个任务在等你拍板”，关掉自己的窗口或点这个提示后再依次弹出。
 - **停止**：每个任务单独停止，排队中的任务可以取消。
 
@@ -134,8 +135,9 @@ Windows 上可能遇到的问题：
 | 设置 | 可选项 |
 | --- | --- |
 | 什么时候执行 | 每天、每周几、每隔 N 小时（整点）、只执行一次、cron 表达式。保存前会预览接下来 5 次的执行时间 |
-| 无人值守 | 自动通过所有拍板；子 agent 的问题按它的推荐处理；需要你直接对话的步骤跳过；合并冲突交给主工具，两次解决不了就停止并保留 worktree。适合固定、明确的任务 |
+| 无人值守 | 自动通过所有拍板；子 agent 不发 `[[ASK]]`，按推荐方案直接执行并在交付说明列出假设；对 `bug-fix` 3.1 类技能确认门自动提取推荐选项并两段式授权续派（`jira-fix-bug` 批次若无授权路径则按技能规则只产出分析并标明原因）；需要你直接对话的步骤跳过；合并冲突交给主工具，两次解决不了就停止并保留 worktree |
 | 等我拍板 | 到点开始执行；遇到拍板和提问会弹窗，并发系统通知等你处理 |
+| 批量拆单（可选） | 勾选“按 Jira JQL 一单一 run 拆分”（`splitBy: "jira"` + `jql`）：到点时按 JQL 查询 Jira 单子，每单生成 1 个独立 run（需求自动附加“本次只处理 `<KEY>`”），同一目录由队列自动串行执行；0 单时不启动运行 |
 | 完成后 | 可选自动提交、回写 Jira，随任务保存，见“完成后自动提交与回写 Jira” |
 
 定时任务只在 orcha 运行时才会执行：
@@ -150,7 +152,7 @@ Windows 上可能遇到的问题：
 ```
 orcha schedule list
 orcha schedule add --name "工作日巡检" --cwd D:\code\app --workflow quick --task "检查并修复 lint" --weekdays 09:00
-orcha schedule add ... --daily 21:00 | --every 3 | --at 2026-11-25T09:00 | --cron "0 9 * * 1-5"   加 --wait 表示等我拍板；加 --branch [名称] / --commit / --jira 表示自动建需求分支 / 提交 / 回写 Jira
+orcha schedule add ... --daily 21:00 | --every 3 | --at 2026-11-25T09:00 | --cron "0 9 * * 1-5"   加 --wait 表示等我拍板；加 --split-jira --jql "<JQL>" 表示按 Jira 一单一 run 拆单；加 --branch [名称] / --commit / --jira 表示自动建需求分支 / 提交 / 回写 Jira
 orcha schedule rm|enable|disable <id>
 ```
 
@@ -183,9 +185,11 @@ orcha 支持统一管理需求分支、完成后自动提交推送和回写 Jira
 
 | 运行结束状态 | 需求分支 | 自动提交 / 推送 | 回写 Jira |
 | --- | --- | --- | --- |
-| 完成 | 是（若启用） | 是（若勾选 `--commit`，推送新分支） | 是（若勾选 `--jira`） |
-| 完成（未达标）：循环到上限仍未满足结束条件 | 是（若启用） | 开启“未达标时本地提交”时仅本地提交，**不推送** | 否 |
-| 失败、已停止 | 仅编码前已切的单仓库保留在新分支；其余可在「记录」页点“建分支 / 提交”补做 | 否（可在「记录」页补做） | 否 |
+| 完成（`done`） | 是（若启用） | 是（若勾选 `--commit`，推送新分支） | 是（若勾选 `--jira`） |
+| 完成（AI拍板）（`done-arbitrated`）：循环上限后由独立跨工具 AI 仲裁批准带风险通过 | 是（若启用） | 是（无论 `quick` 或 `team`，同 `done` 完整提交并推送） | 是（若勾选 `--jira`，同 `done` 完整回写并流转） |
+| 完成（未达标）（`done-unmet`）：循环到上限仍未满足结束条件 | 是（若启用） | 开启“未达标时本地提交”时仅本地提交，**不推送** | 否 |
+| 待拍板（`awaiting-approval`）：仲裁触发红线或未收敛，升级人工拍板 | 保留已切分支，待人工续跑 | 否（待人工拍板续跑完成后执行） | 否 |
+| 失败、已停止、已中断 | 仅编码前已切的单仓库保留在新分支；其余可在「记录」页点“建分支 / 提交”补做 | 否（可在「记录」页补做） | 否 |
 | `--dry-run` | 否（仅打印计划分支名） | 否 | 否 |
 
 收尾失败只记录在 `post.md` 里并在界面提示，不改变运行的完成状态。勾选了却没能执行（没找到 git 仓库、没识别到编号、Jira 配置不全）时，时间线上收尾步骤也标为失败。收尾过程中点“停止”，运行记为已停止。
@@ -330,17 +334,25 @@ WUYE-124 未修复：缺少接口耗时数据
 
 - **team**（需要你的 Claude Code 装了 OMC）：
   1. **需求规格**：以 `/oh-my-claudecode:deep-interview {{task}}` 打开 Claude，你直接对话，访谈结果从 `.omc/specs/` 收集，保存为 `docs/orcha/SPEC.md`。无人值守时跳过访谈，由 Claude 根据需求和素材写规格并列出它的假设。
-  2. **共识方案**（仿 ralplan，最多 3 轮）：Gemini 先独立出一份方案；每轮 Planner（Claude）写或修订实施方案、前端设计稿、前后端接口约定，Architect（Claude）做架构审查和反方论证，Gemini 审交互和文案，Critic（GPT）做对抗审核，给出 `VERDICT: APPROVE` 才结束。
-  3. **你拍板**：一次看方案、设计稿、接口约定和 Critic 结论。提意见时选退回到哪里：“改方案 / 设计稿 / 接口约定”会带着意见重跑共识循环；“需求理解有偏差”会先按意见修订 SPEC.md，再重跑共识循环。重做的结果都会再经 Critic 审核才回到你这里。
-  4. **自动执行**（拍板通过后不再打扰你）：Claude 以 `/oh-my-claudecode:ralph` 写后端，Gemini 写前端，在独立 worktree 里并行；然后 Claude 验收、GPT 审查和修复、自动检查、交付汇报。执行中遇到的问题按默认处理，记录在 `docs/orcha/ISSUES.md`，汇报里单列。
-- **quick**：claude 实现 → codex 审核 → 你确认，不做访谈和方案。
+  2. **共识方案**（仿 ralplan，最多 3 轮）：
+     - Gemini 先独立出一份方案并落盘到 `docs/orcha/PLAN-GEMINI.md`，不全文内联到后续提示词；
+     - **第 1 轮**：Planner（Claude）全新会话写出 `docs/orcha/PLAN.md`、`DESIGN.md`、`API.md`（每份 ≤ 40KB、验收清单统一放在 `API.md`、版本号仅在文件头、禁止抄录源码），若发现 SPEC 存在口径冲突或遗漏则写入 `docs/orcha/SPEC-AMENDMENTS.md`；Architect（Claude）只在第 1 轮运行，完成架构核查并落盘代码事实索引 `docs/orcha/CODEFACTS.md`（每条带 `file:line`）；Gemini 审交互和文案（按 `fileHas('docs/orcha/PLAN.md', '无前端改动')` 按需触发）；Critic（GPT）对照 `SPEC.md + SPEC-AMENDMENTS.md` 审查，给每条意见打上 `【前端】`/`【后端】` 标签；
+     - **第 2 轮起**：Planner / Design / API 改为就地编辑（`mode: "edit"` + `docsOnly: true`，不触发建分支），只输出《审查意见处理表》；Design 和 UX 复审仅在 Critic 含 `【前端】` 标签时触发；orcha 每轮结束自动保存 `docs/orcha/*.md` 快照并生成差量 `{{docDiff}}`，Critic 第 2 轮起做差量复审且新问题仅 P0 才阻断。
+  3. **你拍板**：`gate-plan` 通过 `files` 直接展示磁盘最新文档（`PLAN.md`、`DESIGN.md`、`API.md`、`SPEC-AMENDMENTS.md`）和 Critic 结论。提意见时选退回到哪里：“改方案 / 设计稿 / 接口约定”会带着意见重跑共识循环；“需求理解有偏差”会先按意见修订 `SPEC.md`，再重跑共识循环。
+  4. **自动执行**（拍板通过后不再打扰你）：Claude 以 `/oh-my-claudecode:ralph` 写后端，Gemini 写前端，在独立 worktree 里并行；然后 Claude 验收、GPT 审查和修复（`fix` 采用全新短会话 + `{{diff}}` + 调用链检查）、自动检查、交付汇报。执行中遇到的问题按默认处理，记录在 `docs/orcha/ISSUES.md`，汇报里单列。
+- **quick**：claude 实现 → codex **分级门禁审核**（仅需求范围内 P0/P1 判 `VERDICT: FAIL`，P2 与无法验证风险不阻断；直接读取 `{{diff}}` 与实现方交付说明）→ 你确认；需要修复时 `fix` 采用**全新短会话**（去掉跨步会话续接），读取 `{{diff}}`、`.omc/jira-fix-bug/<KEY>/T1~T4` 分析文件并先列调用链/写入点再改代码。实现与修复步骤均声明了 `reviewedBy: "review"`，避免步内再重复派发对抗复审子代理。
+- **循环上限与 AI 独立仲裁**（无人值守 / `autoAfter` 静默阶段）：当 `loop` 跑满上限仍未通过时，orcha 自动调用**异工具独立仲裁者**（新会话，禁止与作者同工具）审查剩余阻断项：
+  - `APPROVE_WITH_RISKS`：将接受的风险与缓解措施写入 `docs/orcha/DECISIONS.md`，本次运行记为 **完成（AI拍板）（`done-arbitrated`）**，并照常执行完整提交、推送和 Jira 回写（`quick` 与 `team` 一致）；
+  - `ONE_MORE_ROUND`：允许再修 1 轮（最多追加 1 次），仍未通过则升级人工；
+  - `ESCALATE`：直接升级人工，记为 **待拍板（`awaiting-approval`）** 并释放并发槽，等你确认后从「记录」页继续执行；
+  - **红线兜底**：阻断项命中资金/支付/退款/权限/鉴权/安全/删表/迁移/破坏性兼容等关键词，或存在未拍板的 `docs/orcha/SPEC-AMENDMENTS.md` 时，强制兜底升级为 `ESCALATE`，不允许 AI 自行放行。
 - 自定义：`orcha wf init team` 复制到项目里，改 `roles` 换人，改 `steps` 换流程。用户自定义的工作流（包括自己保留的 `default`）放在项目 `.orcha/workflows/` 或 `~/.orcha/workflows/` 中仍可正常使用。
 
 ## 工作流 JSON 参考
 
 一个工作流就是一个 JSON 文件：`roles` 决定谁干哪类活，`steps` 决定做什么。查找顺序为：项目 `.orcha\workflows\` → `%USERPROFILE%\.orcha\workflows\` → 内置。新建一个文件就多一个工作流。
 
-顶层字段：`name`、`description`、`roles`（角色 → 工具id，`@main` 表示主工具）、`askUser`（后台子 agent 是否可以向你提问，默认 true）、`dirs`（额外代码目录，相对路径以项目文件夹为基准，和运行时添加的代码目录合并）、`autoAfter`（顶层步骤 id，见下）、`branch`（默认需求分支配置：`{ "auto": true, "prefix": "feature/", "onUnmet": "local-commit" }`；步骤输出 `[[BRANCH]]分支名[[/BRANCH]]` 可建议分支名并在拍板弹窗确认）、`steps`。
+顶层字段：`name`、`description`、`roles`（角色 → 工具id，`@main` 表示主工具）、`models`（角色或工具 id → 模型名，透传给 `modelArgs`）、`expectModel`（主会话期望模型名，用于漂移检测）、`budget`（默认步骤预算 `{ "maxTokens": ..., "maxRequests": ..., "warnRatio": 0.8 }`）、`askUser`（后台子 agent 是否可以向你提问，默认 true）、`dirs`（额外代码目录，相对路径以项目文件夹为基准，和运行时添加的代码目录合并）、`autoAfter`（顶层步骤 id，见下）、`branch`（默认需求分支配置：`{ "auto": true, "prefix": "feature/", "onUnmet": "local-commit" }`；步骤输出 `[[BRANCH]]分支名[[/BRANCH]]` 可建议分支名并在拍板弹窗确认）、`steps`。
 
 `autoAfter`：这个顶层步骤（通常是方案拍板）通过后，进入**自动执行阶段**，之后不再打扰你：
 - 后台子 agent 不再提问，提示词改为“按最合理的默认做法继续，记录到 `docs/orcha/ISSUES.md`”；
@@ -357,9 +369,9 @@ WUYE-124 未修复：缺少接口耗时数据
 | `agent` | `role` 或 `tool`、`prompt` | 一个后台子 agent 执行。不写 type 时默认是它 |
 | `parallel` | `roles` 或 `tools`、`prompt` | 多个后台子 agent 同时做同一任务，用于交叉验证。只能只读 |
 | `interactive` | `role` 或 `tool`、`prompt`，可选 `output` | 前台子 agent，你直接对话；退出后收集结果文件 |
-| `approve` | `review`：被审步骤 id，可选 `redo` | 你拍板。`review` 可以写成数组，几个步骤的结果合在一起给你看（这时不能直接编辑）。`redo` 是退回点列表 `[{ "to": "步骤id", "label": "按钮文字" }]`，提意见时选退回到哪一步，退回目标必须和拍板步骤在同一层；不写时退回到被审步骤 |
+| `approve` | `review` 或 `files`，可选 `redo` | 你拍板。`review` 可以写成步骤 id 或数组；`files` 为磁盘文件路径数组（如 `["docs/orcha/PLAN.md"]`），配置后直接读取磁盘最新内容展示，可与 `review` 组合。`redo` 是退回点列表 `[{ "to": "步骤id", "label": "按钮文字" }]`，提意见时选退回到哪一步，退回目标必须和拍板步骤在同一层；不写时退回到被审步骤 |
 | `write` | `from`、`to` | 把某步结果保存成文件。`from` 可以写成数组，取第一个有内容的步骤 |
-| `loop` | `steps`、`until`，可选 `max`（默认 3） | 重复执行内层步骤，直到 `until` 为真；到上限时问你：再来一轮、接受现状继续，或终止。选“接受现状”（无人值守时自动选它）的运行会记为“完成（未达标）” |
+| `loop` | `steps`、`until`，可选 `max`（默认 3） | 重复执行内层步骤，直到 `until` 为真；到上限时有人值守问你（再来一轮 / 接受现状继续 / 终止），无人值守/静默阶段由独立跨工具 AI 仲裁（`APPROVE_WITH_RISKS` 记 `done-arbitrated` / `ONE_MORE_ROUND` / `ESCALATE` 记 `awaiting-approval`） |
 
 ### 通用字段
 
@@ -368,6 +380,11 @@ WUYE-124 未修复：缺少接口耗时数据
 | `id` / `title` | 步骤标识和显示名 |
 | `prompt` | 提示词；写成字符串数组时，每项一行 |
 | `mode` | `read`（默认）或 `edit`（追加该工具的改代码权限参数） |
+| `docsOnly` | `true` 时表示该编辑步骤只改文档，不触发需求分支准备，也不追加代码收尾规则 |
+| `reviewedBy` | 显式声明承担本步独立审查的外层步骤 id（如 `"review"`）。填写后向提示词追加审查归属与 `bug-fix 3.4` 降级条款，避免步内重复派发对抗复审子代理 |
+| `model` | 步骤级显式模型名（优先级：`step.model` ＞ `wf.models[role/tool]` ＞ 工具配置 `model`），经工具的 `modelArgs` 展开传给 CLI |
+| `expectModel` | 期望的主会话模型名（字符串或数组，支持子串匹配）。仅检查主会话消息（忽略子代理换模型）；有人值守漂移告警，无人值守立即终止并记 `stopReason: "provider-drift"` |
+| `budget` / `maxTokens` / `maxRequests` | 步骤预算护栏（默认关闭）：`{ "maxTokens": 500000, "maxRequests": 80, "warnRatio": 0.8 }`。接近阈值（默认 80%）发出告警，超过硬阈值强制终止并记 `stopReason: "budget"` |
 | `when` | 条件，不满足就跳过这一步 |
 | `use` | 建议子 agent 使用的 skill / 命令 / MCP（不限制其他能力） |
 | `expect` | 后台步骤的输出校验：`{ "includes": "必须出现的文字"（可为数组）, "minChars": 最少字数 }`。不合格时自动重跑一次并提醒它输出完整交付物，还不合格按执行失败处理，不会把进度说明之类的内容存成文档 |
@@ -383,11 +400,11 @@ WUYE-124 未修复：缺少接口耗时数据
 ### when 条件
 
 - `"confirm:要做前端吗？"`：运行到这一步时问你 y/n。
-- 其他情况写表达式，可用：`has('步骤id','文字')`、`output('步骤id')`、`ran('步骤id')`、`changed('src/web/')`（git 工作区在该路径下有改动）、`task`、`iter`（当前循环轮次）、`redo`（拍板时选的退回目标步骤 id，拍板通过后清空）。例如：`"!has('plan','无前端改动')"`、`"redo === 'spec-revise'"`。
+- 其他情况写表达式，可用：`has('步骤id','文字')`、`output('步骤id')`、`ran('步骤id')`、`changed('src/web/')`（git 工作区在该路径下有改动）、`fileHas('docs/orcha/PLAN.md','无前端改动')`（磁盘文件是否包含文本）、`fileExists('docs/orcha/SPEC-AMENDMENTS.md')`、`task`、`iter`（当前循环轮次）、`redo`（拍板时选的退回目标步骤 id，拍板通过后清空）。例如：`"!fileHas('docs/orcha/PLAN.md','无前端改动')"`、`"redo === 'spec-revise'"`。
 
 ### 模板变量
 
-`{{task}}` 需求 · `{{feedback}}` 你在拍板时写的重做意见 · `{{steps.<id>.output}}` 某步的结果 · `{{steps.<id>.outputs.<工具>}}` 并行步骤中某个工具的结果 · `{{iter}}` 循环轮次 · `{{runDir}}` 本次运行记录目录 · `{{outFile}}` interactive 步骤的结果文件路径。
+`{{task}}` 需求 · `{{feedback}}` 你在拍板时写的重做意见 · `{{steps.<id>.output}}` 某步的结果 · `{{steps.<id>.outputs.<工具>}}` 并行步骤中某个工具的结果 · `{{iter}}` 循环轮次 · `{{runDir}}` 本次运行记录目录 · `{{outFile}}` interactive 步骤的结果文件路径 · `{{diff}}` 相对运行前快照生成的代码 diff 文件路径 · `{{docDiff}}` 相对上一轮 `docs/orcha/*.md` 快照生成的文档差异文件路径。
 
 ### 子 agent 执行失败
 
@@ -426,14 +443,21 @@ qwen、copilot、cursor 也在识别列表里，但它们的调用参数没有�
 ```json
 {
   "overrides": {
-    "codex": { "args": ["exec", "-m", "<模型名>", "{{EDIT}}", "--skip-git-repo-check", "-"] },
+    "codex": { "model": "gpt-5.4" },
+    "claude": {
+      "env": {
+        "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "200000",
+        "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "75",
+        "CLAUDE_CODE_SUBAGENT_MODEL": "sonnet"
+      }
+    },
     "agy": { "promptVia": "stdin" }
   },
   "defaultTimeoutMin": 30
 }
 ```
 
-可以覆盖的字段有：`args`、`interactiveArgs`、`editArgs`、`dirArgs`、`resumeArgs`、`resumeTemplate`、`promptVia`（`stdin` / `file` / `arg`）、`stream`（`claude-json` / `codex-json` / `agy-json` / `opencode-json` / `gemini-json` / `copilot-json`）、`skillDirs`、`path`（手动指定可执行文件）。占位符 `{{EDIT}}` 在 edit 模式下会替换成 `editArgs`，`{{PROMPT}}` 会替换成提示词或“读文件”指令，`{{DIRS}}` 会对每个代码目录展开一次 `dirArgs`（其中 `{{DIR}}` 换成目录），`{{RESUME}}` 在续接会话时替换成 `resumeArgs`（其中 `{{SESSION}}` 换成会话 ID）。自己改 `args` 时记得保留 `{{DIRS}}` 和 `{{RESUME}}`。
+可以覆盖的字段有：`args`、`interactiveArgs`、`editArgs`、`dirArgs`、`modelArgs`（展开 `{{MODEL}}`，如 `["--model", "{{MODEL}}"]` 或 `["-m", "{{MODEL}}"]`）、`model`（工具默认模型名）、`sessionIdArgs`（前台交互步传给 Claude 用于用量回填）、`resumeArgs`、`resumeTemplate`、`env`（与内置 `env` 做深合并，保留 `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`，且**仅注入后台调用，不影响交互步**）、`promptVia`（`stdin` / `file` / `arg`）、`stream`（`claude-json` / `codex-json` / `agy-json` / `opencode-json` / `gemini-json` / `copilot-json`）、`skillDirs`、`path`（手动指定可执行文件）。占位符 `{{EDIT}}` 在 edit 模式下会替换成 `editArgs`，`{{MODEL}}` 在配置了模型时替换成 `modelArgs`，`{{PROMPT}}` 会替换成提示词或“读文件”指令，`{{DIRS}}` 会对每个代码目录展开一次 `dirArgs`（其中 `{{DIR}}` 换成目录），`{{RESUME}}` 在续接会话时替换成 `resumeArgs`（其中 `{{SESSION}}` 换成会话 ID）。自己改 `args` 时记得保留 `{{MODEL}}`、`{{DIRS}}` 和 `{{RESUME}}`。
 
 ### 同一个 CLI 配成不同模型：custom
 
@@ -479,5 +503,7 @@ qwen、copilot、cursor 也在识别列表里，但它们的调用参数没有�
 - **并行步骤不能改代码**：多个工具同时改同一个仓库会冲突，所以 orcha 会直接拒绝 `parallel` + `edit`。
 - **前台模式的第一条消息不能带换行**：工具是 `.cmd` 启动时（npm 安装的 CLI 通常是），换行会被替换成空格。长内容会自动改成“读取提示词文件”。
 - **费用统计**：只有 Claude 的事件流会返回费用；订阅制账号显示的是换算值，不是实际扣费。其他工具只统计次数和耗时。
-- **没有回写 Jira**：先看运行开始时的提示（配置不全、没识别到编号），再看本次是否有代码改动、运行是否为“完成”。Jira 返回 401 / 403 时会停止所有 Jira 操作，检查用户名和密码后再运行。
+- **模型/渠道漂移检测与操作约定**：`expectModel` 会监测主会话实际返回的 `message.model`（忽略子代理换模型）；但如果外部代理（如 CC Switch）切换了同名上游渠道且返回的模型名完全相同，事件流里不会留下切换痕迹（这是代理层的固有限制）。因此约定：**orcha 运行期间不要切换全局渠道**。
+- **429 / 1308 周期限额自动等待**：当上游返回带重置时间的 429/1308 限额错误时，orcha 自动解析重置时刻（按本地 `+08:00`）、发出「限额等待至 HH:mm」状态、可随时手动停止，并在到点后用原会话 ID 续接恢复，不重跑已做过的工作。
+- **没有回写 Jira**：先看运行开始时的提示（配置不全、没识别到编号），再看本次是否有代码改动、运行是否为“完成”或“完成（AI拍板）”。Jira 返回 401 / 403 时会停止所有 Jira 操作，检查用户名和密码后再运行。
 - **已验证范围**：所有流程都在 Linux 上用模拟 CLI 测试过；尚未在真实 Windows 和真实 CLI 上跑过。第一次使用请先加 `--dry-run`，并用 `quick` 这类小工作流试跑。

@@ -1,23 +1,32 @@
 // 工作流引擎（主控 agent）——与界面无关，CLI 和桌面版共用。
-// 所有显示与交互都通过 ui 适配器完成（见 ui-cli.js / desktop/ui-gui.js）：
-//   显示：ui.event(type, data)   type: run-start | step | skip | info | tool-start | tool-line | tool-use | tool-meta | tool-done | done | error
+// 所有显示与交互都通过 ui 适配器完成（见 ui-cli.js / desktop/api.js）：
+//   显示：ui.event(type, data)   type: run-start | step | step-done | skip | info | tool-start | tool-line | tool-use | tool-meta | tool-done | quota-wait | artifact | done | error
 //   交互（均为 async）：
-//     ui.approve({stepId,title,content,file,editable,redo:[{to,label}]})
-//                                                   → {decision:'y'|'e'|'r'|'n', content?, feedback?, to?}（to：redo 里选的退回点）
+//     ui.approve({stepId,title,content,file,editable,redo:[{to,label}],branch?})
+//                                                   → {decision:'y'|'e'|'r'|'n', content?, feedback?, to?, branch?}（to：redo 里选的退回点）
 //     ui.answer({tool,stepId,questions})            → 文本，'auto' 表示按它的推荐
 //     ui.confirm({question})                        → boolean
 //     ui.choose({question, options:[{key,label}]})  → key
 //     ui.pickFile({title})                          → 路径或 null
 //     ui.interactive({tool,name,exe,args,cwd,promptFile,signal}) → 退出码（前台子 agent）
+//     ui.defer({stepId,title,reason,content,arbiter}) → 异步暂停（记录 awaiting-approval 并释放并发槽，不阻塞等待）
 //
 // 步骤类型：agent | parallel | interactive | approve | write | loop
 //   parallel 两种用法：
 //     roles/tools + prompt           多个工具做同一件事（只读，交叉验证）
 //     steps + isolation:"worktree"   多个不同的步骤同时做，各自在独立 git worktree 里改代码，完成后合并回工作区
-// 通用字段：id, title, when, role|tool, prompt, mode(read|edit), timeoutMin, ask, maxAsks, use, args, dirs（额外代码目录）, artifact（产出物名称）, session（跨步会话组名）
+//   approve 支持 review（步骤 id 或数组）和/或 files（磁盘路径数组，按文件为准展示）
+// 通用字段：id, title, when, role|tool, prompt, mode(read|edit), docsOnly（只改文档，不触发建分支与收尾规则）,
+//   model（步骤级模型名，经 tool.modelArgs 传入）, expectModel（主会话漂移校验）, reviewedBy（显式声明外层独立审查步骤 id）,
+//   budget（{maxTokens,maxRequests,warnRatio}）/ maxTokens / maxRequests（硬阈值终止记 stopReason='budget'）,
+//   timeoutMin, ask, maxAsks, use, args, dirs（额外代码目录）, artifact（产出物名称）, session（跨步会话组名）
 //   expect: { includes, minChars } 后台步骤的输出校验，不合格自动重跑一次（防止把进度说明当成交付物）
 //   session: 同名会话组内，工具和工作目录一致的后续步骤自动续接前序会话；未填时仅步内（追问/重做/不合格重试）复用，跨阶段默认隔离
-// 工作流字段 autoAfter: 顶层步骤 id。这一步通过后进入"自动执行阶段"：不再提问、不再拍板，一律按默认处理并记录
+// 模板变量：{{task}}, {{feedback}}, {{iter}}, {{runDir}}, {{outFile}}, {{diff}}（相对运行前快照 diff 文件路径）, {{docDiff}}（相对上一轮 docs/orcha 快照的文本差异）, {{steps.<id>.output}}
+// when/until 辅助函数：task, iter, redo, output(id), has(id, text), ran(id), changed(prefix), fileHas(path, text), fileExists(path)
+// 工作流字段：autoAfter（顶层步骤 id，通过后进入自动执行阶段）, models（角色/工具默认模型映射）, expectModel, budget, branch
+// 运行状态：running | done | done-arbitrated（AI 拍板通过，照常执行完整收尾）| done-unmet | awaiting-approval（升级人工拍板，可续跑）| failed | stopped
+// stopReason：user-stop | app-exit | crash | timeout | provider-drift | budget
 // 额外代码目录 = 工作流 dirs + 运行时 inputs.dirs + 步骤 dirs：通过工具的 dirArgs 授权访问，并写进提示词
 import fs from 'node:fs';
 import os from 'node:os';
@@ -788,8 +797,8 @@ async function callTool(toolId, basePrompt, env, info) {
     }
 
     const asked = useAsk && out.match(/\[\[ASK\]\]([\s\S]*?)(\[\[\/ASK\]\]|$)/);
-    // 输出校验：提问不算交付物，不校验
-    const bad = ran && !asked ? checkExpect(info.expect, out) : '';
+    // 输出校验：dry-run 和提问不算交付物，不校验
+    const bad = !env.dryRun && ran && !asked ? checkExpect(info.expect, out) : '';
     const ok = ran && !bad;
     if (!ok) {
       // 子 agent 失败（报错/超时/无输出/输出不合格）不能把它当成结果继续往下传
