@@ -6,7 +6,9 @@
 //   isError: boolean             事件流里是否显式报错
 //   errorText: string            流内错误说明
 //   tokens: { in, cacheRead, out, total } | null        本次调用的归一化 Token
-//   cumTokens: { in, cacheRead, out, total } | null     累计口径（codex/agy 跨 --resume 续接时用于算增量）
+//   cumTokens: { in, cacheRead, out, total } | null     累计口径（跨 --resume 续接时用于算增量）
+//   cumCost: number | null                              累计费用（无增量字段时跨续接算增量）
+//   partial: boolean | undefined                        无 result 事件时按消息兜底累加的标记
 
 /** 构造归一化 Token 对象：in = 未缓存输入（含 cache_creation），cacheRead = 缓存读，out = 输出（含推理） */
 export function makeTokens(inUncached = 0, cacheRead = 0, out = 0) {
@@ -51,9 +53,35 @@ function summarizeInput(inp = {}) {
   return s.length > 160 ? s.slice(0, 157) + '...' : s;
 }
 
+function sumModelUsageMap(map) {
+  const mus = map && typeof map === 'object' ? Object.values(map) : [];
+  if (!mus.length) return { tokens: null, cost: null };
+  let i = 0, c = 0, o = 0, cost = 0, hasCost = false;
+  for (const m of mus) {
+    if (!m || typeof m !== 'object') continue;
+    i += (m.inputTokens || 0) + (m.cacheCreationInputTokens || 0);
+    c += m.cacheReadInputTokens || 0;
+    o += m.outputTokens || 0;
+    if (typeof m.costUSD === 'number') { cost += m.costUSD; hasCost = true; }
+  }
+  return { tokens: makeTokens(i, c, o), cost: hasCost ? cost : null };
+}
+
 /** Claude Code（同时兼容 Cursor / Qwen 等相似 stream-json） */
-function claudeHandler(ui, tool, stepId, state) {
+function claudeHandler(ui, tool, stepId, state, prevCum = null, prevCumCost = null) {
   let lastText = '';
+  let hasResult = false;
+  let anonIdx = 0;
+  const msgUsage = new Map();
+  const sumFallbackUsage = () => {
+    let i = 0, c = 0, o = 0;
+    for (const u of msgUsage.values()) {
+      i += (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0);
+      c += u.cache_read_input_tokens || 0;
+      o += u.output_tokens || 0;
+    }
+    return makeTokens(i, c, o);
+  };
   return (stream, line) => {
     if (stream === 'stderr') return ui.event('tool-line', { tool, stepId, stream, text: line });
     let ev;
@@ -63,6 +91,19 @@ function claudeHandler(ui, tool, stepId, state) {
       const n = (x) => (Array.isArray(x) ? x.length : 0);
       ui.event('tool-meta', { tool, stepId, text: `模型 ${ev.model || '?'} · 工具 ${n(ev.tools)} · MCP ${n(ev.mcp_servers)} · 斜杠命令/skill ${n(ev.slash_commands) + n(ev.skills)} · 插件 ${n(ev.plugins)}` });
     } else if (ev.type === 'assistant') {
+      // 中断兜底：对全部 assistant 消息（含 parent_tool_use_id 不为空的子代理消息）按 message.id 去重累加 usage
+      const u = ev.message?.usage;
+      if (u && typeof u === 'object') {
+        const key = ev.message?.id || ev.uuid || `anon-${++anonIdx}`;
+        const tot = (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.output_tokens || 0);
+        const prev = msgUsage.get(key);
+        const prevTot = prev ? (prev.input_tokens || 0) + (prev.cache_creation_input_tokens || 0) + (prev.cache_read_input_tokens || 0) + (prev.output_tokens || 0) : -1;
+        if (tot >= prevTot) msgUsage.set(key, u);
+        if (!hasResult) {
+          const fb = sumFallbackUsage();
+          if (fb) { state.tokens = fb; state.partial = true; }
+        }
+      }
       const blocks = ev.message?.content;
       if (Array.isArray(blocks)) {
         const texts = [];
@@ -78,23 +119,34 @@ function claudeHandler(ui, tool, stepId, state) {
     } else if (ev.type === 'tool_call' && ev.subtype === 'started') {
       ui.event('tool-use', { tool, stepId, name: ev.tool_call?.name || ev.name || 'tool', detail: summarizeInput(ev.tool_call?.args || ev.args) });
     } else if (ev.type === 'result') {
+      hasResult = true;
+      delete state.partial;
       state.result = ev.result ?? lastText;
-      state.cost = ev.total_cost_usd ?? ev.cost_usd ?? state.cost ?? null;
       state.isError = !!ev.is_error;
       if (state.isError && ev.result) state.errorText = String(ev.result);
-      // 优先汇总 modelUsage（包含内部子代理）；没有再回退到 result.usage
-      const mus = ev.modelUsage && typeof ev.modelUsage === 'object' ? Object.values(ev.modelUsage) : [];
-      if (mus.length) {
-        let i = 0, c = 0, o = 0;
-        for (const m of mus) {
-          i += (m.inputTokens || 0) + (m.cacheCreationInputTokens || 0);
-          c += m.cacheReadInputTokens || 0;
-          o += m.outputTokens || 0;
-        }
-        state.tokens = makeTokens(i, c, o);
-      } else if (ev.usage) {
+
+      // 累计值（用于无 model_usage_since_last_result 的旧版 CLI 做差分）
+      const cumMap = sumModelUsageMap(ev.modelUsage);
+      let cumTokens = cumMap.tokens;
+      if (!cumTokens && ev.usage) {
         const u = ev.usage;
-        state.tokens = makeTokens((u.input_tokens || 0) + (u.cache_creation_input_tokens || 0), u.cache_read_input_tokens || 0, u.output_tokens || 0);
+        cumTokens = makeTokens((u.input_tokens || 0) + (u.cache_creation_input_tokens || 0), u.cache_read_input_tokens || 0, u.output_tokens || 0);
+      }
+      const rawCost = ev.total_cost_usd ?? ev.cost_usd ?? cumMap.cost ?? null;
+      state.cumTokens = cumTokens;
+      state.cumCost = rawCost;
+
+      // 1. 优先使用 result.model_usage_since_last_result（本次增量，含 costUSD）
+      const incMap = sumModelUsageMap(ev.model_usage_since_last_result);
+      if (incMap.tokens) {
+        state.tokens = incMap.tokens;
+        state.cost = incMap.cost ?? (rawCost != null ? (prevCumCost != null ? Math.max(0, rawCost - prevCumCost) : rawCost) : (state.cost ?? null));
+      } else if (cumTokens) {
+        // 2. 旧版 CLI 退回到 modelUsage 累计值减 prevCum
+        state.tokens = diffTokens(cumTokens, prevCum);
+        state.cost = rawCost != null ? (prevCumCost != null ? Math.max(0, rawCost - prevCumCost) : rawCost) : (state.cost ?? null);
+      } else {
+        state.cost = rawCost ?? state.cost ?? null;
       }
     }
   };
@@ -315,8 +367,8 @@ export function hasStreamParser(streamType) {
 }
 
 /** 创建对应工具的流事件处理器；未知或未配置 stream 时返回普通逐行输出处理器 */
-export function createStreamHandler(streamType, ui, tool, stepId, state, prevCum = null) {
+export function createStreamHandler(streamType, ui, tool, stepId, state, prevCum = null, prevCumCost = null) {
   const fn = HANDLERS[streamType];
-  if (fn) return fn(ui, tool, stepId, state, prevCum);
+  if (fn) return fn(ui, tool, stepId, state, prevCum, prevCumCost);
   return (stream, text) => ui.event('tool-line', { tool, stepId, stream, text });
 }

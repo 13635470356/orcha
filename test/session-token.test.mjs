@@ -40,6 +40,33 @@ const mkUi = () => { const ev = []; return { ev, event: (t, d) => ev.push([t, d]
   }));
   check('claude stream 解析', state.sessionId === 'cl-1' && state.result === 'final-cl' && state.cost === 1.23
     && state.tokens.in === 320 && state.tokens.cacheRead === 2000 && state.tokens.out === 80 && state.tokens.total === 2400, JSON.stringify(state));
+
+  // T1.2a: 续接调用优先使用 model_usage_since_last_result（增量 + costUSD）
+  const sInc = {};
+  const hInc = createStreamHandler('claude-json', mkUi(), 'claude', 's1b', sInc, state.cumTokens, state.cumCost);
+  hInc('stdout', JSON.stringify({
+    type: 'result', session_id: 'cl-1', result: 'turn2', total_cost_usd: 10.15, is_error: false,
+    modelUsage: { 'claude-opus-5': { inputTokens: 1300, cacheCreationInputTokens: 20, cacheReadInputTokens: 5000, outputTokens: 180, costUSD: 10.15 } },
+    model_usage_since_last_result: { 'claude-opus-5': { inputTokens: 1000, cacheCreationInputTokens: 0, cacheReadInputTokens: 3000, outputTokens: 100, costUSD: 8.92 } },
+  }));
+  check('claude stream model_usage_since_last_result 增量统计', sInc.tokens?.in === 1000 && sInc.tokens?.cacheRead === 3000 && sInc.tokens?.out === 100 && sInc.tokens?.total === 4100 && Math.abs(sInc.cost - 8.92) < 1e-6, JSON.stringify(sInc));
+
+  // T1.2b: 旧版 CLI 无 model_usage_since_last_result 时用 modelUsage 与 total_cost_usd 做差
+  const sDiff = {};
+  const hDiff = createStreamHandler('claude-json', mkUi(), 'claude', 's1c', sDiff, state.cumTokens, state.cumCost);
+  hDiff('stdout', JSON.stringify({
+    type: 'result', session_id: 'cl-1', result: 'turn2-old', total_cost_usd: 3.23, is_error: false,
+    modelUsage: { 'claude-opus-5': { inputTokens: 800, cacheCreationInputTokens: 20, cacheReadInputTokens: 4000, outputTokens: 180 } },
+  }));
+  check('claude stream 无增量字段时按累计值做差', sDiff.tokens?.in === 500 && sDiff.tokens?.cacheRead === 2000 && sDiff.tokens?.out === 100 && sDiff.tokens?.total === 2600 && Math.abs(sDiff.cost - 2.0) < 1e-6, JSON.stringify(sDiff));
+
+  // T1.2c: 中断无 result 时按全部 assistant 消息（含子代理）去重累加并标 partial
+  const sPart = {};
+  const hPart = createStreamHandler('claude-json', mkUi(), 'claude', 's1d', sPart);
+  hPart('stdout', JSON.stringify({ type: 'assistant', parent_tool_use_id: null, message: { id: 'm1', usage: { input_tokens: 100, cache_read_input_tokens: 500, output_tokens: 20 } } }));
+  hPart('stdout', JSON.stringify({ type: 'assistant', parent_tool_use_id: null, message: { id: 'm1', usage: { input_tokens: 100, cache_read_input_tokens: 500, output_tokens: 50 } } })); // 同 id 覆盖为更完整值
+  hPart('stdout', JSON.stringify({ type: 'assistant', parent_tool_use_id: 'toolu_sub1', message: { id: 'm2', usage: { input_tokens: 200, cache_creation_input_tokens: 50, cache_read_input_tokens: 1000, output_tokens: 30 } } }));
+  check('claude stream 无 result 兜底去重累加（含子代理）', sPart.partial === true && sPart.tokens?.in === 350 && sPart.tokens?.cacheRead === 1500 && sPart.tokens?.out === 80 && sPart.tokens?.total === 1930, JSON.stringify(sPart));
 }
 
 // 2b. Codex (input_tokens 含 cached，且 resume 为累计值需做差)
@@ -172,8 +199,9 @@ process.stdin.on('end', () => {
   console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: sid, model: 'test-model', tools: [] }));
   console.log(JSON.stringify({ type: 'system', subtype: 'thinking_tokens', estimated_tokens: 1 }));
   console.log(JSON.stringify({
-    type: 'result', session_id: sid, result: reply, total_cost_usd: 0.1, is_error: false,
-    modelUsage: { 'test-model': { inputTokens: 100, cacheCreationInputTokens: 0, cacheReadInputTokens: 500, outputTokens: 20 } },
+    type: 'result', session_id: sid, result: reply, total_cost_usd: 0.1 * seq, is_error: false,
+    modelUsage: { 'test-model': { inputTokens: 100 * seq, cacheCreationInputTokens: 0, cacheReadInputTokens: 500 * seq, outputTokens: 20 * seq, costUSD: 0.1 * seq } },
+    model_usage_since_last_result: { 'test-model': { inputTokens: 100, cacheCreationInputTokens: 0, cacheReadInputTokens: 500, outputTokens: 20, costUSD: 0.1 } },
   }));
 });
 `);

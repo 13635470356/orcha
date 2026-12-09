@@ -265,7 +265,7 @@ async function callOnce(toolId, prompt, env, info) {
   const streamFile = hasParser ? path.join(runDir, 'outputs', `${base}.stream.jsonl`) : null;
   const rawLog = streamFile ? fs.createWriteStream(streamFile) : null;
   const fullStreamLog = !!cfg.fullStreamLog;
-  const handle = createStreamHandler(def.stream, ui, toolId, info.stepId, state, resumeSess?.cumTokens || null);
+  const handle = createStreamHandler(def.stream, ui, toolId, info.stepId, state, resumeSess?.cumTokens || null, resumeSess?.cumCost ?? null);
   const onLine = rawLog
     ? (stream, line) => {
       if (stream === 'stderr') rawLog.write(JSON.stringify({ orcha_stderr: line }) + '\n');
@@ -285,7 +285,7 @@ async function callOnce(toolId, prompt, env, info) {
   fs.writeFileSync(outFile, out);
   const ok = !res.timedOut && res.code === 0 && !state.isError && !!out;
   const sessionId = state.sessionId || resumeSess?.id || null;
-  Object.assign(call, { outFile, streamFile, ok, ms, cost: state.cost ?? null, tokens: state.tokens ?? null, sessionId, timedOut: res.timedOut }); saveRun(env);
+  Object.assign(call, { outFile, streamFile, ok, ms, cost: state.cost ?? null, tokens: state.tokens ?? null, ...(state.partial ? { partial: true } : {}), sessionId, timedOut: res.timedOut }); saveRun(env);
   ui.event('tool-done', { tool: toolId, stepId: info.stepId, ok, ms, code: res.code, timedOut: res.timedOut, cost: state.cost ?? null, tokens: state.tokens ?? null, sessionId, resumed: call.resumed, outFile });
   recordStat({
     workflow: env.wfName, step: info.stepId, role: info.role, tool: toolId, kind: 'headless', mode: info.mode, round: info.round || 0, ms, ok, code: res.code, timedOut: res.timedOut, outChars: out.length,
@@ -294,7 +294,7 @@ async function callOnce(toolId, prompt, env, info) {
     resumed: call.resumed,
   });
   const err = res.timedOut ? '超时' : state.isError ? (state.errorText || out || (res.stderr || '').trim()) : (res.stderr || '').trim() || (res.code !== 0 ? `退出码 ${res.code}` : '');
-  return { out, ok, err, sessionId, cumTokens: state.cumTokens || resumeSess?.cumTokens || null };
+  return { out, ok, err, sessionId, cumTokens: state.cumTokens || resumeSess?.cumTokens || null, cumCost: state.cumCost ?? resumeSess?.cumCost ?? null };
 }
 
 // 并行子 agent 同时提问时，排队一个一个问你
@@ -335,9 +335,9 @@ async function callTool(toolId, basePrompt, env, info) {
     return s && s.id && s.tool === toolId && s.cwd === cwdId ? s : null;
   };
   let curSess = resumable ? (matchSess(groupKey) || (info.isRedo ? matchSess(stepKey) : null)) : null;
-  const saveSess = (sessionId, cumTokens) => {
+  const saveSess = (sessionId, cumTokens, cumCost) => {
     if (!sessionId) return;
-    curSess = { id: sessionId, tool: toolId, cwd: cwdId, cumTokens: cumTokens || null };
+    curSess = { id: sessionId, tool: toolId, cwd: cwdId, cumTokens: cumTokens || null, cumCost: cumCost ?? null };
     env.sessions[stepKey] = curSess;
     if (groupKey) env.sessions[groupKey] = curSess;
     saveRun(env);
@@ -369,10 +369,10 @@ async function callTool(toolId, basePrompt, env, info) {
       sendPrompt = fullPrompt;
     }
 
-    const { out, ok: ran, err, sessionId, cumTokens } = await callOnce(toolId, sendPrompt, env, {
+    const { out, ok: ran, err, sessionId, cumTokens, cumCost } = await callOnce(toolId, sendPrompt, env, {
       ...info, dirs, round, retry, resumeSession: useResume ? curSess : null,
     });
-    if (ran && sessionId) saveSess(sessionId, cumTokens);
+    if (ran && sessionId) saveSess(sessionId, cumTokens, cumCost);
 
     // 续接已有会话失败时，自动丢弃坏会话并用完整提示词开新会话重试一次，绝不让流程挂掉
     if (!ran && useResume && !resumeFallbackTried) {
