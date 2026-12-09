@@ -712,6 +712,15 @@ const mkCfg = () => ({
     !planS.session && saveGem?.type === 'write' && saveGem?.to === 'docs/orcha/PLAN-GEMINI.md'
     && !allP.includes('{{steps.plan-gemini.output}}') && !allP.includes('{{steps.plan.output}}')
     && !allP.includes('{{steps.design.output}}') && !allP.includes('{{steps.api.output}}'));
+
+  // T3.2 校验：第 2 轮起就地修订（docsOnly: true, mode: edit）、save 仅首轮、gate-plan 用 files、fileHas 判定无前端改动
+  const reviseSteps = ['plan-revise', 'design-revise', 'api-revise'].map((id) => cons.find((s) => s.id === id));
+  const saveSteps = ['save-plan', 'save-design', 'save-api'].map((id) => cons.find((s) => s.id === id));
+  const gatePlan = teamWf.steps.find((s) => s.id === 'gate-plan');
+  check('T3.2 第 2 轮起就地修订与篇幅约束配置正确',
+    reviseSteps.every((s) => s && s.mode === 'edit' && s.docsOnly === true && s.when.includes('iter > 1') && s.expect?.includes === '审查意见处理')
+    && saveSteps.every((s) => s && s.when.includes('iter === 1'))
+    && Array.isArray(gatePlan.files) && gatePlan.files.includes('docs/orcha/PLAN.md'));
 }
 
 fs.rmSync(tmp, { recursive: true, force: true });

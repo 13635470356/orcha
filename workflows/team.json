@@ -94,29 +94,21 @@
       "steps": [
         {
           "id": "plan",
-          "title": "Planner：实施方案",
+          "title": "Planner：实施方案（首轮）",
           "role": "lead",
+          "when": "iter === 1",
           "reviewedBy": "critic",
           "expect": { "includes": "# 实施方案", "minChars": 800 },
           "prompt": [
             "你是 Planner。根据 docs/orcha/SPEC.md（需求规格）、docs/orcha/PLAN-GEMINI.md（Gemini 独立方案，如有）、需求素材和项目代码，输出《实施方案》（Markdown），第一行必须是：# 实施方案",
+            "【篇幅与单一事实源约束】本文档严格控制在 40KB 以内；版本号只写在文件头一行，不要跨文档互引版本号；验收清单统一只放在 docs/orcha/API.md，本文不重复列验收清单；禁止大段抄录现有源码，只写 file:line 引用与改动要点。",
             "先用 3~5 句话说清楚要做什么、对使用者有什么影响，再写：目标与范围（做/不做）、整体设计、后端改动、前端改动、数据结构与数据库变更、风险与回滚、任务拆分（后端/前端分开，每条可独立验收）。",
             "后端由 Claude、前端由 Gemini 在各自独立的代码副本里同时开发，前后端要改哪些文件要分清，尽量不要让两边改同一个文件。",
             "如果本需求不涉及前端界面，在标题下单独写一行：无前端改动。",
             "Gemini 的独立方案见 docs/orcha/PLAN-GEMINI.md（只作参考）：逐条甄别，采纳真正更好的，文末附\"## 采纳说明\"表格：条目 | 采纳自（Claude / Gemini / 合并）| 没采纳的为什么。",
-            "如果存在上一版 docs/orcha/PLAN.md 与下方本轮审查意见，请先读取 docs/orcha/PLAN.md 并在其基础上逐条处理【必须修改】，文末附\"## 审查意见处理\"：意见 | 处理（已改 / 不认同及理由）。不要修改任何文件。",
-            "如需建议需求分支名，可在文末单独一行输出：[[BRANCH]]feature/<需求编号或简短描述>[[/BRANCH]]（可选，不写则由 orcha 自动生成）。",
+            "如需建议需求分支名，可在文末单独一行输出：[[BRANCH]]feature/<需求编号或简短描述>[[/BRANCH]]（可选，不写则由 orcha 自动生成）。不要修改任何文件。",
             "",
             "需求：{{task}}",
-            "",
-            "上一轮 Architect 审查（为空则忽略）：",
-            "{{steps.architect.output}}",
-            "",
-            "上一轮 Gemini 体验审查（为空则忽略）：",
-            "{{steps.ux-review.output}}",
-            "",
-            "上一轮 Critic 审核（为空则忽略）：",
-            "{{steps.critic.output}}",
             "",
             "需求方的修改意见（为空则忽略）：{{feedback}}"
           ]
@@ -125,31 +117,51 @@
           "id": "save-plan",
           "title": "保存实施方案",
           "type": "write",
+          "when": "iter === 1",
           "from": "plan",
           "to": "docs/orcha/PLAN.md",
           "artifact": "实施方案"
         },
         {
-          "id": "design",
-          "title": "Planner：前端设计稿",
+          "id": "plan-revise",
+          "title": "Planner：就地修订实施方案",
           "role": "lead",
+          "mode": "edit",
+          "docsOnly": true,
+          "when": "iter > 1",
           "reviewedBy": "critic",
-          "when": "!has('plan', '无前端改动')",
-          "expect": { "includes": "# 前端设计稿", "minChars": 500 },
-          "use": ["frontend-design:frontend-design（视觉与交互设计）", "figma 相关 skill / MCP（读取原型）"],
+          "expect": { "includes": "审查意见处理" },
           "prompt": [
-            "根据 docs/orcha/PLAN.md、docs/orcha/SPEC.md 和需求素材里的原型（如有，以原型为准），输出《前端设计稿》（Markdown），第一行必须是：# 前端设计稿",
-            "内容：页面与布局、组件清单、每个状态（空/加载/错误/无权限/成功）、交互流程与反馈、视觉规范（沿用项目现有风格），以及界面上出现的全部文案（按钮、提示、报错、空状态），每条文案标编号。",
-            "如果存在上一版 docs/orcha/DESIGN.md 与下方审查意见，请先读取 docs/orcha/DESIGN.md 并在其基础上逐条处理，文末附\"## 审查意见处理\"。不要修改任何文件。",
+            "你是 Planner，现在是第 {{iter}} 轮修订。请直接用编辑工具就地修改 docs/orcha/PLAN.md（只改审查意见涉及的对应条款，不要整篇重写，不要修改业务代码）。",
+            "【篇幅与单一事实源约束】修改后 docs/orcha/PLAN.md 保持 ≤ 40KB；版本号只更新文件头；验收清单只放 docs/orcha/API.md；禁止抄录源码。",
+            "最终回复只输出《## 审查意见处理表》（列：意见 | 处理（已改 / 不认同及理由）| 修改位置），总字数控制在 15KB 以内，不要把 PLAN 全文再输出一遍。",
             "",
-            "需求：{{task}}",
+            "上一轮 Architect 审查（为空则忽略）：",
+            "{{steps.architect.output}}",
             "",
             "上一轮 Gemini 体验审查（为空则忽略）：",
             "{{steps.ux-review.output}}",
             "",
-            "上一轮 Architect / Critic 意见（为空则忽略）：",
-            "{{steps.architect.output}}",
+            "上一轮 Critic 审核：",
             "{{steps.critic.output}}",
+            "",
+            "需求方的修改意见（为空则忽略）：{{feedback}}"
+          ]
+        },
+        {
+          "id": "design",
+          "title": "Planner：前端设计稿（首轮）",
+          "role": "lead",
+          "reviewedBy": "critic",
+          "when": "iter === 1 && !fileHas('docs/orcha/PLAN.md', '无前端改动')",
+          "expect": { "includes": "# 前端设计稿", "minChars": 500 },
+          "use": ["frontend-design:frontend-design（视觉与交互设计）", "figma 相关 skill / MCP（读取原型）"],
+          "prompt": [
+            "根据 docs/orcha/PLAN.md、docs/orcha/SPEC.md 和需求素材里的原型（如有，以原型为准），输出《前端设计稿》（Markdown），第一行必须是：# 前端设计稿",
+            "【篇幅与单一事实源约束】本文档严格控制在 40KB 以内；版本号只写在文件头；验收清单只放 docs/orcha/API.md；禁止抄录源码。",
+            "内容：页面与布局、组件清单、每个状态（空/加载/错误/无权限/成功）、交互流程与反馈、视觉规范（沿用项目现有风格），以及界面上出现的全部文案（按钮、提示、报错、空状态），每条文案标编号。不要修改任何文件。",
+            "",
+            "需求：{{task}}",
             "",
             "需求方的修改意见（为空则忽略）：{{feedback}}"
           ]
@@ -161,24 +173,43 @@
           "from": "design",
           "to": "docs/orcha/DESIGN.md",
           "artifact": "设计稿",
-          "when": "!has('plan', '无前端改动')"
+          "when": "iter === 1 && !fileHas('docs/orcha/PLAN.md', '无前端改动')"
+        },
+        {
+          "id": "design-revise",
+          "title": "Planner：就地修订前端设计稿",
+          "role": "lead",
+          "mode": "edit",
+          "docsOnly": true,
+          "reviewedBy": "critic",
+          "when": "iter > 1 && !fileHas('docs/orcha/PLAN.md', '无前端改动')",
+          "expect": { "includes": "审查意见处理" },
+          "prompt": [
+            "你是 Planner，现在是第 {{iter}} 轮修订。请直接就地修改 docs/orcha/DESIGN.md（只改审查意见涉及的条款，不整篇重写，不改业务代码，保持 ≤ 40KB，版本号只改文件头）。",
+            "最终回复只输出《## 审查意见处理表》（意见 | 处理 | 修改位置），不要把 DESIGN 全文再输出一遍。",
+            "",
+            "上一轮 Gemini 体验审查（为空则忽略）：",
+            "{{steps.ux-review.output}}",
+            "",
+            "上一轮 Critic 审核：",
+            "{{steps.critic.output}}",
+            "",
+            "需求方的修改意见（为空则忽略）：{{feedback}}"
+          ]
         },
         {
           "id": "api",
-          "title": "Planner：前后端接口约定",
+          "title": "Planner：前后端接口约定（首轮）",
           "role": "lead",
+          "when": "iter === 1",
           "reviewedBy": "critic",
           "expect": { "includes": "# 前后端接口约定", "minChars": 800 },
           "prompt": [
             "根据 docs/orcha/PLAN.md 和 docs/orcha/DESIGN.md（如有），输出《前后端接口约定》（Markdown），第一行必须是：# 前后端接口约定",
+            "【篇幅与单一事实源约束】本文档严格控制在 40KB 以内；版本号只写在文件头；本文档是全项目唯一的验收标准清单来源；禁止大段抄录源码。",
             "后端由 Claude、前端由 Gemini 在各自独立的代码副本里【同时】开发，彼此看不到对方的代码，只看这份文档和代码，所以要精确、无歧义：",
             "背景（一两句）、后端要改/新建的文件范围、前端要改/新建的文件范围（尽量不要让两边改同一个文件）、接口定义（路径、方法、请求/响应字段与类型、错误码、分页规则）、数据结构与数据库变更、边界条件、验收标准（可直接写成测试用例的条目，前后端分开）、明确不要做的事。",
-            "如果本需求不涉及前端，只写后端部分。",
-            "如果存在上一版 docs/orcha/API.md 与下方审查意见，请先读取 docs/orcha/API.md 并在其基础上逐条处理，文末附\"## 审查意见处理\"。不要修改任何文件。",
-            "",
-            "上一轮 Architect / Critic 意见（为空则忽略）：",
-            "{{steps.architect.output}}",
-            "{{steps.critic.output}}",
+            "如果本需求不涉及前端，只写后端部分。不要修改任何文件。",
             "",
             "需求方的修改意见（为空则忽略）：{{feedback}}"
           ]
@@ -187,9 +218,29 @@
           "id": "save-api",
           "title": "保存接口约定",
           "type": "write",
+          "when": "iter === 1",
           "from": "api",
           "to": "docs/orcha/API.md",
           "artifact": "接口约定"
+        },
+        {
+          "id": "api-revise",
+          "title": "Planner：就地修订接口约定",
+          "role": "lead",
+          "mode": "edit",
+          "docsOnly": true,
+          "when": "iter > 1",
+          "reviewedBy": "critic",
+          "expect": { "includes": "审查意见处理" },
+          "prompt": [
+            "你是 Planner，现在是第 {{iter}} 轮修订。请直接就地修改 docs/orcha/API.md（只改审查意见涉及的条款，不整篇重写，不改业务代码，保持 ≤ 40KB，版本号只改文件头，保持与 PLAN.md/DESIGN.md 字段一致）。",
+            "最终回复只输出《## 审查意见处理表》（意见 | 处理 | 修改位置），不要把 API 全文再输出一遍。",
+            "",
+            "上一轮 Critic 审核：",
+            "{{steps.critic.output}}",
+            "",
+            "需求方的修改意见（为空则忽略）：{{feedback}}"
+          ]
         },
         {
           "id": "architect",
@@ -210,7 +261,7 @@
           "title": "Gemini：交互和文案审查",
           "role": "creative",
           "ask": false,
-          "when": "!has('plan', '无前端改动')",
+          "when": "!fileHas('docs/orcha/PLAN.md', '无前端改动')",
           "prompt": [
             "你是交互和文案顾问，只提建议不要修改任何文件。从使用者的角度审 docs/orcha/DESIGN.md（前端设计稿），对照需求素材里的原型（如有）：",
             "1. 交互：哪里会让人困惑、多余的步骤、缺少的反馈或状态；",
@@ -246,7 +297,8 @@
       "id": "gate-plan",
       "title": "你来拍板：方案、设计稿、接口约定",
       "type": "approve",
-      "review": ["plan", "design", "api", "critic"],
+      "files": ["docs/orcha/PLAN.md", "docs/orcha/DESIGN.md", "docs/orcha/API.md"],
+      "review": ["critic"],
       "redo": [
         { "to": "consensus", "label": "改方案 / 设计稿 / 接口约定" },
         { "to": "spec-revise", "label": "需求理解有偏差：先修订需求规格" }
@@ -279,7 +331,7 @@
           "mode": "edit",
           "reviewedBy": "review",
           "timeoutMin": 240,
-          "when": "!has('plan', '无前端改动')",
+          "when": "!fileHas('docs/orcha/PLAN.md', '无前端改动')",
           "prompt": [
             "【前端任务】按 docs/orcha/PLAN.md 和 docs/orcha/DESIGN.md 完成前端页面、视觉、交互与动效；文案以设计稿定稿为准，界面以需求素材里的原型为准。",
             "后端由 Claude 在另一个代码副本里同时开发，你看不到他的代码：严格按 docs/orcha/API.md（前后端接口约定）对接，不要修改后端文件。",
