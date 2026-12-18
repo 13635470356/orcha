@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { HOME_DIR } from './config.js';
-import { getJiraConfig, searchIssues } from './jira.js';
+import { normalizePost } from './postrun.js';
 
 const FILE = () => path.join(HOME_DIR, 'schedules.json');
 const LOCK = () => path.join(HOME_DIR, 'scheduler.lock');
@@ -87,8 +87,17 @@ export function validateWhen(when) {
 }
 
 // ───────── 存储 ─────────
+// 已移除的旧版批量/拆单字段：读取时丢弃，保存时不再写回
+const LEGACY_KEYS = ['batchJira', 'groupMode', 'branchMode', 'semantic', 'integrationTestCmd', 'splitBy', 'jql'];
+function normalizeSchedule(x) {
+  const out = { ...x, post: normalizePost(x.post) };
+  for (const k of LEGACY_KEYS) delete out[k];
+  return out;
+}
 export function loadSchedules() {
-  try { return JSON.parse(fs.readFileSync(FILE(), 'utf8')); } catch { return []; }
+  let list;
+  try { list = JSON.parse(fs.readFileSync(FILE(), 'utf8')); } catch { return []; }
+  return Array.isArray(list) ? list.map(normalizeSchedule) : [];
 }
 function saveSchedules(list) {
   fs.mkdirSync(HOME_DIR, { recursive: true });
@@ -97,8 +106,8 @@ function saveSchedules(list) {
   fs.renameSync(tmp, FILE());
 }
 /**
- * 计划字段：id, name, enabled, cwd, workflow(文件路径或名称), task, inputs{files,links},
- *           when, approval('wait' 等我拍板 | 'auto' 无人值守), splitBy(''|'jira'), jql,
+ * 计划字段：id, name, enabled, cwd, workflow(文件路径或名称), task, inputs{files,links,dirs},
+ *           when, approval('wait' 等我拍板 | 'auto' 无人值守), post{ push, jira, autoBranch?, branch? },
  *           nextRun, lastRun, lastStatus, lastRunDir, history[]
  */
 export function upsertSchedule(s) {
@@ -106,51 +115,76 @@ export function upsertSchedule(s) {
   if (!s.cwd || !fs.existsSync(s.cwd)) throw new Error('项目文件夹不存在');
   if (!s.workflow) throw new Error('请选择工作流');
   if (!s.task?.trim()) throw new Error('请填写需求');
-  const splitBy = s.splitBy === 'jira' ? 'jira' : '';
-  const jql = String(s.jql || '').trim();
-  if (splitBy === 'jira' && !jql) throw new Error('按 Jira 拆单时请填写 JQL 查询语句');
   validateWhen(s.when);
   const list = loadSchedules();
   const i = list.findIndex((x) => x.id === s.id);
   const prev = i >= 0 ? list[i] : {};
   const next = nextRunOf(s.when);
-  const item = {
+  // 新建任务未给推送开关（新旧字段都没有）时默认推送
+  const rawPost = s.post ?? prev.post;
+  const post = i < 0 && rawPost?.push === undefined && rawPost?.commit === undefined ? { ...rawPost, push: true } : rawPost;
+  const item = normalizeSchedule({
     ...prev, ...s,
     id: s.id || crypto.randomBytes(5).toString('hex'),
     approval: s.approval === 'wait' ? 'wait' : 'auto',
-    splitBy,
-    jql: splitBy === 'jira' ? jql : '',
+    post,
     enabled: s.enabled !== false && !!next,
     nextRun: next ? next.toISOString() : null,
     history: prev.history || [],
     createdAt: prev.createdAt || new Date().toISOString(),
-  };
+  });
   if (i >= 0) list[i] = item; else list.push(item);
   saveSchedules(list);
   return item;
 }
 
 /**
- * 展开定时任务为待提交的子任务列表：
- * - 普通计划：返回 1 条（原任务）
- * - splitBy === 'jira'：按 JQL 查询 Jira 单子，每单生成 1 条（原需求 + 本次只处理 <KEY>），由 JobManager 同目录自动串行执行
+ * 共用定时任务触发入口（桌面版/网页版/CLI orcha scheduler 共用）：
+ * 先经 BatchOrchestrator.autoStart 判定——
+ * - single：通过 JobManager 正常提交单次运行（结果由 JobManager 回写本计划）
+ * - batch：自动拆单批次已启动，批次结束后回写本计划
+ * - none：未启动；blocked（需人工处理）记 paused 并停用该计划（处理后在定时任务页重新启用），否则记正常结束「未发现待处理单」
  */
-export async function expandScheduleTasks(x, cfg, { onLog = () => {} } = {}) {
-  if (x.splitBy !== 'jira') return [{ task: x.task, scheduleName: x.name, issueKey: null }];
-  const { conf } = getJiraConfig(cfg || {});
-  const miss = ['baseUrl', 'user', 'pass'].filter((k) => !conf[k]);
-  if (miss.length) throw new Error(`按 Jira 拆单失败：缺少 Jira 配置（${miss.join('、')}）`);
-  const issues = await searchIssues(conf, x.jql);
-  if (!issues.length) {
-    onLog('info', `计划"${x.name}" JQL 未查到匹配单子，本次不启动运行`);
-    return [];
+export async function runScheduleWithManager(x, mgr, { onLog = () => {}, forceUnattended = false } = {}) {
+  const autoApprove = forceUnattended || x.approval !== 'wait';
+  const post = normalizePost(x.post);
+  const r = await mgr.batches.autoStart({
+    cwd: x.cwd, workflow: x.workflow, task: x.task, inputs: x.inputs, post, autoApprove,
+    source: 'schedule', scheduleId: x.id, scheduleName: x.name,
+  });
+  for (const w of r.warnings || []) onLog('warn', `计划"${x.name}"：${w}`);
+
+  if (r.kind === 'none') {
+    const at = new Date().toISOString();
+    if (r.blocked) {
+      onLog('warn', `计划"${x.name}"已暂停并停用（处理后在定时任务页重新启用）：${r.reason}`);
+      recordResult(x.id, { status: 'paused', error: r.reason, at, disable: true });
+    } else {
+      onLog('info', `计划"${x.name}"：${r.reason || '未发现待处理单'}，本次不启动运行`);
+      recordResult(x.id, { status: 'done', note: r.reason || '未发现待处理单', at });
+    }
+    return { kind: 'none', reason: r.reason, blocked: !!r.blocked, jobs: [], batch: null };
   }
-  onLog('info', `计划"${x.name}" 按 Jira 拆单查到 ${issues.length} 个单子：${issues.map((it) => it.key).join(', ')}`);
-  return issues.map((it) => ({
-    task: `${String(x.task || '').trim()}\n\n本次只处理 ${it.key}${it.summary ? `（${it.summary}）` : ''}。`,
-    scheduleName: `${x.name} · ${it.key}`,
-    issueKey: it.key,
-  }));
+
+  if (r.kind === 'batch') {
+    const started = r.batch;
+    onLog('info', `计划"${x.name}" 自动拆单发现 ${r.keys.length} 单，已启动批次 ${started.batchId}`);
+    // startBatch 提前结束时没有 _promise，直接按返回状态回写
+    (started._promise || Promise.resolve(started)).then((finalState) => {
+      const st = finalState?.status === 'complete' ? 'done' : (finalState?.status || 'failed');
+      recordResult(x.id, { status: st, batchId: started.batchId, error: finalState?.pauseReason || finalState?.decisionNote || null, at: new Date().toISOString() });
+    }, (e) => {
+      recordResult(x.id, { status: 'failed', batchId: started.batchId, error: e.message, at: new Date().toISOString() });
+    });
+    return { kind: 'batch', batch: started, jobs: [] };
+  }
+
+  onLog('info', `计划"${x.name}"：${r.reason}`);
+  const job = mgr.start({
+    cwd: x.cwd, workflow: x.workflow, task: x.task, inputs: x.inputs,
+    autoApprove, post, source: 'schedule', scheduleId: x.id, scheduleName: x.name,
+  });
+  return { kind: 'jobs', jobs: [job], batch: null };
 }
 export function deleteSchedule(id) { saveSchedules(loadSchedules().filter((s) => s.id !== id)); }
 export function setEnabled(id, enabled) {
@@ -166,8 +200,11 @@ export function recordResult(id, rec) {
   const list = loadSchedules();
   const s = list.find((x) => x.id === id);
   if (!s) return;
+  const { disable, ...result } = rec;
   Object.assign(s, { lastStatus: rec.status, lastRunDir: rec.runDir || s.lastRunDir, lastError: rec.error || null });
-  s.history = [{ at: rec.at || new Date().toISOString(), ...rec }, ...(s.history || [])].slice(0, 30);
+  // 需人工处理而暂停的计划同时停用：否则下个周期还会触发、再记一次暂停
+  if (disable) s.enabled = false;
+  s.history = [{ at: rec.at || new Date().toISOString(), ...result }, ...(s.history || [])].slice(0, 30);
   saveSchedules(list);
 }
 

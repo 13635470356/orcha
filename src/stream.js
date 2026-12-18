@@ -11,6 +11,11 @@
 //   partial: boolean | undefined                        无 result 事件时按消息兜底累加的标记
 //   models: Record<string, number> | undefined          主会话（parent_tool_use_id 为空）各实际模型出现次数
 //   modelDrift: { expected, actual } | undefined        检测到主会话模型漂移时的信息
+// 以下仅 claude-json 填充：
+//   requests: number             全部 assistant 请求数（含子代理，按 message.id 去重）
+//   mainRequests: number         主会话 assistant 请求数（parent_tool_use_id 为空，按 message.id 去重）
+//   peakContext: number          主会话单条 assistant 的 input + cacheRead + cacheCreation 最大值
+//   toolOutputs: { main, sub }   tool_result 字符统计，各为 { count, big(>8192 字符次数), maxChars, totalChars }
 
 /** 构造归一化 Token 对象：in = 未缓存输入（含 cache_creation），cacheRead = 缓存读，out = 输出（含推理） */
 export function makeTokens(inUncached = 0, cacheRead = 0, out = 0) {
@@ -19,6 +24,26 @@ export function makeTokens(inUncached = 0, cacheRead = 0, out = 0) {
   const o = Math.max(0, Math.round(Number(out) || 0));
   const total = i + c + o;
   return total > 0 ? { in: i, cacheRead: c, out: o, total } : null;
+}
+
+/** 构造原始细粒度用量对象：单独保留未缓存输入、缓存创建、缓存读取和输出，不把缓存创建再次加进 total */
+export function makeRawUsage(inputUncached = 0, cacheCreation = 0, cacheRead = 0, output = 0) {
+  const iu = Math.max(0, Math.round(Number(inputUncached) || 0));
+  const cc = Math.max(0, Math.round(Number(cacheCreation) || 0));
+  const cr = Math.max(0, Math.round(Number(cacheRead) || 0));
+  const o = Math.max(0, Math.round(Number(output) || 0));
+  return (iu + cc + cr + o) > 0 ? { inputUncached: iu, cacheCreation: cc, cacheRead: cr, output: o } : null;
+}
+
+export function diffRawUsage(cur, prev) {
+  if (!cur) return null;
+  if (!prev) return cur;
+  return makeRawUsage(
+    (cur.inputUncached || 0) - (prev.inputUncached || 0),
+    (cur.cacheCreation || 0) - (prev.cacheCreation || 0),
+    (cur.cacheRead || 0) - (prev.cacheRead || 0),
+    (cur.output || 0) - (prev.output || 0),
+  );
 }
 
 /** 合并两份 Token */
@@ -56,17 +81,35 @@ function summarizeInput(inp = {}) {
 }
 
 function sumModelUsageMap(map) {
-  const mus = map && typeof map === 'object' ? Object.values(map) : [];
-  if (!mus.length) return { tokens: null, cost: null };
-  let i = 0, c = 0, o = 0, cost = 0, hasCost = false;
-  for (const m of mus) {
+  const entries = map && typeof map === 'object' ? Object.entries(map) : [];
+  if (!entries.length) return { tokens: null, rawUsage: null, cost: null, modelBreakdown: null };
+  let iu = 0, cc = 0, c = 0, o = 0, cost = 0, hasCost = false;
+  const modelBreakdown = {};
+  for (const [modelName, m] of entries) {
     if (!m || typeof m !== 'object') continue;
-    i += (m.inputTokens || 0) + (m.cacheCreationInputTokens || 0);
-    c += m.cacheReadInputTokens || 0;
-    o += m.outputTokens || 0;
+    const miu = m.inputTokens || 0;
+    const mcc = m.cacheCreationInputTokens || 0;
+    const mcr = m.cacheReadInputTokens || 0;
+    const mo = m.outputTokens || 0;
+    iu += miu;
+    cc += mcc;
+    c += mcr;
+    o += mo;
     if (typeof m.costUSD === 'number') { cost += m.costUSD; hasCost = true; }
+    modelBreakdown[modelName] = {
+      inputUncached: miu,
+      cacheCreation: mcc,
+      cacheRead: mcr,
+      output: mo,
+      ...(typeof m.costUSD === 'number' ? { costUsd: m.costUSD } : {}),
+    };
   }
-  return { tokens: makeTokens(i, c, o), cost: hasCost ? cost : null };
+  return {
+    tokens: makeTokens(iu + cc, c, o),
+    rawUsage: makeRawUsage(iu, cc, c, o),
+    cost: hasCost ? cost : null,
+    modelBreakdown: Object.keys(modelBreakdown).length ? modelBreakdown : null,
+  };
 }
 
 function matchesExpectedModel(actual, expectModel) {
@@ -86,17 +129,20 @@ function claudeHandler(ui, tool, stepId, state, prevCum = null, prevCumCost = nu
   let anonIdx = 0;
   const msgUsage = new Map();
   const seenReqIds = new Set();
+  const seenMainReqIds = new Set();
+  const seenToolResultIds = new Set();
   const seenMainModelIds = new Set();
   let firstMainModel = null;
   let driftReported = false;
   const sumFallbackUsage = () => {
-    let i = 0, c = 0, o = 0;
+    let iu = 0, cc = 0, c = 0, o = 0;
     for (const u of msgUsage.values()) {
-      i += (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0);
+      iu += u.input_tokens || 0;
+      cc += u.cache_creation_input_tokens || 0;
       c += u.cache_read_input_tokens || 0;
       o += u.output_tokens || 0;
     }
-    return makeTokens(i, c, o);
+    return { tokens: makeTokens(iu + cc, c, o), rawUsage: makeRawUsage(iu, cc, c, o) };
   };
   return (stream, line) => {
     if (stream === 'stderr') return ui.event('tool-line', { tool, stepId, stream, text: line });
@@ -108,7 +154,9 @@ function claudeHandler(ui, tool, stepId, state, prevCum = null, prevCumCost = nu
       ui.event('tool-meta', { tool, stepId, text: `模型 ${ev.model || '?'} · 工具 ${n(ev.tools)} · MCP ${n(ev.mcp_servers)} · 斜杠命令/skill ${n(ev.slash_commands) + n(ev.skills)} · 插件 ${n(ev.plugins)}` });
     } else if (ev.type === 'assistant') {
       // T1.4: 只统计 parent_tool_use_id 为空的主会话 assistant 消息里的 message.model（子代理换模型不误报）
-      if (!ev.parent_tool_use_id && ev.message?.model) {
+      // CLI 重试用尽后合成的接口报错消息（model=<synthetic>）不是真实模型回复，不参与模型统计与漂移判定
+      const synthetic = ev.is_api_error_message === true || ev.message?.model === '<synthetic>';
+      if (!ev.parent_tool_use_id && ev.message?.model && !synthetic) {
         const m = String(ev.message.model);
         const mid = ev.message?.id || ev.uuid;
         if (!mid || !seenMainModelIds.has(mid)) {
@@ -129,19 +177,33 @@ function claudeHandler(ui, tool, stepId, state, prevCum = null, prevCumCost = nu
       const key = ev.message?.id || ev.uuid || `anon-${++anonIdx}`;
       seenReqIds.add(key);
       state.requests = seenReqIds.size;
+      // 预算只计主会话：主会话（parent_tool_use_id 为空）请求另计，同样按 message.id 去重
+      if (!ev.parent_tool_use_id) {
+        seenMainReqIds.add(key);
+        state.mainRequests = seenMainReqIds.size;
+      }
       const u = ev.message?.usage;
       let fb = null;
       if (u && typeof u === 'object') {
+        // 主会话单条消息的上下文规模（未缓存输入 + 缓存读 + 缓存创建），取最大值
+        if (!ev.parent_tool_use_id) {
+          const ctxTok = (u.input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0);
+          if (ctxTok > (state.peakContext || 0)) state.peakContext = ctxTok;
+        }
         const tot = (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.output_tokens || 0);
         const prev = msgUsage.get(key);
         const prevTot = prev ? (prev.input_tokens || 0) + (prev.cache_creation_input_tokens || 0) + (prev.cache_read_input_tokens || 0) + (prev.output_tokens || 0) : -1;
         if (tot >= prevTot) msgUsage.set(key, u);
         fb = sumFallbackUsage();
-        if (!hasResult && fb) { state.tokens = fb; state.partial = true; }
+        if (!hasResult && fb.tokens) {
+          state.tokens = fb.tokens;
+          state.rawUsage = fb.rawUsage;
+          state.partial = true;
+        }
       } else {
         fb = sumFallbackUsage();
       }
-      opts?.onUsageTick?.({ tokens: fb?.total || 0, requests: seenReqIds.size });
+      opts?.onUsageTick?.({ tokens: fb?.tokens?.total || 0, requests: seenReqIds.size, mainRequests: seenMainReqIds.size });
       const blocks = ev.message?.content;
       if (Array.isArray(blocks)) {
         const texts = [];
@@ -153,6 +215,32 @@ function claudeHandler(ui, tool, stepId, state, prevCum = null, prevCumCost = nu
       } else if (typeof ev.message?.content === 'string' && ev.message.content.trim()) {
         lastText = ev.message.content;
         ui.event('tool-line', { tool, stepId, stream: 'stdout', text: ev.message.content });
+      }
+    } else if (ev.type === 'user') {
+      // 可观测性：统计 tool_result 回灌上下文的字符量，按主会话 / 子代理分开
+      const blocks = ev.message?.content;
+      if (Array.isArray(blocks)) {
+        for (const b of blocks) {
+          if (!b || b.type !== 'tool_result') continue;
+          if (b.tool_use_id) {
+            if (seenToolResultIds.has(b.tool_use_id)) continue;
+            seenToolResultIds.add(b.tool_use_id);
+          }
+          // content 为字符串时取其长度；为数组时只累加 text 块的 text 长度（图片等非文本块不计入字符量）
+          const c = b.content;
+          const chars = typeof c === 'string' ? c.length
+            : Array.isArray(c) ? c.reduce((n, x) => n + (x?.type === 'text' && typeof x.text === 'string' ? x.text.length : 0), 0)
+              : 0;
+          state.toolOutputs ||= {
+            main: { count: 0, big: 0, maxChars: 0, totalChars: 0 },
+            sub: { count: 0, big: 0, maxChars: 0, totalChars: 0 },
+          };
+          const t = ev.parent_tool_use_id ? state.toolOutputs.sub : state.toolOutputs.main;
+          t.count++;
+          if (chars > 8192) t.big++;
+          if (chars > t.maxChars) t.maxChars = chars;
+          t.totalChars += chars;
+        }
       }
     } else if (ev.type === 'tool_call' && ev.subtype === 'started') {
       ui.event('tool-use', { tool, stepId, name: ev.tool_call?.name || ev.name || 'tool', detail: summarizeInput(ev.tool_call?.args || ev.args) });
@@ -166,26 +254,34 @@ function claudeHandler(ui, tool, stepId, state, prevCum = null, prevCumCost = nu
       // 累计值（用于无 model_usage_since_last_result 的旧版 CLI 做差分）
       const cumMap = sumModelUsageMap(ev.modelUsage);
       let cumTokens = cumMap.tokens;
+      let cumRaw = cumMap.rawUsage;
       if (!cumTokens && ev.usage) {
         const u = ev.usage;
         cumTokens = makeTokens((u.input_tokens || 0) + (u.cache_creation_input_tokens || 0), u.cache_read_input_tokens || 0, u.output_tokens || 0);
+        cumRaw = makeRawUsage(u.input_tokens || 0, u.cache_creation_input_tokens || 0, u.cache_read_input_tokens || 0, u.output_tokens || 0);
       }
       const rawCost = ev.total_cost_usd ?? ev.cost_usd ?? cumMap.cost ?? null;
       state.cumTokens = cumTokens;
+      state.cumRawUsage = cumRaw;
       state.cumCost = rawCost;
 
-      // 1. 优先使用 result.model_usage_since_last_result（本次增量，含 costUSD）
+      // 1. 优先使用 result.model_usage_since_last_result（本次增量，含 costUSD 与子代理用量，不重复叠加）
       const incMap = sumModelUsageMap(ev.model_usage_since_last_result);
       if (incMap.tokens) {
         state.tokens = incMap.tokens;
+        state.rawUsage = incMap.rawUsage;
+        if (incMap.modelBreakdown) state.modelBreakdown = incMap.modelBreakdown;
         state.cost = incMap.cost ?? (rawCost != null ? (prevCumCost != null ? Math.max(0, rawCost - prevCumCost) : rawCost) : (state.cost ?? null));
       } else if (cumTokens) {
         // 2. 旧版 CLI 退回到 modelUsage 累计值减 prevCum
         state.tokens = diffTokens(cumTokens, prevCum);
+        state.rawUsage = diffRawUsage(cumRaw, opts?.prevCumRaw || null);
+        if (cumMap.modelBreakdown) state.modelBreakdown = cumMap.modelBreakdown;
         state.cost = rawCost != null ? (prevCumCost != null ? Math.max(0, rawCost - prevCumCost) : rawCost) : (state.cost ?? null);
       } else {
         state.cost = rawCost ?? state.cost ?? null;
       }
+      state.costSource = state.cost != null ? 'provider' : 'unknown';
     }
   };
 }
@@ -219,10 +315,14 @@ function codexHandler(ui, tool, stepId, state, prevCum) {
         // codex 的 turn.completed.usage 是整个线程的累计值，且 input_tokens 包含 cached_input_tokens
         const u = ev.usage;
         const cacheRead = u.cached_input_tokens || 0;
-        const inUncached = Math.max(0, (u.input_tokens || 0) - cacheRead) + (u.cache_write_input_tokens || 0);
+        const inputUncached = Math.max(0, (u.input_tokens || 0) - cacheRead);
+        const cacheCreation = u.cache_write_input_tokens || 0;
         const out = u.output_tokens || 0;
-        state.cumTokens = makeTokens(inUncached, cacheRead, out);
+        state.cumTokens = makeTokens(inputUncached + cacheCreation, cacheRead, out);
+        state.cumRawUsage = makeRawUsage(inputUncached, cacheCreation, cacheRead, out);
         state.tokens = diffTokens(state.cumTokens, prevCum);
+        state.rawUsage = state.cumRawUsage;
+        state.costSource = 'unknown';
       }
     } else if (ev.type === 'error') {
       const msg = ev.error?.message || ev.message || 'codex 执行失败';

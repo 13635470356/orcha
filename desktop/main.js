@@ -35,8 +35,8 @@ const api = createApi({
   send: (channel, payload) => { if (win && !win.isDestroyed()) win.webContents.send(channel, payload); if (channel === 'job:update') updateTray(); },
   platform: {
     desktop: true,
-    async pickFolder() {
-      const r = await dialog.showOpenDialog(win, { title: '选择项目文件夹', properties: ['openDirectory'] });
+    async pickFolder(title = '选择项目文件夹') {
+      const r = await dialog.showOpenDialog(win, { title, properties: ['openDirectory'] });
       return r.canceled ? null : r.filePaths[0];
     },
     async pickFiles() {
@@ -61,6 +61,7 @@ const api = createApi({
       if (win && win.isVisible() && win.isFocused()) return;
       const st = job.status === 'done' ? (job.unmet ? '已完成（未达标）' : '已完成')
         : job.status === 'done-arbitrated' ? '已完成（AI拍板）'
+          : job.status === 'done-flagged' ? `已完成并收尾，但有单子需人工拍板${job.flaggedKeys?.length ? `：${job.flaggedKeys.join('、')}` : ''}`
           : job.status === 'awaiting-approval' ? '需要人工拍板（已暂停等待）'
             : `失败：${job.error || ''}`;
       notify(`[${job.project}] ${job.scheduleName ? `定时任务"${job.scheduleName}"` : '任务'}${st}`);

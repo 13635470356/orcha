@@ -66,7 +66,11 @@ export function createCliUi() {
         }
         case 'artifact': console.log(c.green(`${pad()}📄 产出物「${d.title}」：${path.relative(process.cwd(), d.file)}`)); break;
         case 'done':
-          if (d.arbitrated) console.log(c.yellow('\n⚖ 已由 AI 仲裁放行（决议见 docs/orcha/DECISIONS.md），本次运行标记为"完成（AI拍板）"'));
+          if (d.flagged) {
+            const lead = d.reviewFailed ? 'AI 审核未通过、需人工拍板' : '审核通过，但有事项需人工拍板';
+            console.log(c.yellow(`\n⚠ ${lead}${d.flaggedKeys?.length ? `：${d.flaggedKeys.join('、')}` : ''}（已照常收尾，详情见 post.md；可在记录页或用 orcha run decide 人工确认），本次运行标记为"完成（待拍板）"`));
+          }
+          else if (d.arbitrated) console.log(c.yellow('\n⚖ 已由 AI 仲裁放行（决议见 docs/orcha/DECISIONS.md），本次运行标记为"完成（AI拍板）"'));
           else if (d.unmet) console.log(c.yellow('\n⚠ 有循环到最大轮数仍未满足结束条件，本次运行标记为"完成（未达标）"'));
           console.log(c.green(c.bold(`\n✔ 工作流完成。全部提示词/输出在 ${path.relative(process.cwd(), d.runDir)}，用 orcha stats 查看工具表现`))); break;
         case 'error': console.error(c.red(`\n✘ ${d.message}`)); break;

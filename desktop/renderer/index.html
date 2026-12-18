@@ -7,6 +7,9 @@
   <title>orcha</title>
   <link rel="stylesheet" href="style.css">
   <link rel="icon" href="favicon.png">
+  <style>
+    .st-badge.done-flagged, .st-badge.done-partial, .js.done-flagged, .js.done-partial { background: var(--warn-soft); color: var(--warn); }
+  </style>
 </head>
 <body>
   <div class="app">
@@ -93,8 +96,7 @@
                 <div class="row" id="run-branch-row" hidden style="gap:8px;align-items:center;padding-left:22px">
                   <input type="text" id="run-branch" class="grow mono" placeholder="可选：指定分支名，如 feature/WUYERE-15670-按月递增（留空自动生成）">
                 </div>
-                <label class="check"><input type="checkbox" id="run-commit"> 完成后自动提交、拉取、推送（保护分支未建新分支时只本地提交）</label>
-                <label class="check" id="run-commit-unmet-wrap" hidden style="padding-left:22px"><input type="checkbox" id="run-commit-unmet" checked> 循环未达标（done-unmet）时也在需求分支仅做本地提交（不推送、不回写 Jira）</label>
+                <label class="check"><input type="checkbox" id="run-push" checked> 完成后拉取并推送（保护分支只本地提交）</label>
                 <label class="check"><input type="checkbox" id="run-jira"> 完成后回写 Jira（需求里有编号时：原因分析/影响的服务/备注，状态改为已解决，推送成功后改为开发联测）</label>
               </div>
               <div class="btns">
@@ -104,6 +106,14 @@
               </div>
             </div>
           </div>
+        </div>
+
+        <div class="card" id="batch-panel" hidden style="margin-bottom:12px;padding:12px 14px">
+          <div class="row between" style="margin-bottom:8px">
+            <b>Jira 批量执行状态</b>
+            <button class="btn small" id="batch-refresh">刷新批次</button>
+          </div>
+          <div id="batch-list" style="display:flex;flex-direction:column;gap:8px"></div>
         </div>
 
         <div class="run-body" id="run-body">
@@ -227,7 +237,7 @@
           </div>
         </div>
         <div class="card form-grid">
-          <div class="section-t" style="margin:0">完成后自动提交 / 回写 Jira</div>
+          <div class="section-t" style="margin:0">完成后提交推送 / 回写 Jira</div>
           <div class="row">
             <label class="field grow"><span>保护分支（逗号分隔，这些分支只本地提交不推送）</span><input type="text" id="set-protected" placeholder="master,main"></label>
           </div>
@@ -245,10 +255,18 @@
             <label class="field grow"><span>回写后状态</span><input type="text" id="set-jira-resolved" placeholder="已解决"></label>
             <label class="field grow"><span>推送后状态</span><input type="text" id="set-jira-pushed" placeholder="开发联测"></label>
           </div>
+          <div class="row">
+            <label class="field grow"><span>待处理状态 ID（可选，逗号分隔，如 1,3,4,11108）</span><input type="text" id="set-jira-open-ids" placeholder="留空按排除已关闭状态名查询"></label>
+            <label class="field grow"><span>缺陷类型 ID（可选，逗号分隔，如 10004,10700）</span><input type="text" id="set-jira-bug-ids" placeholder="留空不按类型 ID 限定"></label>
+          </div>
           <small style="color:var(--text-3)">密码只保存在本机 %USERPROFILE%\.orcha\config.json；用户名/密码留空时读取环境变量 JIRA_USER / JIRA_PASS。</small>
         </div>
         <div class="card form-grid">
-          <label class="field"><span>默认超时（分钟）</span><input type="number" id="set-timeout" min="1" max="600"></label>
+          <div class="row">
+            <label class="field grow"><span>默认超时（分钟）</span><input type="number" id="set-timeout" min="1" max="600"></label>
+            <label class="field grow"><span>辅助/起草轻模型 lightModel（可选，用于 _post/条件解析/语义辅助，不降级主实现）</span><input type="text" id="set-light-model" placeholder="留空：Claude 默认用 sonnet 起草 Jira 回写（工作流设置了 expectModel 时不降级）"></label>
+          </div>
+          <label class="field"><span>批次默认集成回归命令（可选，缺省时跳过批次回归并标注「未做批次回归」）</span><input type="text" id="set-batch-test-cmd" class="mono" placeholder="例如：npm test 或 mvn test"></label>
           <label class="field"><span>覆盖内置工具（overrides）</span>
             <textarea id="set-overrides" rows="8" spellcheck="false" class="mono"></textarea>
             <small>例：{"codex": {"args": ["exec", "-m", "模型名", "{{EDIT}}", "--skip-git-repo-check", "-"]}}</small>

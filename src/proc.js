@@ -47,7 +47,7 @@ export function runSync(file, args, timeout = 10000) {
   return { code: r.status, out: (r.stdout || '') + (r.stderr || '') };
 }
 
-function killTree(child) {
+export function killTree(child) {
   if (!child.pid) return;
   if (isWin) spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true });
   else { try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); } }

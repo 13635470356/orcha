@@ -33,19 +33,51 @@ export function ensureExcluded(cwd) {
 /**
  * 给当前工作区（含未提交改动和未跟踪文件，不含被忽略的文件）拍一个快照提交。
  * 使用临时索引文件，不影响你的分支、暂存区和工作区。返回提交 id。
+ * 临时索引优先复制仓库真实索引（带 stat 缓存，add -A 只需哈希有变化的文件）；
+ * 只用 read-tree 生成的索引没有 stat 信息，会让 git 重新读取并哈希全部已跟踪文件，大仓库可达数秒到数分钟。
  */
 export function snapshot(cwd, message = 'orcha snapshot') {
   const tmpIndex = path.join(os.tmpdir(), `orcha-index-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   const env = { GIT_INDEX_FILE: tmpIndex, ...IDENTITY };
+  // 临时索引一律写成完整单文件，避免 split index 往真实 .git 里写 sharedindex.* 残留
+  const noSplit = ['-c', 'core.splitIndex=false'];
   try {
     const head = git(cwd, ['rev-parse', '--verify', '-q', 'HEAD']).out.trim();
-    if (head) must(git(cwd, ['read-tree', head], { env }), '读取 HEAD');
-    must(git(cwd, ['add', '-A'], { env }), '收集工作区文件');
-    const tree = must(git(cwd, ['write-tree'], { env }), '生成快照');
+    const copied = copyRealIndex(cwd, tmpIndex) && !hasStatSkippingEntries(cwd, env);
+    if (!copied) {
+      fs.rmSync(tmpIndex, { force: true });
+      if (head) must(git(cwd, [...noSplit, 'read-tree', head], { env }), '读取 HEAD');
+    }
+    must(git(cwd, [...noSplit, 'add', '-A'], { env }), '收集工作区文件');
+    const tree = must(git(cwd, [...noSplit, 'write-tree'], { env }), '生成快照');
     return must(git(cwd, ['commit-tree', tree, ...(head ? ['-p', head] : []), '-m', message], { env }), '提交快照');
   } finally {
     fs.rmSync(tmpIndex, { force: true });
   }
+}
+
+/** 把仓库真实索引复制为临时索引（只读复制，不改动真实索引）；没有索引或复制失败时返回 false */
+function copyRealIndex(cwd, tmpIndex) {
+  const r = git(cwd, ['rev-parse', '--git-path', 'index']);
+  if (r.code !== 0 || !r.out.trim()) return false;
+  const real = path.resolve(cwd, r.out.trim());
+  try {
+    fs.copyFileSync(real, tmpIndex);
+    // 保留原修改时间：git 依赖索引时间戳判断“同一秒内被改过”的条目，复制出更新的时间会让这类条目只凭 stat 被信任
+    const st = fs.statSync(real);
+    fs.utimesSync(tmpIndex, st.atime, st.mtime);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 索引里有 assume-unchanged / skip-worktree 条目时，add -A 会忽略它们在工作区的改动，此时改回 read-tree 全量收集 */
+function hasStatSkippingEntries(cwd, env) {
+  // ':/' 让子目录下执行时也列出整个仓库的条目（快照的 add -A 作用于整个仓库）
+  const r = git(cwd, ['ls-files', '-v', '--', ':/'], { env });
+  if (r.code !== 0) return true;
+  return r.out.split('\n').some((l) => /^([a-z]|S) /.test(l));
 }
 
 export function addWorktree(cwd, dir, branch, base) {
@@ -160,6 +192,93 @@ export function getRepoRoot(dir) { return must(git(dir, ['rev-parse', '--show-to
 /** 当前分支名；分离 HEAD 时为空串 */
 export function getCurrentBranch(dir) { return git(dir, ['branch', '--show-current']).out.trim(); }
 
+/** 规范化真实路径（解析符号链接/junction，Windows 统一小写并去掉尾部斜杠） */
+export function normalizeRealPath(p) {
+  let abs = path.resolve(p);
+  try { abs = fs.realpathSync.native ? fs.realpathSync.native(abs) : fs.realpathSync(abs); } catch { /* 路径尚不存在时退回 resolve */ }
+  abs = abs.replace(/[\\/]+$/, '');
+  return process.platform === 'win32' ? abs.toLowerCase() : abs;
+}
+
+/**
+ * 解析仓库真实身份：
+ * - root: 仓库工作树根路径（realpath）
+ * - commonDir: git common dir（同一仓库的不同 worktree 共享同一 commonDir，用于发布锁标识）
+ * - id: 规范化后的唯一仓库锁标识（基于 commonDir）
+ * 非 git 仓库返回 null。
+ */
+export function getRepoIdentity(dir) {
+  if (!dir || !fs.existsSync(dir)) return null;
+  const rRoot = git(dir, ['rev-parse', '--show-toplevel']);
+  if (rRoot.code !== 0) return null;
+  const rawRoot = rRoot.out.trim();
+  const root = (() => { try { return fs.realpathSync.native ? fs.realpathSync.native(rawRoot) : fs.realpathSync(rawRoot); } catch { return path.resolve(rawRoot); } })();
+  const rCommon = git(root, ['rev-parse', '--git-common-dir']);
+  const commonRaw = rCommon.code === 0 ? path.resolve(root, rCommon.out.trim()) : path.join(root, '.git');
+  const commonDir = (() => { try { return fs.realpathSync.native ? fs.realpathSync.native(commonRaw) : fs.realpathSync(commonRaw); } catch { return commonRaw; } })();
+  return {
+    id: normalizeRealPath(commonDir),
+    worktreeId: normalizeRealPath(root),
+    root,
+    commonDir,
+    name: path.basename(root),
+  };
+}
+
+/** 列出当前仓库 HEAD 与分支快照（用于关键阶段核对外部改动） */
+export function inspectRepoState(dir) {
+  const headHash = git(dir, ['rev-parse', '--verify', '-q', 'HEAD']).out.trim();
+  const branch = getCurrentBranch(dir);
+  const dirty = (statusFiles(dir) || []).filter((f) => !f.split('/').some((seg) => seg === '.orcha' || seg === '.aiflow' || seg === '.omc'));
+  return { head: headHash, branch, dirty };
+}
+
+/** 从精确提交（baseHead）创建 worktree 与分支；branch 已存在则报错不强覆 */
+export function addWorktreeAtCommit(cwd, dir, branch, baseCommit) {
+  fs.mkdirSync(path.dirname(dir), { recursive: true });
+  must(git(cwd, ['worktree', 'add', '-q', '-b', branch, dir, baseCommit]), `从提交 ${String(baseCommit).slice(0, 8)} 创建 worktree ${path.basename(dir)}`);
+}
+
+/** 检查提交 ancestor 是否为 ref 的祖先（用于核实当前组代码视图已包含前置提交） */
+export function isAncestor(dir, ancestor, ref = 'HEAD') {
+  if (!ancestor) return false;
+  return git(dir, ['merge-base', '--is-ancestor', ancestor, ref]).code === 0;
+}
+
+/** 在指定 worktree 中 cherry-pick 单个提交，返回 { ok, conflicts, commit, err } */
+export function cherryPickCommit(dir, commitHash) {
+  const r = git(dir, ['cherry-pick', commitHash], { env: IDENTITY });
+  if (r.code === 0) return { ok: true, conflicts: [], commit: head(dir) };
+  const conflicts = conflictedFiles(dir);
+  if (conflicts.length) {
+    git(dir, ['cherry-pick', '--abort']);
+    return { ok: false, conflicts, err: `cherry-pick ${commitHash.slice(0, 8)} 冲突：${conflicts.join('、')}` };
+  }
+  git(dir, ['cherry-pick', '--abort']);
+  return { ok: false, conflicts: [], err: (r.err || r.out).trim().slice(0, 500) };
+}
+
+/** 两个提交之间的精确变动文件（含重命名与删除状态） */
+export function listChangedEntries(dir, a, b) {
+  const r = git(dir, ['diff', '--name-status', '-z', '-M', a, b]);
+  if (r.code !== 0) return [];
+  const parts = splitZ(r.out);
+  const out = [];
+  for (let i = 0; i < parts.length; i++) {
+    const code = parts[i];
+    if (!code) continue;
+    if (code.startsWith('R') || code.startsWith('C')) {
+      const from = parts[++i];
+      const to = parts[++i];
+      if (from || to) out.push({ status: code[0], path: to || from, from, to });
+    } else {
+      const p = parts[++i];
+      if (p) out.push({ status: code[0], path: p });
+    }
+  }
+  return out;
+}
+
 /** 两个提交之间改动的文件（仓库相对路径，含删除，重命名拆成删除+新增） */
 export function listChangedFiles(dir, a, b) {
   return splitZ(must(git(dir, ['diff', '--name-only', '-z', '--no-renames', a, b]), '列出改动文件'));
@@ -213,6 +332,42 @@ export async function pushBranch(dir, branch, upstream, { signal } = {}) {
   const args = upstream ? ['push'] : ['push', '-u', 'origin', branch];
   const r = await gitAsync(dir, args, { env: noPromptEnv(dir), timeoutMs: NET_TIMEOUT_MS, signal });
   return r.ok ? { ok: true } : { ok: false, err: r.err };
+}
+
+/**
+ * 搁置指定文件的工作区改动（批次里待拍板的组不阻塞后续组）：
+ * 快照工作区 → 生成这些文件相对 HEAD 的二进制补丁 → 用 ref 保住快照对象 → 把这些文件还原成 HEAD（HEAD 里没有的新文件直接删除）。
+ * files 为仓库根相对路径。返回 { files, snap, patchFile }；没有文件时 files 为空且不写补丁
+ */
+export function parkFiles(dir, files, { ref, patchFile }) {
+  const root = getRepoRoot(dir);
+  if (!files.length) return { files: [], snap: null, patchFile: null };
+  const snap = snapshot(root, 'orcha: 搁置待拍板改动');
+  // 补丁原样写盘（不能 trim：末尾空白上下文行被裁掉会导致 corrupt patch）；文件分批传参，规避 Windows 命令行长度上限
+  let patch = '';
+  for (let i = 0; i < files.length; i += 100) {
+    const r = git(root, ['diff', '--binary', 'HEAD', snap, '--', ...files.slice(i, i + 100)], { env: LITERAL });
+    if (r.code !== 0) throw new Error(`生成搁置补丁失败：${(r.err || r.out).trim().slice(0, 600)}`);
+    patch += r.out;
+  }
+  fs.mkdirSync(path.dirname(patchFile), { recursive: true });
+  fs.writeFileSync(patchFile, patch);
+  if (ref) must(git(root, ['update-ref', ref, snap]), '保存搁置快照');
+  revertFiles(root, files);
+  return { files, snap, patchFile };
+}
+
+/** 把这些文件还原成 HEAD（HEAD 里没有的新文件从索引和工作区删除），用于搁置改动或撤销失败的补丁应用 */
+export function revertFiles(dir, files) {
+  const root = getRepoRoot(dir);
+  for (const f of files) {
+    if (git(root, ['cat-file', '-e', `HEAD:${f}`], { env: LITERAL }).code === 0) {
+      must(git(root, ['checkout', 'HEAD', '--', f], { env: LITERAL }), `还原 ${f}`);
+    } else {
+      git(root, ['rm', '-q', '--cached', '--ignore-unmatch', '--', f], { env: LITERAL });
+      fs.rmSync(path.join(root, f), { force: true });
+    }
+  }
 }
 
 /** 把补丁应用到工作区（不动暂存区）。冲突时尝试三方合并。 */

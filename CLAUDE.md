@@ -15,8 +15,9 @@ orcha：本机 AI 编程 CLI 编排器。识别本机的 claude / codex / agy / 
 源码直接运行，自带零依赖回归测试和真实流回放脚本：
 
 ```bash
+node test/batch.test.mjs                          # 零 JQL 发现、分组依赖、仓库锁、同分支/独立分支批处理、恢复、发布与统计测试
 node test/session-token.test.mjs                  # 流解析、会话复用、续跑、仲裁、限额、预算、env 深合并等核心单测
-node test/post.test.mjs                           # 分支/提交/推送/Jira 回写、AI 拍板收尾、JQL 拆单集成测试
+node test/post.test.mjs                           # 分支/提交/推送/Jira 回写、AI 拍板收尾、需拍板单降级、定时任务 post 规范化集成测试
 node test/replay.mjs                              # 回放历史真实 *.stream.jsonl 核对 ok 与 Token 增量口径
 node bin/orcha.js detect                          # 扫描工具，写入 ~/.orcha/config.json
 node bin/orcha.js wf show team                    # 查看工作流分工（校验 JSON 是否能解析）
@@ -60,24 +61,25 @@ desktop/server.js (HTTP + SSE) ─┴► desktop/api.js ─► src/jobs.js (JobM
 
 ### 多任务与定时
 
-- `src/jobs.js` `JobManager`：同一项目目录（规范化小写路径）串行排队，不同项目并行，总并发 `config.maxConcurrent`（默认 3）。停止任务通过 `AbortController` 的 `signal` 传进 runner。
+- `src/jobs.js` `JobManager` + `src/batch-orchestrator.js` `BatchOrchestrator`：同一项目目录及同一真实 git 仓库（通过 `src/repo-lock.js` 跨 `cwd`/worktree/进程互斥）串行排队，不同项目并行，总并发 `config.maxConcurrent`（默认 3）。运行页 `run:start`、CLI `orcha run`、定时任务统一先调 `BatchOrchestrator.autoStart` 判定 single / batch / none（需求里写了目标单号就只按单号处理：1 个单次、≥2 个按单号拆单，收窄条件不生效；没有目标单号时看收窄条件 `batch.hasNarrowingFilters` 双信号；上限 `autoBatchMaxIssues` 默认 20；歧义/401 不启动且定时任务记 `paused` 并停用；网络错误退回单次）；批次无测试命令跳过回归并标注「未做批次回归」；组结果 `flagged` 单发布时只评论、跨批次扣留（`heldKeys`；Jira 状态变化、所在组 accept/drop 或 `releaseFlagged` 释放后解除）。三端共用批次编排（`src/batch.js` 零 JQL 发现/分组依赖/校验/历史剩余单提取、`src/batch-state.js` 原子清单持久化 `.orcha/batches/<batchId>/batch.json` 与服务端计划存储）。停止任务通过 `AbortController` 的 `signal` 传进 runner。
 - `src/schedule.js`：自带 cron 解析；`~/.orcha/scheduler.lock` 保证一台机器只有一个进程调度（桌面版、`orcha ui`、`orcha scheduler` 互斥）。
 
 ### 工作流执行模型（runner.js）
 
 - 步骤类型：`agent`、`parallel`（多工具同提示交叉验证；或 `steps` + `isolation: "worktree"` 多步骤在独立 git worktree 里并行改代码再合并）、`interactive`（把真实 TUI 交给用户，桌面版在新终端窗口打开）、`approve`（支持 `review` 和/或 `files` 从磁盘读取）、`write`、`loop`（`until` + `max`）。
 - `when` / `until` 是 JS 表达式，经 `new Function` + `with` 在 helpers 上求值：`task`、`iter`、`redo`、`output(id)`、`has(id, text)`、`ran(id)`、`changed(prefix)`、`fileHas(path, text)`、`fileExists(path)`；`confirm:...` 前缀表示问用户（无人值守时视为 false）。
-- 模板 `{{task}}`、`{{feedback}}`、`{{iter}}`、`{{runDir}}`、`{{outFile}}`、`{{diff}}`、`{{docDiff}}`、`{{steps.<id>.output}}`、`{{steps.<id>.outputs.<工具>}}`；`prompt` 可为字符串数组。
+- 模板 `{{task}}`、`{{feedback}}`、`{{iter}}`、`{{runDir}}`、`{{outFile}}`、`{{diff}}`、`{{docDiff}}`、`{{steps.<id>.output}}`、`{{steps.<id>.blockers}}`（`extractMustFix` 截取【必须修改】段 + 全文落盘路径，找不到时注入全文）、`{{steps.<id>.outputs.<工具>}}`；`prompt` 可为字符串数组。
 - 角色与模型解析：`resolveTool`（`roles` 映射 → `@main`）；`resolveModel` 按 `step.model` → `wf.models[role/tool]` → `def.model` 经 `modelArgs` 传入；`expectModel` 对主会话（`!parent_tool_use_id`）做模型漂移校验，无人值守漂移记 `stopReason='provider-drift'` 终止。
-- Token 与费用统计口径（`src/stream.js` + `src/runner.js`）：Claude 优先读 `result.model_usage_since_last_result` 增量（旧版 CLI 退回 `modelUsage` 与前序 `prevCum` 做差）；中断无 `result` 时按全部 `assistant` 消息（含子代理）`message.id` 去重累加并标 `partial: true`，流内 usage 全 0 时回退读 `~/.claude/projects/<encoded>/<sessionId>.jsonl`；交互步用 `--session-id <uuid>` 事后只读回填用量；Codex 瞬态重连 `Reconnecting... N/M` 降级为告警，`turn.completed` 判成功。
-- 续跑与状态语义：`run.json` 维护心跳 `updatedAt` 和 `stopReason`（`user-stop` / `app-exit` / `crash` / `timeout` / `provider-drift` / `budget`），历史列表优先以 `JobManager` 活跃集合判定真正在跑，否则 5 分钟无心跳标为「已中断（原因未知）」。`loop` 内失败时 `ctx.loopState[loopId] = { iter, stepId }` 精确记录停下的轮次与子步，续跑直接从该子步继续（兼容无 `loopState` 的旧记录）。
-- 无人值守、限额与 AI 仲裁：无人值守注入安静规则（不发 `[[ASK]]`）并对 `bug-fix` 3.1 类技能确认门做两段式按推荐授权重派；命中 429/1308 限额时解析重置时间、发 `quota-wait`、可中断睡眠后用原会话续接；`loop` 达上限进入无人值守/静默仲裁时，由异工具独立仲裁者给出 `APPROVE_WITH_RISKS`（写 `docs/orcha/DECISIONS.md` 并记 `status='done-arbitrated'`）/ `ONE_MORE_ROUND`（最多额外 1 轮）/ `ESCALATE`（红线关键词或存在 `SPEC-AMENDMENTS.md` 强制升级，记 `status='awaiting-approval'` 并释放并发槽，支持续跑）。
-- 完成后收尾 `post: { commit, jira }`（运行页/定时任务/续跑/CLI `--commit --jira` 透传到 `runWorkflow`）：在 `status === 'done'` 或 `status === 'done-arbitrated'`（无论 `quick` 还是 `team`）且非 dry-run 时由 `runPost` 调 `postrun.js` 执行完整提交、推送和 Jira 回写。`docsOnly: true` 的编辑步不触发建分支与代码收尾规则。提交清单 = 运行前快照到收尾快照的差异 − 快照时已脏文件 − `.orcha`/`.omc`。收尾失败不改变完成状态，结果写进 `post.md` 和 `run.json.postResult`。
+- Token 与费用统计口径（`src/stream.js` + `src/runner.js`）：Claude 优先读 `result.model_usage_since_last_result` 增量（旧版 CLI 退回 `modelUsage` 与前序 `prevCum` 做差）；中断无 `result` 时按全部 `assistant` 消息（含子代理）`message.id` 去重累加并标 `partial: true`，流内 usage 全 0 时回退读 `~/.claude/projects/<encoded>/<sessionId>.jsonl`；交互步用 `--session-id <uuid>` 事后只读回填用量；续接会话回填 jsonl 时按 `sinceMs` 只计本次调用；stream 另计 `mainRequests`、`peakContext`、`toolOutputs` 写入 call 与统计行；Codex 瞬态重连 `Reconnecting... N/M` 降级为告警，`turn.completed` 判成功。
+- 续跑与状态语义：`run.json` 维护心跳 `updatedAt` 和 `stopReason`（`user-stop` / `app-exit` / `crash` / `timeout` / `provider-drift` / `budget` / `quota`），历史列表优先以 `JobManager` 活跃集合判定真正在跑，否则 5 分钟无心跳标为「已中断（原因未知）」。`loop` 内失败时 `ctx.loopState[loopId] = { iter, stepId }` 精确记录停下的轮次与子步，续跑直接从该子步继续（兼容无 `loopState` 的旧记录）。
+- 无人值守、限额与 AI 仲裁：无人值守注入安静规则（不发 `[[ASK]]`）并对 `bug-fix` 3.1 类技能确认门做两段式按推荐授权重派（`skillGate:false` 关闭）；步骤预算按步累计，`budget.scope:"main"` 只计主会话请求，`budget.wrapUp` 超限后续接同会话强制交卷一次；`guardNoCodeChange` 步骤结束时把 `.orcha`/`.omc` 以外的改动 `git restore --worktree` 还原到步骤开始快照；edit 步注入「基线保护」禁止子 agent pull/切分支/commit；审核类步骤的 `[[JIRA]]` 需拍板/未修复累积到 `ctx.jiraHolds`，`collectJiraKeys` 只降级；续跑时起点前缺失的顶层 agent 步骤先补跑；命中 429/1308 限额时解析重置时间、发 `quota-wait`、可中断睡眠后用原会话续接（重置时间超过 `quotaMaxWaitMin`，默认 60 分钟，则停止并记 `stopReason=quota`，批次暂停）；`loop` 第 2 轮起若审核前 diff 哈希与上一轮相同（`ctx.loopState[loopId].diffHashes`）判定无进展，直接按到达上限处理；`loop` 达上限进入无人值守/静默仲裁时，由异工具独立仲裁者给出 `APPROVE_WITH_RISKS`（写 `docs/orcha/DECISIONS.md` 并记 `status='done-arbitrated'`）/ `ONE_MORE_ROUND`（最多额外 1 轮）/ `ESCALATE`（红线关键词或存在 `SPEC-AMENDMENTS.md` 强制升级，记 `status='awaiting-approval'` 并释放并发槽，支持续跑；例外：`autoApprove` + 非批次 + 代码循环 + 未触红线时记 `env.flagged` 并以 `status='done-flagged'` 照常收尾）。接口临时故障（`isTransientError`：5xx / `No available accounts` / 连接重置）退避后续接原会话；重试用尽（`lastTransient`）不走 resume-fallback 丢会话：无人值守（`unattended`，含 `quiet` 自动阶段）直接抛错由 catch 打 `interrupted`（log 记 `transient-exhausted`），有人值守选「重试」仍以 `transient` 续接；Claude 合成的 `<synthetic>` / `is_api_error_message` 消息不参与 `models` 统计与漂移判定；`callTool` 中途抛错时给本次会话打 `sessions[stepKey].interrupted`，续跑（`env.resumedRun`）该步时以 `continue` 提示续接。
+- 完成后收尾 `post: { push, jira, autoBranch?, branch? }`（`postrun.normalizePost` 统一规范化，旧 `commit` → `push`；运行页/定时任务/续跑/CLI `--push --jira` 透传到 `runWorkflow`）：`status` 为 `done` / `done-arbitrated` / `done-flagged` 且非 dry-run 时一律本地提交，`push` 时再拉取推送（不推送时 Jira 回写但不流转到推送后状态）；`done-unmet` 只本地提交、不推送不回写。`docsOnly: true` 的编辑步不触发建分支与代码收尾规则。提交清单 = 运行前快照到收尾快照的差异 − 快照时已脏文件 − `.orcha`/`.omc`。收尾失败不改变完成状态，结果写进 `post.md` 和 `run.json.postResult`。`done-flagged` 时 `collectJiraKeys` 还解析仲裁输出里的 `KEY 需拍板：原因`：被点名单只 `J.addComment` 不回写不流转；点不出具体单时全部 `updateFix(..., { noTransition: true })` 并评论。
+- 批次待拍板（`batch-orchestrator.js`）：`manifest.autoApprove` 时组结果为 `awaiting-approval`/`failed` 由 `_deferGroup` 用 `G.parkFiles` 把改动存成补丁 + `refs/orcha/parked/...` 并还原文件，组记 `deferred`，下游 `blocked` 组带 `waitingDecision`；其余组继续，结束时 `pendingDecisionGroups` 非空则批次记 `done-partial`。`decideGroup`（API `batch:decide`、CLI `orcha batch decide`）处理 accept（恢复补丁提交）/ rerun（有人值守重跑）/ drop，成功后再进 `_runBatchLoop` 跑剩余组并幂等发布。
 - 运行产物写到 **目标项目** 的 `.orcha/runs/<时间戳>/`（`prompts/`、`outputs/`、`artifacts/`、`diffs/`、`snapshots/`、边跑边写的 `run.json`、`changes.diff`），桌面版"记录"页读取 `run.json`。worktree 在 `.orcha/worktrees/`，`.orcha/` 被写进 `.git/info/exclude`。
 
 ### 工具注册表
 
-`src/registry.js` `KNOWN_TOOLS` 定义每个 CLI 的调用方式；`args` 里 `{{EDIT}}`（mode=edit 时替换为 `editArgs`）、`{{PROMPT}}` 是占位符。`promptVia`：`stdin`（首选）/ `file`（规避 Windows 8191 字符命令行上限）/ `arg`。`stream: 'claude-json'` 时 runner 解析 Claude 的 stream-json 显示工具调用和费用。最终定义 = 注册表 ⊕ `config.custom` ⊕ `config.overrides`（`config.js` `toolDef`）。`unverified: true` 表示参数未实测。
+`src/registry.js` `KNOWN_TOOLS` 定义每个 CLI 的调用方式；`args` 里 `{{EDIT}}`（mode=edit 时替换为 `editArgs`）、`{{PROMPT}}` 是占位符。`promptVia`：`stdin`（首选）/ `file`（规避 Windows 8191 字符命令行上限）/ `arg`。`stream: 'claude-json'` 时 runner 解析 Claude 的 stream-json 显示工具调用和费用。最终定义 = 注册表 ⊕ `config.custom` ⊕ `config.overrides`（`config.js` `toolDef`）。`unverified: true` 表示参数未实测。`noToolsArgs` 用于 `disableTools` 的辅助调用（`_post` Jira 起草、`runLightDraftCall`）：claude 内置关掉工具 + `--strict-mcp-config --mcp-config {{EMPTY_MCP}}`，占位符在 `callOnce` 替换为 `ORCHA_HOME/empty-mcp.json`（用文件而不是 JSON 字符串，规避 `.cmd` 走 shell 的引号转义）。
 
 ### 配置与工作流查找
 

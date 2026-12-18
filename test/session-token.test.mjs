@@ -3,13 +3,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'orcha-sess-'));
 process.env.ORCHA_HOME = path.join(tmp, 'home');
 
 const SRC = new URL('../src/', import.meta.url).href;
 const { createStreamHandler, isNoisyStreamEvent, diffTokens } = await import(SRC + 'stream.js');
-const { runWorkflow, canResume, encodeClaudeProjectDir, readClaudeSessionUsage, fillArgs, planResume, parseQuotaError, detectSkillConfirmGate, simpleTextDiff } = await import(SRC + 'runner.js');
+const { runWorkflow, runLightDraftCall, canResume, encodeClaudeProjectDir, readClaudeSessionUsage, fillArgs, planResume, parseQuotaError, detectSkillConfirmGate, simpleTextDiff, extractSection, extractMustFix, resolveModel, hasExplicitRebuttal, renderHandoffBlock } = await import(SRC + 'runner.js');
 const { computeStats, fmtTokens } = await import(SRC + 'stats.js');
 const { KNOWN_TOOLS } = await import(SRC + 'registry.js');
 const { toolDef } = await import(SRC + 'config.js');
@@ -181,6 +182,10 @@ process.stdin.on('end', () => {
       text = '【P0/P1 阻断问题】\\n1. P0 退款金额计算边界缺失\\nVERDICT: FAIL';
     } else if (stdin.includes('T22_ALWAYS_FAIL')) {
       text = '【P0/P1 阻断问题】\\n1. P1 列表排序在并发场景略有抖动\\nVERDICT: FAIL';
+    } else if (stdin.includes('R3_REV_PASS_ON_REBUT')) {
+      text = stdin.includes('未采纳（依据 src/a.js:10') ? '【已撤回/接受未采纳】\\n1. 接受\\nVERDICT: PASS' : '【P0/P1 阻断问题】\\n1. 误报项\\nVERDICT: FAIL';
+    } else if (stdin.includes('R3_REV_ALWAYS_FAIL')) {
+      text = '【P0/P1 阻断问题】\\n1. 维持阻断\\nVERDICT: FAIL';
     }
     console.log(JSON.stringify({ type: 'thread.started', thread_id: sid }));
     console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text } }));
@@ -189,6 +194,72 @@ process.stdin.on('end', () => {
   }
 
   const sid = resumeId || (process.env.FORCE_SID || ('cl-sess-' + seq));
+
+  // ── S2（阶段2 引擎配套）专用分支：只由 S2_* 新关键字或交卷提示触发，不改变已有关键字行为 ──
+  const emit = (o) => console.log(JSON.stringify(o));
+  const mainMsg = (id, text, usage) => ({ type: 'assistant', parent_tool_use_id: null, session_id: sid, message: { id, model: 'test-model', ...(usage ? { usage } : {}), content: [{ type: 'text', text }] } });
+  // 强制交卷续接：S2_WRAPUP_FAIL 时进程报错退出，否则输出交卷结论
+  if (resumeId && stdin.includes('预算已用尽')) {
+    if (process.env.S2_WRAPUP_FAIL) { console.error('wrapup failed'); process.exit(2); }
+    emit({ type: 'system', subtype: 'init', session_id: sid, model: 'test-model', tools: [] });
+    emit(mainMsg('wu-' + seq, 'S2 交卷结论'));
+    emit({ type: 'result', session_id: sid, result: 'S2 交卷结论：根因在 a.js:10', is_error: false });
+    return;
+  }
+  // 大量子代理消息 + 2 条主会话消息
+  if (stdin.includes('S2_SUBAGENT_FLOOD')) {
+    emit({ type: 'system', subtype: 'init', session_id: sid, model: 'test-model', tools: [] });
+    emit(mainMsg('fm-1-' + seq, 'main 1', { input_tokens: 10, output_tokens: 1 }));
+    for (let i = 1; i <= 6; i++) emit({ type: 'assistant', parent_tool_use_id: 'toolu_sub', session_id: sid, message: { id: 'fs-' + i + '-' + seq, model: 'test-model', usage: { input_tokens: 10, output_tokens: 1 }, content: [{ type: 'text', text: 'sub ' + i }] } });
+    emit(mainMsg('fm-2-' + seq, 'main 2', { input_tokens: 10, output_tokens: 1 }));
+    emit({ type: 'result', session_id: sid, result: 'S2 子代理流完成', is_error: false });
+    return;
+  }
+  // 按步累计：首次 3 条主会话请求后 503 失败，续接（会话 s2acc-*）再 3 条请求后成功
+  if (stdin.includes('S2_ACCUM') || (resumeId && resumeId.startsWith('s2acc-'))) {
+    const asid = resumeId || ('s2acc-' + seq);
+    emit({ type: 'system', subtype: 'init', session_id: asid, model: 'test-model', tools: [] });
+    for (let i = 1; i <= 3; i++) emit({ type: 'assistant', parent_tool_use_id: null, session_id: asid, message: { id: 'acc-' + seq + '-' + i, model: 'test-model', usage: { input_tokens: 10, output_tokens: 1 }, content: [{ type: 'text', text: 'acc ' + i }] } });
+    if (!resumeId) {
+      emit({ type: 'result', session_id: asid, result: 'API Error: 503 No available accounts', is_error: true });
+      process.exit(1);
+    }
+    emit({ type: 'result', session_id: asid, result: 'S2 累计完成', is_error: false });
+    return;
+  }
+  // 强制交卷首轮：连续 5 条主会话请求，结果迟迟不出（等待被预算终止）
+  if (stdin.includes('S2_WRAPUP')) {
+    emit({ type: 'system', subtype: 'init', session_id: sid, model: 'test-model', tools: [] });
+    for (let i = 1; i <= 5; i++) emit(mainMsg('w0-' + seq + '-' + i, 'explore ' + i, { input_tokens: 10, output_tokens: 1 }));
+    setTimeout(() => emit({ type: 'result', session_id: sid, result: 'should not finish', is_error: false }), 3000);
+    return;
+  }
+  // 可观测性：主/子 usage + 主/子 tool_result（主会话一条 >8KB）
+  if (stdin.includes('S2_OBS')) {
+    emit({ type: 'system', subtype: 'init', session_id: sid, model: 'test-model', tools: [] });
+    emit({ type: 'assistant', parent_tool_use_id: null, session_id: sid, message: { id: 'ob-m1', model: 'test-model', usage: { input_tokens: 100, cache_read_input_tokens: 1000, cache_creation_input_tokens: 50, output_tokens: 10 }, content: [{ type: 'tool_use', id: 'tu1', name: 'Read', input: { file_path: 'a.js' } }] } });
+    emit({ type: 'user', parent_tool_use_id: null, session_id: sid, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu1', content: 'x'.repeat(9000) }] } });
+    emit({ type: 'assistant', parent_tool_use_id: 'toolu_t2', session_id: sid, message: { id: 'ob-s1', model: 'test-model', usage: { input_tokens: 5000, cache_read_input_tokens: 50000, output_tokens: 5 }, content: [{ type: 'tool_use', id: 'tu3', name: 'Grep', input: {} }] } });
+    emit({ type: 'user', parent_tool_use_id: 'toolu_t2', session_id: sid, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu3', content: [{ type: 'text', text: 'y'.repeat(100) }] }] } });
+    emit(mainMsg('ob-m2', 'S2 观测完成', { input_tokens: 200, cache_read_input_tokens: 2000, output_tokens: 20 }));
+    emit({ type: 'result', session_id: sid, result: 'S2 观测完成', is_error: false });
+    return;
+  }
+  // 只失败一次（非临时故障）
+  if (stdin.includes('S2_FAIL_ONCE') && process.env.S2_FAIL_FLAG && !fs.existsSync(process.env.S2_FAIL_FLAG)) {
+    fs.writeFileSync(process.env.S2_FAIL_FLAG, '1');
+    console.error('simulated step failure');
+    process.exit(1);
+  }
+  // 定位守卫：新建临时测试文件、改已跟踪文件 b、改脏文件 a、写 .omc（之后按常规输出）
+  if (stdin.includes('S2_GUARD_WRITE')) {
+    fs.writeFileSync('OrchaTmp_x.test.js', 'tmp\\n');
+    fs.writeFileSync('b.txt', 'B changed by locate\\n');
+    fs.writeFileSync('a.txt', 'A changed by locate\\n');
+    fs.mkdirSync('.omc', { recursive: true });
+    fs.writeFileSync(path.join('.omc', 'x.md'), 'keep\\n');
+  }
+
   let reply = '常规输出';
   if (stdin.includes('TRIGGER_SKILL_GATE') && !resumeId) {
     reply = 'T2 根因已定位，T3 方案如下：\\n方案 A：最小改动修复\\n方案 B：重构接口\\n推荐：方案 A\\n当前停在 3.1，等待用户确认后继续执行。';
@@ -210,9 +281,31 @@ process.stdin.on('end', () => {
     reply = '已按审核意见修复';
   } else if (stdin.includes('并行分析')) {
     reply = '独立分析结果';
+  } else if (stdin.includes('T_CRITIC_FULL')) {
+    reply = '审核结论：共 2 条【必须修改】\\n【必须修改】\\n1. 【后端】接口缺字段 MUST_A\\n【前端】页面缺校验 MUST_B\\n【建议修改】\\n1. 【前端】文案 SUGGEST_C\\nVERDICT: REVISE';
+  } else if (stdin.includes('T_SECTION')) {
+    reply = '# 审查\\n结论A\\n## 代码事实索引\\n- web:src/a.js getUser\\n### 表\\n- t_user\\n## 其他\\ny';
   } else if (stdin.includes('兜底测试')) {
     reply = '新会话兜底成功';
   }
+  // S2 jiraHolds：审核第 1 轮标需拍板并 FAIL，第 2 轮只给 PASS
+  if (stdin.includes('S2_HOLD_REVIEW I1')) reply = '[[JIRA]]\\nABC-1 需拍板：规格冲突\\n[[/JIRA]]\\nVERDICT: FAIL';
+  else if (stdin.includes('S2_HOLD_REVIEW I2')) reply = 'VERDICT: PASS';
+  // R3 反驳放行测试：第 1 轮 FAIL，第 2 轮修复零改动但给出明确未采纳反驳，第 2 轮复审撤回 PASS 或仍 FAIL
+  if (stdin.includes('R3_FIX_REBUT_1')) reply = '## 审核意见逐条回应\\n- 问题1：未采纳（依据 src/a.js:10 业务允许）';
+  else if (stdin.includes('R3_FIX_REBUT_2')) reply = '## 审核意见逐条回应\\n- 问题1：未采纳（补充依据 src/a.js:20）';
+  else if (stdin.includes('R3_REV_PASS_ON_REBUT')) reply = stdin.includes('未采纳（依据 src/a.js:10') ? '【已撤回/接受未采纳】\\n1. 接受\\nVERDICT: PASS' : '【P0/P1 阻断问题】\\n1. 误报项\\nVERDICT: FAIL';
+  else if (stdin.includes('R3_REV_ALWAYS_FAIL')) reply = '【P0/P1 阻断问题】\\n1. 维持阻断\\nVERDICT: FAIL';
+  // R4 handoff + model override：带 --model opus 时按 opus 报告主会话模型
+  if (stdin.includes('R4_IMPL_CHECK')) {
+    const mi = args.indexOf('--model');
+    const actualM = mi >= 0 && args[mi + 1] ? ('claude-' + args[mi + 1] + '-4') : 'claude-sonnet-4';
+    console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: sid, model: actualM, tools: [] }));
+    console.log(JSON.stringify({ type: 'assistant', parent_tool_use_id: null, session_id: sid, message: { id: 'r4-' + seq, model: actualM, content: [{ type: 'text', text: 'impl ok' }] } }));
+    console.log(JSON.stringify({ type: 'result', session_id: sid, result: 'R4_IMPL_DONE model=' + actualM, total_cost_usd: 0.05, is_error: false, model_usage_since_last_result: { [actualM]: { inputTokens: 100, cacheReadInputTokens: 0, outputTokens: 10, costUSD: 0.05 } } }));
+    return;
+  }
+  if (stdin.includes('R4_REV_PASS')) reply = 'VERDICT: PASS';
 
   if (stdin.includes('T21_CRITIC_I2_FAIL') && process.env.FAIL_ONCE_FILE && !fs.existsSync(process.env.FAIL_ONCE_FILE)) {
     fs.writeFileSync(process.env.FAIL_ONCE_FILE, '1');
@@ -230,11 +323,42 @@ process.stdin.on('end', () => {
     return;
   }
 
+  if (stdin.includes('T_PROG_WRITE')) fs.writeFileSync('prog.txt', 'change ' + seq + '\\n');
+
   if (stdin.includes('TRIGGER_QUOTA') && process.env.QUOTA_FLAG && !fs.existsSync(process.env.QUOTA_FLAG)) {
     fs.writeFileSync(process.env.QUOTA_FLAG, '1');
     const resetStr = process.env.QUOTA_RESET_STR || '2026-12-08 05:45:44';
     console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: sid, model: 'glm-5.4', tools: [] }));
     console.log(JSON.stringify({ type: 'result', session_id: sid, result: \`(429) · [1308][已达到 5 小时的使用上限。您的限额将在 \${resetStr} 重置。]\`, is_error: true }));
+    process.exit(1);
+  }
+
+  // P0-1：按计数连续返回 503（含 Claude CLI 重试用尽后的 <synthetic> 错误消息），用于重试用尽场景
+  if (process.env.FAIL_503_CNT) {
+    const n = fs.existsSync(process.env.FAIL_503_CNT) ? Number(fs.readFileSync(process.env.FAIL_503_CNT, 'utf8')) : 0;
+    if (n < Number(process.env.FAIL_503_TIMES || 0)) {
+      fs.writeFileSync(process.env.FAIL_503_CNT, String(n + 1));
+      console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: sid, model: 'test-model', tools: [] }));
+      console.log(JSON.stringify({ type: 'assistant', parent_tool_use_id: null, session_id: sid, message: { id: 'ok-' + seq, model: 'test-model', content: [{ type: 'text', text: 'working' }] } }));
+      console.log(JSON.stringify({ type: 'assistant', parent_tool_use_id: null, session_id: sid, is_api_error_message: true, error: 'server_error', message: { id: 'syn-' + seq, model: '<synthetic>', content: [{ type: 'text', text: 'API Error: 503 No available accounts' }] } }));
+      console.log(JSON.stringify({ type: 'result', session_id: sid, result: 'API Error: 503 No available accounts', is_error: true }));
+      process.exit(1);
+    }
+  }
+  // P0-1 3c：续接调用输出含 503 字样的结果后卡住直到超时（result 文本会进入 transientText，用来验证超时守卫）
+  if (resumeId && process.env.HANG_RESUME_FILE && !fs.existsSync(process.env.HANG_RESUME_FILE)) {
+    fs.writeFileSync(process.env.HANG_RESUME_FILE, '1');
+    console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: sid, model: 'test-model', tools: [] }));
+    console.log(JSON.stringify({ type: 'result', session_id: sid, result: 'API Error: 503 No available accounts', is_error: false }));
+    console.log(JSON.stringify({ type: 'assistant', parent_tool_use_id: null, message: { id: 'hang-' + seq, model: 'test-model', content: [{ type: 'text', text: 'API Error: 503 No available accounts' }] } }));
+    setTimeout(() => {}, 20000);
+    return;
+  }
+
+  if (stdin.includes('TRIGGER_503') && process.env.FAIL_503_FILE && !fs.existsSync(process.env.FAIL_503_FILE)) {
+    fs.writeFileSync(process.env.FAIL_503_FILE, '1');
+    console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: sid, model: 'test-model', tools: [] }));
+    console.log(JSON.stringify({ type: 'result', session_id: sid, result: 'API Error: 503 No available accounts', is_error: true }));
     process.exit(1);
   }
 
@@ -518,6 +642,22 @@ const mkCfg = () => ({
   h('stdout', JSON.stringify({ type: 'assistant', parent_tool_use_id: null, message: { id: 'a2', model: 'claude-opus-5' } }));
   check('T1.4 主会话从 glm-5.4 变成 opus 能识别漂移', drifts.length === 1 && drifts[0].actual === 'claude-opus-5' && st.models['claude-opus-5'] === 1, JSON.stringify({ drifts, models: st.models }));
 
+  // P0-1 1a：Claude CLI 重试用尽后的 <synthetic> 错误消息不参与模型判定
+  {
+    const d2 = []; const s2 = {};
+    const h2 = createStreamHandler('claude-json', mkUi(), 'claude', 'syn', s2, null, null, { expectModel: 'claude-opus-5-5', onModelDrift: (d) => d2.push(d) });
+    h2('stdout', JSON.stringify({ type: 'assistant', parent_tool_use_id: null, message: { id: 'o1', model: 'claude-opus-5-5' } }));
+    h2('stdout', JSON.stringify({ type: 'assistant', parent_tool_use_id: null, is_api_error_message: true, error: 'server_error', message: { id: 'syn1', model: '<synthetic>', content: [{ type: 'text', text: 'API Error: 503 No available accounts' }] } }));
+    h2('stdout', JSON.stringify({ type: 'result', is_error: true, result: 'API Error: 503 No available accounts' }));
+    check('P0-1 synthetic 错误消息不触发漂移且不计入 models', d2.length === 0 && !s2.models?.['<synthetic>'] && s2.models?.['claude-opus-5-5'] === 1 && s2.isError === true,
+      JSON.stringify({ d2, models: s2.models, isError: s2.isError }));
+    const d3 = []; const s3 = {};
+    const h3 = createStreamHandler('claude-json', mkUi(), 'claude', 'syn2', s3, null, null, { onModelDrift: (d) => d3.push(d) });
+    h3('stdout', JSON.stringify({ type: 'assistant', parent_tool_use_id: null, message: { id: 'syn0', model: '<synthetic>', content: [{ type: 'text', text: 'API Error: 503' }] } }));
+    h3('stdout', JSON.stringify({ type: 'assistant', parent_tool_use_id: null, message: { id: 'o2', model: 'claude-opus-5-5' } }));
+    check('P0-1 synthetic 首条消息不作为基准模型', d3.length === 0 && !s3.models?.['<synthetic>'], JSON.stringify({ d3, models: s3.models }));
+  }
+
   // 无人值守漂移终止并记 stopReason=provider-drift；有人值守发告警继续
   const proj = path.join(tmp, 'p-t14'); fs.mkdirSync(proj);
   const wf = { name: 't14-test', expectModel: 'glm-5.4', steps: [{ id: 's1', role: 'cl', ask: false, prompt: 'TRIGGER_DRIFT' }] };
@@ -529,6 +669,43 @@ const mkCfg = () => ({
   const rAtt = await runWorkflow(wf, { task: 'drift-att', cfg: mkCfg(), cwd: proj, ui: uiAtt, autoApprove: false });
   const runAtt = JSON.parse(fs.readFileSync(path.join(rAtt.runDir, 'run.json'), 'utf8'));
   check('T1.4 有人值守漂移发告警但不终止', rAtt.ok && uiAtt.ev.some(([t, d]) => t === 'info' && d.level === 'warn' && d.text.includes('模型漂移')) && !runAtt.calls[0].models?.['claude-sonnet-5'], JSON.stringify({ ok: rAtt.ok, models: runAtt.calls[0].models }));
+}
+
+// ── 8b. P0-2 不用工具的辅助调用关掉 MCP（空 MCP 配置文件，不直接传 JSON） ──
+{
+  const ntArgs = KNOWN_TOOLS.claude.noToolsArgs;
+  check('P0-2 claude noToolsArgs 含 --tools "" 与空 MCP 配置占位符',
+    JSON.stringify(ntArgs) === JSON.stringify(['--tools', '', '--strict-mcp-config', '--mcp-config', '{{EMPTY_MCP}}']), JSON.stringify(ntArgs));
+  const proj = path.join(tmp, 'p-p02'); fs.mkdirSync(proj);
+  const cfgP = mkCfg(); cfgP.custom.cl.noToolsArgs = ntArgs;
+  const logBefore = readLog().length;
+  const { out: draftOut } = await runLightDraftCall({ prompt: 'P02 辅助起草', cfg: cfgP, cwd: proj, runDir: path.join(proj, '.orcha', 'runs', 'p02') });
+  const draftArgs = readLog().slice(logBefore).at(-1)?.args || [];
+  const mcpFile = draftArgs[draftArgs.indexOf('--mcp-config') + 1];
+  let mcpJson = null; try { mcpJson = JSON.parse(fs.readFileSync(mcpFile, 'utf8')); } catch { /* 文件不存在或内容非法 */ }
+  check('P0-2 disableTools 调用带 --strict-mcp-config 与空 MCP 配置文件路径（占位符已替换）',
+    !!draftOut && draftArgs.includes('--tools') && draftArgs.includes('--strict-mcp-config') && draftArgs.includes('--mcp-config')
+      && !draftArgs.includes('{{EMPTY_MCP}}') && path.dirname(mcpFile) === process.env.ORCHA_HOME
+      && JSON.stringify(mcpJson) === JSON.stringify({ mcpServers: {} }),
+    JSON.stringify({ draftArgs, mcpJson }));
+  const wfN = { name: 'p02-normal', steps: [{ id: 's1', role: 'cl', ask: false, prompt: 'P02 普通步骤' }] };
+  await runWorkflow(wfN, { task: 'p02', cfg: cfgP, cwd: proj, ui: { event() {} }, autoApprove: true });
+  const normalArgs = readLog().at(-1)?.args || [];
+  check('P0-2 普通步骤不带禁用工具/MCP 参数', !normalArgs.includes('--tools') && !normalArgs.includes('--strict-mcp-config') && !normalArgs.includes('--mcp-config'), JSON.stringify(normalArgs));
+}
+
+// ── 8c. D3 辅助调用默认降级到注册表 lightModel（未配置 config.lightModel、工作流无 expectModel/models 时） ──
+{
+  const claudeDef = toolDef({ custom: {}, overrides: {} }, 'claude');
+  const batchWf = { name: 'batch', roles: {}, steps: [] };
+  const quickWf = JSON.parse(fs.readFileSync(new URL('../workflows/quick.json', import.meta.url), 'utf8'));
+  check('D3 _post / runLightDraftCall 无 config.lightModel 时用注册表 lightModel',
+    resolveModel({ stepId: '_post', useLightModel: true }, batchWf, claudeDef, 'claude', {}) === 'sonnet'
+      && resolveModel({ stepId: '_post', useLightModel: true }, quickWf, claudeDef, 'claude', {}) === 'sonnet'
+      && resolveModel({ stepId: 'impl' }, quickWf, claudeDef, 'claude', {}) === null);
+  check('D3 工作流设 expectModel 时不自动降级，config.lightModel 仍优先',
+    resolveModel({ stepId: '_post', useLightModel: true }, { ...batchWf, expectModel: 'opus' }, claudeDef, 'claude', {}) === null
+      && resolveModel({ stepId: '_post', useLightModel: true }, { ...batchWf, expectModel: 'opus' }, claudeDef, 'claude', { lightModel: 'haiku' }) === 'haiku');
 }
 
 // ── 9. T1.5 {{diff}} 模板变量与 quick.json 配置校验 ──
@@ -656,6 +833,268 @@ const mkCfg = () => ({
     JSON.stringify({ status: runC.status, arbiter: runC.arbiter, resumeStep: resumeC.step.id }));
 }
 
+// ── 12x. 循环无进展早停：修复后 diff 与上一轮审核时相同则跳过重复审核，直接进入上限处理 ──
+{
+  const sh = (cwd, ...a) => execFileSync('git', a, { cwd, encoding: 'utf8' }).trim();
+  const mkRepo = (name) => {
+    const d = path.join(tmp, name); fs.mkdirSync(d);
+    sh(d, 'init', '-q'); fs.writeFileSync(path.join(d, 'base.txt'), 'base\n');
+    sh(d, 'add', '-A'); sh(d, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'init');
+    return d;
+  };
+  const makeWf = (fixPrompt) => ({
+    name: 't-noprog',
+    roles: { dev: 'cl', reviewer: 'cx' },
+    steps: [
+      { id: 'impl', title: '实现', role: 'dev', mode: 'edit', ask: false, prompt: 'impl code T_PROG_WRITE' },
+      {
+        id: 'loop', title: '审核循环', type: 'loop', max: 3, until: "has('review', 'VERDICT: PASS')",
+        steps: [
+          { id: 'fix', title: '修复', role: 'dev', mode: 'edit', when: "has('review', 'VERDICT: FAIL')", ask: false, prompt: fixPrompt },
+          { id: 'review', title: '审核', role: 'reviewer', ask: false, prompt: 'T22_ALWAYS_FAIL 审核 diff：{{diff}}' },
+        ],
+      },
+    ],
+  });
+  const count = (run, id) => run.calls.filter((c) => c.stepId === id).length;
+
+  // a. 修复不改代码：第 2 轮审核前早停，直接仲裁（APPROVE_WITH_RISKS）
+  const pA = mkRepo('p-noprog-a');
+  const cfgA = mkCfg(); cfgA.custom.cx.env = { TEST_LOG: logFile, TEST_MODE: 'codex', ARBITER_VERDICT: 'APPROVE_WITH_RISKS' };
+  const uiA = mkUi();
+  const rA = await runWorkflow(makeWf('fix 不改代码'), { task: 'noprog-a', cfg: cfgA, cwd: pA, ui: uiA, autoApprove: true });
+  const runA = JSON.parse(fs.readFileSync(path.join(rA.runDir, 'run.json'), 'utf8'));
+  check('T5.1a 修复未产生新改动时跳过重复审核并直接进入仲裁',
+    rA.status === 'done-arbitrated' && count(runA, 'review') === 1 && count(runA, 'fix') === 1 && count(runA, 'loop-arbiter') === 1
+    && runA.log.some((l) => l.noProgress && l.iter === 2 && l.sameAsIter === 1)
+    && uiA.ev.some(([t, d]) => t === 'info' && String(d.text).includes('没有产生新改动')),
+    JSON.stringify({ status: rA.status, review: count(runA, 'review'), fix: count(runA, 'fix'), arb: count(runA, 'loop-arbiter') }));
+
+  // b. 修复每轮都改代码：照常跑满 3 轮审核后才仲裁
+  const pB = mkRepo('p-noprog-b');
+  const cfgB = mkCfg(); cfgB.custom.cx.env = { TEST_LOG: logFile, TEST_MODE: 'codex', ARBITER_VERDICT: 'APPROVE_WITH_RISKS' };
+  const rB = await runWorkflow(makeWf('fix 改代码 T_PROG_WRITE'), { task: 'noprog-b', cfg: cfgB, cwd: pB, ui: mkUi(), autoApprove: true });
+  const runB = JSON.parse(fs.readFileSync(path.join(rB.runDir, 'run.json'), 'utf8'));
+  check('T5.1b 修复有新改动时不早停、行为与原来一致',
+    rB.status === 'done-arbitrated' && count(runB, 'review') === 3 && count(runB, 'fix') === 2 && !runB.log.some((l) => l.noProgress),
+    JSON.stringify({ status: rB.status, review: count(runB, 'review'), fix: count(runB, 'fix') }));
+
+  // c. 有人值守：早停后询问，问题文字说明是“没有产生新改动”
+  const pC = mkRepo('p-noprog-c');
+  const cfgC = mkCfg(); cfgC.custom.cx.env = { TEST_LOG: logFile, TEST_MODE: 'codex' };
+  let askedC = '';
+  const uiC = { ...mkUi(), async approve() { return { decision: 'approve' }; }, async choose(q) { askedC = q.question; return 'a'; } };
+  const rC = await runWorkflow(makeWf('fix 不改代码'), { task: 'noprog-c', cfg: cfgC, cwd: pC, ui: uiC });
+  const runC = JSON.parse(fs.readFileSync(path.join(rC.runDir, 'run.json'), 'utf8'));
+  check('T5.1c 有人值守早停后询问且问题说明无新改动',
+    askedC.startsWith('第 2 轮修复没有产生新改动') && count(runC, 'review') === 1 && rC.status === 'done-unmet',
+    JSON.stringify({ askedC: askedC.slice(0, 40), review: count(runC, 'review'), status: rC.status }));
+
+  // d. 非 git 项目：diff 恒为空，不可比，不能早停
+  const pD = path.join(tmp, 'p-noprog-d'); fs.mkdirSync(pD);
+  const cfgD = mkCfg(); cfgD.custom.cx.env = { TEST_LOG: logFile, TEST_MODE: 'codex', ARBITER_VERDICT: 'APPROVE_WITH_RISKS' };
+  const rD = await runWorkflow(makeWf('fix 改代码 T_PROG_WRITE'), { task: 'noprog-d', cfg: cfgD, cwd: pD, ui: mkUi(), autoApprove: true });
+  const runD = JSON.parse(fs.readFileSync(path.join(rD.runDir, 'run.json'), 'utf8'));
+  check('T5.1d 非 git 项目 diff 不可比时不早停', count(runD, 'review') === 3 && !runD.log.some((l) => l.noProgress),
+    JSON.stringify({ review: count(runD, 'review') }));
+
+  // e. 审核在前、修复在后的循环：早停后仲裁要求再修一轮，下一轮修复必须真正执行
+  const pE = mkRepo('p-noprog-e');
+  const cfgE = mkCfg(); cfgE.custom.cx.env = { TEST_LOG: logFile, TEST_MODE: 'codex', ARBITER_VERDICT: 'ONE_MORE_ROUND' };
+  const wfE = {
+    name: 't-noprog-e', roles: { dev: 'cl', reviewer: 'cx' },
+    steps: [
+      { id: 'impl', title: '实现', role: 'dev', mode: 'edit', ask: false, prompt: 'impl code T_PROG_WRITE' },
+      {
+        id: 'loop', title: '审核循环', type: 'loop', max: 3, until: "has('review', 'VERDICT: PASS')",
+        steps: [
+          { id: 'review', title: '审核', role: 'reviewer', ask: false, prompt: 'T22_ALWAYS_FAIL 审核 diff：{{diff}}' },
+          { id: 'fix', title: '修复', role: 'dev', mode: 'edit', when: "has('review', 'VERDICT: FAIL')", ask: false, prompt: 'fix 不改代码 {{feedback}}' },
+        ],
+      },
+    ],
+  };
+  const rE = await runWorkflow(wfE, { task: 'noprog-e', cfg: cfgE, cwd: pE, ui: { ...mkUi(), async defer() {} }, autoApprove: true });
+  const runE = JSON.parse(fs.readFileSync(path.join(rE.runDir, 'run.json'), 'utf8'));
+  check('T5.1e 仲裁 ONE_MORE_ROUND 后清空哈希，下一轮修复照常执行',
+    count(runE, 'fix') === 2 && count(runE, 'review') === 2 && runE.calls.some((c) => c.stepId === 'fix' && c.iter === 3),
+    JSON.stringify({ status: rE.status, fix: runE.calls.filter((c) => c.stepId === 'fix').map((c) => c.iter), review: runE.calls.filter((c) => c.stepId === 'review').map((c) => c.iter) }));
+
+  // f. loop 上写 noProgressStop:false 可关闭早停
+  const pF = mkRepo('p-noprog-f');
+  const cfgF = mkCfg(); cfgF.custom.cx.env = { TEST_LOG: logFile, TEST_MODE: 'codex', ARBITER_VERDICT: 'APPROVE_WITH_RISKS' };
+  const wfF = makeWf('fix 不改代码'); wfF.steps[1].noProgressStop = false;
+  const rF = await runWorkflow(wfF, { task: 'noprog-f', cfg: cfgF, cwd: pF, ui: mkUi(), autoApprove: true });
+  const runF = JSON.parse(fs.readFileSync(path.join(rF.runDir, 'run.json'), 'utf8'));
+  check('T5.1f noProgressStop:false 关闭早停', count(runF, 'review') === 3 && !runF.log.some((l) => l.noProgress), JSON.stringify({ review: count(runF, 'review') }));
+
+  // h. 早停后仲裁升级人工（awaiting-approval），人工改了代码再续跑：重新比较 diff，审核照常执行
+  const pH = mkRepo('p-noprog-h');
+  const cfgH = mkCfg(); cfgH.custom.cx.env = { TEST_LOG: logFile, TEST_MODE: 'codex', ARBITER_VERDICT: 'ESCALATE' }; cfgH.arbiter = { redlines: ['并发'] };
+  const rH1 = await runWorkflow(makeWf('fix 不改代码'), { task: 'noprog-h', cfg: cfgH, cwd: pH, ui: { ...mkUi(), async defer() {} }, autoApprove: true });
+  fs.writeFileSync(path.join(pH, 'manual.txt'), '人工修改\n');
+  const cfgH2 = mkCfg(); cfgH2.custom.cx.env = { TEST_LOG: logFile, TEST_MODE: 'codex', ARBITER_VERDICT: 'APPROVE_WITH_RISKS' };
+  const rH2 = await runWorkflow(makeWf('fix 不改代码'), { task: 'noprog-h', cfg: cfgH2, cwd: pH, ui: { ...mkUi(), async defer() {} }, autoApprove: true, resume: { runId: path.basename(rH1.runDir), adopt: false } });
+  const runH = JSON.parse(fs.readFileSync(path.join(rH2.runDir, 'run.json'), 'utf8'));
+  check('T5.1h 早停升级人工后改代码续跑：重新比较 diff 并照常审核',
+    rH1.status === 'awaiting-approval' && runH.calls.some((c) => c.stepId === 'review' && c.iter === 2),
+    JSON.stringify({ first: rH1.status, second: rH2.status, review: runH.calls.filter((c) => c.stepId === 'review').map((c) => c.iter) }));
+
+  // j. 非批次无人值守的代码审核循环：仲裁 ESCALATE（未触红线）不中断，标记 done-flagged 照常收尾并写 DECISIONS.md
+  const pJ = mkRepo('p-flagged-j');
+  const cfgJ = mkCfg(); cfgJ.custom.cx.env = { TEST_LOG: logFile, TEST_MODE: 'codex', ARBITER_VERDICT: 'ESCALATE' };
+  const deferJ = [];
+  const rJ = await runWorkflow(makeWf('fix 改代码 T_PROG_WRITE'), { task: 'flagged-j', cfg: cfgJ, cwd: pJ, ui: { ...mkUi(), async defer(x) { deferJ.push(x); } }, autoApprove: true });
+  const runJ = JSON.parse(fs.readFileSync(path.join(rJ.runDir, 'run.json'), 'utf8'));
+  const decJ = fs.readFileSync(path.join(pJ, 'docs', 'orcha', 'DECISIONS.md'), 'utf8');
+  check('T6.2a 无人值守审核未通过不中断：done-flagged + 记录待拍板',
+    rJ.ok && rJ.status === 'done-flagged' && rJ.flagged === true && runJ.status === 'done-flagged' && runJ.flagged?.[0]?.step === 'loop' && !deferJ.length && decJ.includes('待人工拍板'),
+    JSON.stringify({ status: rJ.status, flagged: runJ.flagged, defer: deferJ.length }));
+
+  // k. 有人值守（autoApprove=false 但处于 quiet 自动阶段）仍按原逻辑暂停等人
+  const pK = mkRepo('p-flagged-k');
+  const cfgK = mkCfg(); cfgK.custom.cx.env = { TEST_LOG: logFile, TEST_MODE: 'codex', ARBITER_VERDICT: 'ESCALATE' };
+  const wfK = makeWf('fix 改代码 T_PROG_WRITE'); wfK.autoAfter = 'impl';
+  const rK = await runWorkflow(wfK, { task: 'flagged-k', cfg: cfgK, cwd: pK, ui: { ...mkUi(), async defer() {} }, autoApprove: false, resume: null });
+  check('T6.2b 非无人值守的自动阶段 ESCALATE 仍暂停待拍板', rK.status === 'awaiting-approval', rK.status);
+
+  // j2. 标记待拍板后，后续步骤失败再续跑：仍是 done-flagged，不能变成 done-arbitrated
+  const pJ2 = mkRepo('p-flagged-j2');
+  const cfgJ2 = mkCfg(); cfgJ2.custom.cx.env = { TEST_LOG: logFile, TEST_MODE: 'codex', ARBITER_VERDICT: 'ESCALATE' };
+  cfgJ2.custom.cl.env = { TEST_LOG: logFile, TEST_MODE: 'claude', FAIL_503_FILE: path.join(tmp, 'fail503-j2') }; cfgJ2.maxTransientRetries = 0;
+  const wfJ2 = makeWf('fix 改代码 T_PROG_WRITE'); wfJ2.steps.push({ id: 'report', title: '汇报', role: 'dev', ask: false, prompt: 'TRIGGER_503 汇报' });
+  const rJ2a = await runWorkflow(wfJ2, { task: 'flagged-j2', cfg: cfgJ2, cwd: pJ2, ui: { ...mkUi(), async defer() {} }, autoApprove: true });
+  const rJ2b = await runWorkflow(wfJ2, { task: 'flagged-j2', cfg: cfgJ2, cwd: pJ2, ui: { ...mkUi(), async defer() {} }, autoApprove: true, resume: { runId: path.basename(rJ2a.runDir), adopt: false } });
+  check('T6.2c 待拍板后续步骤失败再续跑仍为 done-flagged', !rJ2a.ok && rJ2b.status === 'done-flagged', JSON.stringify({ first: rJ2a.status, second: rJ2b.status }));
+
+  // i. 503 等接口临时故障：退避后续接原会话，不从零重跑
+  const pI = path.join(tmp, 'p-503'); fs.mkdirSync(pI);
+  const wfI = { name: 't-503', steps: [{ id: 'impl', title: '实现', role: 'cl', mode: 'edit', ask: false, prompt: 'TRIGGER_503 实现' }] };
+  const cfgI = mkCfg(); cfgI.custom.cl.env = { TEST_LOG: logFile, TEST_MODE: 'claude', FAIL_503_FILE: path.join(tmp, 'fail503-i') }; cfgI.transientBackoffMs = 5;
+  const rI = await runWorkflow(wfI, { task: 't503', cfg: cfgI, cwd: pI, ui: mkUi(), autoApprove: true });
+  const runI = JSON.parse(fs.readFileSync(path.join(rI.runDir, 'run.json'), 'utf8'));
+  const callsI = runI.calls.filter((c) => c.stepId === 'impl');
+  const promptI2 = callsI[1] ? fs.readFileSync(callsI[1].promptFile, 'utf8') : '';
+  check('T6.1a 503 临时故障退避后续接原会话',
+    rI.ok && callsI.length === 2 && callsI[1].resumed && callsI[1].sessionId === callsI[0].sessionId && promptI2.includes('接口临时故障') && runI.log.some((l) => l.transient),
+    JSON.stringify({ ok: rI.ok, calls: callsI.map((c) => ({ ok: c.ok, resumed: c.resumed, sid: c.sessionId })) }));
+
+  // i2. 临时故障重试用尽导致步骤失败：会话打中断标记，续跑时续接该会话而不是开新会话从零重跑
+  const pI2 = path.join(tmp, 'p-503b'); fs.mkdirSync(pI2);
+  const cfgI2 = mkCfg(); cfgI2.custom.cl.env = { TEST_LOG: logFile, TEST_MODE: 'claude', FAIL_503_FILE: path.join(tmp, 'fail503-b') }; cfgI2.maxTransientRetries = 0;
+  const rI2a = await runWorkflow(wfI, { task: 't503b', cfg: cfgI2, cwd: pI2, ui: mkUi(), autoApprove: true });
+  const runI2a = JSON.parse(fs.readFileSync(path.join(rI2a.runDir, 'run.json'), 'utf8'));
+  const sessI2 = runI2a.sessions?.['step:impl:cl'];
+  const rI2b = await runWorkflow(wfI, { task: 't503b', cfg: cfgI2, cwd: pI2, ui: mkUi(), autoApprove: true, resume: { runId: path.basename(rI2a.runDir), adopt: false } });
+  const runI2b = JSON.parse(fs.readFileSync(path.join(rI2b.runDir, 'run.json'), 'utf8'));
+  const lastI2 = runI2b.calls.filter((c) => c.stepId === 'impl').at(-1);
+  const promptI2b = lastI2 ? fs.readFileSync(lastI2.promptFile, 'utf8') : '';
+  check('T6.1b 失败后续跑续接中断会话',
+    !rI2a.ok && !!sessI2?.interrupted && rI2b.ok && lastI2.resumed && lastI2.sessionId === sessI2.id && promptI2b.includes('上次执行在中途中断') && !runI2b.sessions?.['step:impl:cl']?.interrupted,
+    JSON.stringify({ first: rI2a.status, sess: sessI2, second: rI2b.status, last: lastI2 && { resumed: lastI2.resumed, sid: lastI2.sessionId } }));
+
+  // i3. P0-1 无人值守：503 重试用尽不丢原会话（不走 resume-fallback），打中断标记，续跑续接同一会话；<synthetic> 不误判漂移
+  {
+    const pI3 = path.join(tmp, 'p-503c'); fs.mkdirSync(pI3);
+    const wfI3 = { name: 't-503c', expectModel: 'test-model', steps: [{ id: 'impl', title: '实现', role: 'cl', mode: 'edit', ask: false, prompt: '实现 P01' }] };
+    const cfgI3 = mkCfg(); cfgI3.custom.cl.env = { TEST_LOG: logFile, TEST_MODE: 'claude', FAIL_503_CNT: path.join(tmp, 'cnt-i3'), FAIL_503_TIMES: '3' };
+    cfgI3.maxTransientRetries = 2; cfgI3.transientBackoffMs = 5;
+    const rI3a = await runWorkflow(wfI3, { task: 't503c', cfg: cfgI3, cwd: pI3, ui: mkUi(), autoApprove: true });
+    const runI3a = JSON.parse(fs.readFileSync(path.join(rI3a.runDir, 'run.json'), 'utf8'));
+    const callsI3a = runI3a.calls.filter((c) => c.stepId === 'impl');
+    const sessI3 = runI3a.sessions?.['step:impl:cl'];
+    check('P0-1 无人值守 503 重试用尽：不开新会话、不判漂移、原会话打中断标记',
+      !rI3a.ok && runI3a.stopReason !== 'provider-drift' && callsI3a.length === 3 && callsI3a.every((c) => c.sessionId === callsI3a[0].sessionId)
+        && !runI3a.log.some((l) => l.decision === 'resume-fallback') && runI3a.log.some((l) => l.decision === 'transient-exhausted') && !!sessI3?.interrupted && sessI3.id === callsI3a[0].sessionId
+        && !runI3a.log.some((l) => l.modelDrift) && callsI3a.every((c) => !c.models?.['<synthetic>']),
+      JSON.stringify({ ok: rI3a.ok, stop: runI3a.stopReason, calls: callsI3a.map((c) => ({ sid: c.sessionId, resumed: c.resumed, models: c.models })), sess: sessI3 }));
+    const cfgI3b = mkCfg();
+    const rI3b = await runWorkflow(wfI3, { task: 't503c', cfg: cfgI3b, cwd: pI3, ui: mkUi(), autoApprove: true, resume: { runId: path.basename(rI3a.runDir), adopt: false } });
+    const runI3b = JSON.parse(fs.readFileSync(path.join(rI3b.runDir, 'run.json'), 'utf8'));
+    const lastI3 = runI3b.calls.filter((c) => c.stepId === 'impl').at(-1);
+    const promptI3b = lastI3 ? fs.readFileSync(lastI3.promptFile, 'utf8') : '';
+    check('P0-1 续跑以 continue 续接原会话', rI3b.ok && lastI3.resumed && lastI3.sessionId === sessI3?.id && promptI3b.includes('上次执行在中途中断'),
+      JSON.stringify({ ok: rI3b.ok, last: lastI3 && { resumed: lastI3.resumed, sid: lastI3.sessionId } }));
+  }
+
+  // i4. P0-1 有人值守：重试用尽弹选择，选「重试」以 transient 续接原会话，不开新会话
+  {
+    const pI4 = path.join(tmp, 'p-503d'); fs.mkdirSync(pI4);
+    const wfI4 = { name: 't-503d', steps: [{ id: 'impl', title: '实现', role: 'cl', mode: 'edit', ask: false, prompt: '实现 P01b' }] };
+    const cfgI4 = mkCfg(); cfgI4.custom.cl.env = { TEST_LOG: logFile, TEST_MODE: 'claude', FAIL_503_CNT: path.join(tmp, 'cnt-i4'), FAIL_503_TIMES: '2' };
+    cfgI4.maxTransientRetries = 1; cfgI4.transientBackoffMs = 5;
+    const chooses = [];
+    const uiI4 = { ...mkUi(), async choose(q) { chooses.push(q.question); return 'r'; } };
+    const rI4 = await runWorkflow(wfI4, { task: 't503d', cfg: cfgI4, cwd: pI4, ui: uiI4, autoApprove: false });
+    const runI4 = JSON.parse(fs.readFileSync(path.join(rI4.runDir, 'run.json'), 'utf8'));
+    const callsI4 = runI4.calls.filter((c) => c.stepId === 'impl');
+    const promptI4 = callsI4[2] ? fs.readFileSync(callsI4[2].promptFile, 'utf8') : '';
+    check('P0-1 有人值守重试用尽选「重试」续接原会话',
+      rI4.ok && chooses.length === 1 && callsI4.length === 3 && callsI4[2].resumed && callsI4[2].sessionId === callsI4[0].sessionId
+        && promptI4.includes('接口临时故障') && !runI4.log.some((l) => l.decision === 'resume-fallback'),
+      JSON.stringify({ ok: rI4.ok, chooses: chooses.length, calls: callsI4.map((c) => ({ sid: c.sessionId, resumed: c.resumed })) }));
+  }
+
+  // i5. P0-1 超时且输出含 503 字样：不按临时故障处理，续接失败仍走 resume-fallback 开新会话
+  {
+    const pI5 = path.join(tmp, 'p-503e'); fs.mkdirSync(pI5);
+    const wfI5 = { name: 't-503e', steps: [{ id: 'impl', title: '实现', role: 'cl', mode: 'edit', ask: false, timeoutMin: 0.03, prompt: '实现 P01c' }] };
+    const cfgI5 = mkCfg(); cfgI5.custom.cl.env = { TEST_LOG: logFile, TEST_MODE: 'claude', FAIL_503_CNT: path.join(tmp, 'cnt-i5'), FAIL_503_TIMES: '1', HANG_RESUME_FILE: path.join(tmp, 'hang-i5') };
+    cfgI5.maxTransientRetries = 1; cfgI5.transientBackoffMs = 5;
+    const rI5 = await runWorkflow(wfI5, { task: 't503e', cfg: cfgI5, cwd: pI5, ui: mkUi(), autoApprove: true });
+    const runI5 = JSON.parse(fs.readFileSync(path.join(rI5.runDir, 'run.json'), 'utf8'));
+    const callsI5 = runI5.calls.filter((c) => c.stepId === 'impl');
+    check('P0-1 超时含 503 字样不按临时故障处理（仍走 resume-fallback）',
+      rI5.ok && callsI5.length === 3 && callsI5[1].resumed && !callsI5[2].resumed && runI5.log.some((l) => l.decision === 'resume-fallback'),
+      JSON.stringify({ ok: rI5.ok, calls: callsI5.map((c) => ({ sid: c.sessionId, resumed: c.resumed, ok: c.ok })), log: runI5.log.map((l) => l.decision || l.transient || '') }));
+  }
+
+  // g. worktree 并行组中某路限额暂停：不能只合并成功部分继续，必须整体停止并保留 stopReason=quota
+  const pG = mkRepo('p-wt-quota');
+  const cfgG = mkCfg();
+  cfgG.custom.cl.env = { TEST_LOG: logFile, TEST_MODE: 'claude', QUOTA_FLAG: path.join(tmp, 'wt-quota.flag'), QUOTA_RESET_STR: '2099-01-01 00:00:00' };
+  const wfG = {
+    name: 't-wt-quota', roles: { dev: 'cl' },
+    steps: [{
+      id: 'build', title: '并行实现', type: 'parallel', isolation: 'worktree',
+      steps: [
+        { id: 'lane-a', title: 'A', role: 'dev', mode: 'edit', ask: false, prompt: 'lane a TRIGGER_QUOTA' },
+        { id: 'lane-b', title: 'B', role: 'dev', mode: 'edit', ask: false, prompt: 'lane b T_PROG_WRITE' },
+      ],
+    }],
+  };
+  const rG = await runWorkflow(wfG, { task: 'wt-quota', cfg: cfgG, cwd: pG, ui: mkUi(), autoApprove: true });
+  check('T5.1g worktree 并行组限额停止不被吞掉（stopReason=quota，未合并部分成果）',
+    !rG.ok && rG.stopReason === 'quota' && !fs.existsSync(path.join(pG, 'prog.txt')),
+    JSON.stringify({ ok: rG.ok, status: rG.status, stopReason: rG.stopReason }));
+}
+
+// ── 12y. 限额等待上限：重置时间超过 quotaMaxWaitMin 时不再干等，停止并记 stopReason=quota ──
+{
+  const proj = path.join(tmp, 'p-quota-cap'); fs.mkdirSync(proj);
+  const qFlag = path.join(tmp, 'quota-cap.flag');
+  const cfgQ = mkCfg();
+  cfgQ.custom.cl.env = { TEST_LOG: logFile, TEST_MODE: 'claude', QUOTA_FLAG: qFlag, QUOTA_RESET_STR: '2099-01-01 00:00:00' };
+  const wf = { name: 't-quota-cap', steps: [{ id: 's1', role: 'cl', ask: false, prompt: 'TRIGGER_QUOTA' }] };
+  const t0 = Date.now();
+  const rQ = await runWorkflow(wf, { task: 'quota-cap', cfg: cfgQ, cwd: proj, ui: mkUi(), autoApprove: true });
+  const runQ = JSON.parse(fs.readFileSync(path.join(rQ.runDir, 'run.json'), 'utf8'));
+  check('T5.2a 无人值守限额重置超过上限时立即停止并记 stopReason=quota',
+    !rQ.ok && rQ.stopReason === 'quota' && runQ.stopReason === 'quota' && runQ.calls.length === 1
+    && runQ.log.some((l) => l.quotaStop) && Date.now() - t0 < 20000,
+    JSON.stringify({ ok: rQ.ok, stopReason: rQ.stopReason, calls: runQ.calls.length }));
+
+  const proj2 = path.join(tmp, 'p-quota-cap2'); fs.mkdirSync(proj2);
+  const cfgQ2 = mkCfg();
+  cfgQ2.custom.cl.env = { TEST_LOG: logFile, TEST_MODE: 'claude', QUOTA_FLAG: path.join(tmp, 'quota-cap2.flag'), QUOTA_RESET_STR: '2099-01-01 00:00:00' };
+  let askedQ = '';
+  const uiQ2 = { ...mkUi(), async choose(q) { askedQ = q.question; return 's'; } };
+  const rQ2 = await runWorkflow(wf, { task: 'quota-cap2', cfg: cfgQ2, cwd: proj2, ui: uiQ2 });
+  check('T5.2b 有人值守询问后选择停止同样记 stopReason=quota',
+    !rQ2.ok && rQ2.stopReason === 'quota' && askedQ.includes('超过等待上限 60 分钟'),
+    JSON.stringify({ stopReason: rQ2.stopReason, askedQ: askedQ.slice(0, 60) }));
+}
+
 // ── 13. T2.3 限额感知（429/1308 按 +08:00 解析并复用同一会话重试） ──
 {
   const sample = '(429) · [1308][已达到 5 小时的使用上限。您的限额将在 2026-12-08 05:45:44 重置。]';
@@ -767,6 +1206,18 @@ const mkCfg = () => ({
   const diffOut = simpleTextDiff('docs/orcha/PLAN.md', 'line1\nold line\nline3', 'line1\nnew line\nline3');
   check('T3.4 simpleTextDiff 生成准确文本差异', diffOut.includes('-old line') && diffOut.includes('+new line'), diffOut);
 
+  // P1-3 CODEFACTS 适配外部仓库：只保存索引段、条目带仓库名、critic/fix 引用前先核实
+  const findDeep = (steps, pred) => { for (const s of steps || []) { if (pred(s)) return s; const hit = findDeep(s.steps, pred); if (hit) return hit; } return null; };
+  const fixTeamS = findDeep(teamWf.steps, (s) => [].concat(s.prompt || []).join('\n').includes('你是修复工程师'));
+  const archP = archS.prompt.join('\n');
+  const criticP = criticS.prompt.join('\n');
+  check('P1-3 save-codefacts 只写索引段且 architect 要求 仓库名:相对路径 + 符号名',
+    saveCf?.section === '## 代码事实索引' && archP.includes('## 代码事实索引') && archP.includes('仓库名:相对路径') && archP.includes('符号名') && archP.includes('不写绝对路径'),
+    JSON.stringify({ section: saveCf?.section }));
+  check('P1-3 critic 标签不再引用 CODEFACTS 作为审查结论，critic/fix 含先 Read 核实规则',
+    !criticP.includes('首轮 Architect 审查（第 2 轮起参考 docs/orcha/CODEFACTS.md）') && criticP.includes('{{steps.architect.output}}')
+      && criticP.includes('索引只是线索') && !!fixTeamS && fixTeamS.prompt.join('\n').includes('索引只是线索') && fixTeamS.prompt.join('\n').includes('按符号名定位'));
+
   // T3.5 校验：build 阶段 review-loop 的 fix 去掉 session 且传入 {{diff}} 和调用链要求
   const revLoop = teamWf.steps.find((s) => s.id === 'review-loop').steps;
   const teamFix = revLoop.find((s) => s.id === 'fix');
@@ -774,6 +1225,110 @@ const mkCfg = () => ({
   check('T3.5 team build 阶段 fix 已去掉 session 且提示词含 {{diff}} 与调用链要求',
     !teamFix.session && teamFix.prompt.join('\n').includes('{{diff}}') && teamFix.prompt.join('\n').includes('调用链')
     && teamRev.prompt.join('\n').includes('{{diff}}'));
+}
+
+// ── 16b. P1-3 write.section 只保存指定标题段 ──
+{
+  const md = ['# 审查', '结论 A', '## 必须修改', '1. x', '## 代码事实索引', '- web:src/a.js getUser', '### 表', '- t_user', '## 其他', 'y'].join('\n');
+  check('P1-3 extractSection 命中：取到下一个同级标题前，保留下级标题',
+    extractSection(md, '## 代码事实索引') === ['## 代码事实索引', '- web:src/a.js getUser', '### 表', '- t_user'].join('\n'), extractSection(md, '## 代码事实索引'));
+  check('P1-3 extractSection 未命中回退全文', extractSection(md, '## 不存在') === md);
+  const mdEnd = '结论\n## 代码事实索引（共 2 条）\n- a\n```sh\n# 注释不是标题\n```\n- b';
+  check('P1-3 extractSection 标题在末尾取到结尾、带后缀标题与代码块内 # 不截断', extractSection(mdEnd, '## 代码事实索引') === mdEnd.slice(mdEnd.indexOf('## 代码事实索引')), extractSection(mdEnd, '## 代码事实索引'));
+  check('P1-3 extractSection 上级标题也会截断', extractSection('## 代码事实索引\n- a\n# 总结\nz', '## 代码事实索引') === '## 代码事实索引\n- a');
+
+  const proj = path.join(tmp, 'p-section'); fs.mkdirSync(proj);
+  const wfS = { name: 'p13', steps: [
+    { id: 'arch', role: 'cl', ask: false, prompt: 'T_SECTION 审查' },
+    { id: 'save', type: 'write', from: 'arch', to: 'docs/CF.md', section: '## 代码事实索引' },
+    { id: 'save-all', type: 'write', from: 'arch', to: 'docs/ALL.md' },
+  ] };
+  const rS = await runWorkflow(wfS, { task: 'p13', cfg: mkCfg(), cwd: proj, ui: { event() {} }, autoApprove: true });
+  const cf = fs.readFileSync(path.join(proj, 'docs', 'CF.md'), 'utf8');
+  const all = fs.readFileSync(path.join(proj, 'docs', 'ALL.md'), 'utf8');
+  check('P1-3 write.section 端到端只写索引段，不带 section 时写全文',
+    rS.ok && cf.startsWith('## 代码事实索引') && cf.includes('web:src/a.js') && !cf.includes('结论A') && !cf.includes('## 其他') && all.includes('结论A') && all.includes('## 其他'),
+    JSON.stringify({ cf, all }));
+}
+
+// ── 16c. P2-4 修订步只注入审查的【必须修改】段（{{steps.<id>.blockers}}），全文落盘给路径 ──
+{
+  const critic = ['审核结论：共 2 条【必须修改】', '【必须修改】', '1. 【后端】接口缺字段 MUST_A', '【前端】页面缺校验 MUST_B', '【建议修改】', '1. 【前端】文案 SUGGEST_C', 'VERDICT: REVISE'].join('\n');
+  check('P2-4 extractMustFix 行首标题起、跳过 【前端】/【后端】 标签行、止于【建议修改】',
+    extractMustFix(critic) === ['【必须修改】', '1. 【后端】接口缺字段 MUST_A', '【前端】页面缺校验 MUST_B'].join('\n'), extractMustFix(critic));
+  const arch = ['## 【必须修改】', '### 1. 表缺索引 MUST_X', '**【建议】**', '- 命名 SUG_Y', '## 代码事实索引', '- web:src/a.js f'].join('\n');
+  check('P2-4 extractMustFix 支持 markdown/加粗标题，下级标题不截断', extractMustFix(arch) === ['## 【必须修改】', '### 1. 表缺索引 MUST_X'].join('\n'), extractMustFix(arch));
+  const archNoSug = ['【必须修改】', '1. MUST_X', '## 代码事实索引', '- web:src/a.js f'].join('\n');
+  check('P2-4 extractMustFix 无【建议】段时止于二级标题', extractMustFix(archNoSug) === '【必须修改】\n1. MUST_X', extractMustFix(archNoSug));
+  const rev = ['【必须修复】', '- a.js 越权 MUST_R', '【建议】', '- 风格', '【无法验证的风险】', '- x', 'VERDICT: FAIL'].join('\r\n');
+  check('P2-4 extractMustFix 支持【必须修复】与 CRLF', extractMustFix(rev) === '【必须修复】\n- a.js 越权 MUST_R', extractMustFix(rev));
+  check('P2-4 extractMustFix 无必须修改段返回空串', extractMustFix('只有建议\n【建议修改】\n- a') === '' && extractMustFix('') === '');
+  // 二审 HIGH：条目内的标签行不截断、多段必须修改全收集、标题下无内容回退、行内“复核”标题不当起点、加粗 VERDICT 截止
+  const mfA = extractMustFix(['【必须修改】', '1. 【后端】缺字段 M1', '   【依据】a.js', '   【修改建议】加字段', '2. 【前端】缺校验 M2', '【建议修改】', '- s'].join('\n'));
+  check('P2-4 二审 条目内【依据】/【修改建议】标签行不截断', mfA.includes('M2') && mfA.includes('【修改建议】加字段') && !mfA.includes('- s'), mfA);
+  const mfB = extractMustFix(['【必须修改】', '【P0】【后端】资金错误 M3', '【建议修改】', '- s'].join('\n'));
+  check('P2-4 二审 【P0】开头的条目不被当成段尾', mfB === '【必须修改】\n【P0】【后端】资金错误 M3', mfB);
+  const mfC = extractMustFix(['### 【必须修改】【后端】', '- M4', '### 【建议修改】', '- s1', '### 【必须修改】【前端】', '- M5', 'VERDICT: REVISE'].join('\n'));
+  const mfC2 = extractMustFix(['**【必须修改】（后端）**', '- M6', '**【必须修改】（前端）**', '- M7', '**VERDICT: REVISE**'].join('\n'));
+  check('P2-4 二审 分段的多个必须修改段全部收集、加粗 VERDICT 截止',
+    mfC.includes('M4') && mfC.includes('M5') && !mfC.includes('s1') && mfC2.includes('M6') && mfC2.includes('M7') && !mfC2.includes('VERDICT'), JSON.stringify({ mfC, mfC2 }));
+  check('P2-4 二审 标题下没有内容时返回空串（回退全文）', extractMustFix(['## 【必须修改】', '## 1. M8', '## 【建议修改】'].join('\n')) === '');
+  const mfE = extractMustFix(['## 【必须修改】复核（上一轮）', '- 旧项已关闭', '## 【必须修改】', '- M9', '## 【建议修改】', '- s'].join('\n'));
+  check('P2-4 二审 “【必须修改】复核”类标题不当起点', mfE === '## 【必须修改】\n- M9', mfE);
+  const mfF = extractMustFix(['**结论**：有 3 条【必须修改】', '## 一、【必须修改】', '### 1. M10', '## 二、【建议】（按价值排序）', '- s', '## 三、反方论证'].join('\n'));
+  check('P2-4 真实格式 “## 一、【必须修改】” 中文序号标题', mfF === '## 一、【必须修改】\n### 1. M10', mfF);
+
+  const proj = path.join(tmp, 'p-blockers'); fs.mkdirSync(proj);
+  const wfB = { name: 'p24', steps: [
+    { id: 'critic', role: 'cl', ask: false, prompt: 'T_CRITIC_FULL 审核' },
+    { id: 'rev', role: 'cl', ask: false, prompt: '修订依据：\n{{steps.critic.blockers}}' },
+    { id: 'plain', role: 'cl', ask: false, prompt: '普通输出' },
+    { id: 'rev2', role: 'cl', ask: false, prompt: '回退依据：\n{{steps.plain.blockers}}' },
+  ] };
+  const rB = await runWorkflow(wfB, { task: 'p24', cfg: mkCfg(), cwd: proj, ui: { event() {} }, autoApprove: true });
+  const runB = JSON.parse(fs.readFileSync(path.join(rB.runDir, 'run.json'), 'utf8'));
+  const pRev = fs.readFileSync(runB.calls.find((c) => c.stepId === 'rev').promptFile, 'utf8');
+  const pRev2 = fs.readFileSync(runB.calls.find((c) => c.stepId === 'rev2').promptFile, 'utf8');
+  const refPath = (pRev.match(/见：(\S+\.md)/) || [])[1] || '';
+  const fullText = refPath ? fs.readFileSync(path.resolve(proj, refPath), 'utf8') : '';
+  check('P2-4 {{steps.<id>.blockers}} 只注入必须修改项并给出全文路径',
+    rB.ok && pRev.includes('MUST_A') && pRev.includes('MUST_B') && !pRev.includes('SUGGEST_C') && !pRev.includes('VERDICT') && fullText.includes('SUGGEST_C') && fullText.includes('MUST_A'),
+    JSON.stringify({ pRev: pRev.slice(0, 400), refPath }));
+  check('P2-4 无必须修改段时回退注入全文', pRev2.includes('常规输出') && !pRev2.includes('见：'), pRev2.slice(0, 300));
+
+  // 二审 MEDIUM：并行（多工具）审查逐个工具提取，不丢第二个工具的必须修改项
+  const projP = path.join(tmp, 'p-blockers-par'); fs.mkdirSync(projP);
+  const wfP = { name: 'p24p', steps: [
+    { id: 'pcrit', type: 'parallel', tools: ['cl', 'cl2'], ask: false, prompt: 'T_CRITIC_FULL 并行审核' },
+    { id: 'prev', role: 'cl', ask: false, prompt: '修订依据：\n{{steps.pcrit.blockers}}' },
+  ] };
+  const rP = await runWorkflow(wfP, { task: 'p24p', cfg: mkCfg(), cwd: projP, ui: { event() {} }, autoApprove: true });
+  const runP = JSON.parse(fs.readFileSync(path.join(rP.runDir, 'run.json'), 'utf8'));
+  const pPrev = fs.readFileSync(runP.calls.find((c) => c.stepId === 'prev').promptFile, 'utf8');
+  check('P2-4 二审 并行审查两个工具的必须修改项都注入', rP.ok && pPrev.split('MUST_B').length === 3 && !pPrev.includes('SUGGEST_C'), pPrev.slice(0, 500));
+
+  // 二审 MEDIUM：没有 env 的渲染（interactive 步骤）不能静默变空，回退为全文
+  const projI = path.join(tmp, 'p-blockers-int'); fs.mkdirSync(projI);
+  const cfgBI = mkCfg(); cfgBI.custom.cl.interactiveArgs = ['{{PROMPT}}'];
+  const wfI = { name: 'p24i', steps: [
+    { id: 'critic', role: 'cl', ask: false, prompt: 'T_CRITIC_FULL 审核' },
+    { id: 'talk', type: 'interactive', role: 'cl', output: 'never-*.md', prompt: '对话依据：\n{{steps.critic.blockers}}' },
+  ] };
+  let rIi = null;
+  try { rIi = await runWorkflow(wfI, { task: 'p24i', cfg: cfgBI, cwd: projI, ui: { event() {}, async interactive() { return 0; }, async choose() { return 'n'; }, async confirm() { return false; } }, autoApprove: false }); } catch { /* 交互步骤无产出时可能终止，只关心提示词 */ }
+  const runsI = fs.readdirSync(path.join(projI, '.orcha', 'runs'));
+  const talkPrompt = fs.readdirSync(path.join(projI, '.orcha', 'runs', runsI[0], 'prompts')).find((f) => f.startsWith('talk.'));
+  const pTalk = talkPrompt ? fs.readFileSync(path.join(projI, '.orcha', 'runs', runsI[0], 'prompts', talkPrompt), 'utf8') : '';
+  check('P2-4 二审 interactive 步骤的 blockers 不为空', pTalk.includes('MUST_A'), JSON.stringify({ ok: rIi?.ok, pTalk: pTalk.slice(0, 200) }));
+
+  const teamWf = JSON.parse(fs.readFileSync(new URL('../workflows/team.json', import.meta.url), 'utf8'));
+  const flat = []; const walk = (ss) => (ss || []).forEach((s) => { flat.push(s); walk(s.steps); }); walk(teamWf.steps);
+  const pOf = (id) => [].concat(flat.find((s) => s.id === id)?.prompt || []).join('\n');
+  check('P2-4 team 修订步与 fix 改用 blockers 注入',
+    ['plan-revise', 'design-revise', 'api-revise'].every((id) => pOf(id).includes('{{steps.critic.blockers}}') && !pOf(id).includes('{{steps.critic.output}}'))
+      && pOf('plan-revise').includes('{{steps.architect.blockers}}') && pOf('fix').includes('{{steps.review.blockers}}') && !pOf('fix').includes('{{steps.review.output}}'));
+  check('P2-4 二审 design-revise 须读全文处理【前端】建议项、fix 的【建议】指向全文路径',
+    pOf('design-revise').includes('带【前端】标签的【建议修改】') && pOf('fix').includes('【建议】见文末全文路径'));
 }
 
 // ── 17. T4.2 步骤预算护栏（80% 接近告警 + 硬阈值终止 stopReason='budget'） ──
@@ -843,6 +1398,395 @@ const mkCfg = () => ({
   check('T4.3 后台子进程收到 overrides.env 且交互步骤不透传后台 env',
     rE.ok && bgOut.bg === '1' && bgOut.win === '200000' && bgOut.pct === '75' && bgOut.sub === 'sonnet' && interactiveEnvArg === undefined,
     JSON.stringify({ ok: rE.ok, bgOut, interactiveEnvArg }));
+}
+
+// ── A. 续接会话回填只计本次调用之后的用量 ──
+{
+  const home = path.join(tmp, 'claude-home-a');
+  const proj = path.join(tmp, 'p-a'); fs.mkdirSync(proj);
+  const pdir = path.join(home, 'projects', encodeClaudeProjectDir(proj));
+  fs.mkdirSync(pdir, { recursive: true });
+  const since = Date.parse('2026-12-15T10:00:00Z');
+  fs.writeFileSync(path.join(pdir, 'sa.jsonl'), [
+    JSON.stringify({ type: 'assistant', timestamp: '2026-12-15T09:00:00Z', message: { id: 'old1', usage: { input_tokens: 1000, output_tokens: 100 } } }),
+    JSON.stringify({ type: 'assistant', timestamp: '2026-12-15T10:00:05Z', message: { id: 'new1', usage: { input_tokens: 10, cache_read_input_tokens: 20, output_tokens: 5 } } }),
+    JSON.stringify({ type: 'assistant', message: { id: 'nots', usage: { input_tokens: 1, output_tokens: 1 } } }),
+  ].join('\n'));
+  fs.writeFileSync(path.join(pdir, 'sb.jsonl'),
+    JSON.stringify({ type: 'assistant', timestamp: '2026-12-15T09:00:00Z', message: { id: 'old2', usage: { input_tokens: 1000, output_tokens: 100 } } }) + '\n');
+  const ta = readClaudeSessionUsage(proj, 'sa', home, { sinceMs: since });
+  check('A sinceMs 只计新批与无时间戳行', ta?.in === 11 && ta?.cacheRead === 20 && ta?.out === 6, JSON.stringify(ta));
+  check('A sinceMs 全为旧批返回 null', readClaudeSessionUsage(proj, 'sb', home, { sinceMs: since }) === null);
+  check('A 不传 sinceMs 行为不变', readClaudeSessionUsage(proj, 'sb', home)?.in === 1000);
+}
+
+// ── D. 改代码步骤追加基线保护规则，只读步骤不追加 ──
+{
+  const proj = path.join(tmp, 'p-d'); fs.mkdirSync(proj);
+  const wf = {
+    name: 'd-test',
+    roles: { dev: 'cl' },
+    steps: [
+      { id: 'ed', title: '改', role: 'dev', mode: 'edit', ask: false, prompt: 'edit task' },
+      { id: 'rd', title: '读', role: 'dev', ask: false, prompt: 'read task' },
+    ],
+  };
+  const r = await runWorkflow(wf, { task: 'd', cfg: mkCfg(), cwd: proj, ui: { event() {} }, dryRun: true, autoApprove: true });
+  const edP = fs.readFileSync(path.join(r.runDir, 'prompts', 'ed.cl.md'), 'utf8');
+  const rdP = fs.readFileSync(path.join(r.runDir, 'prompts', 'rd.cl.md'), 'utf8');
+  check('D edit 步提示词含基线保护', edP.includes('【基线保护】') && edP.includes('branch.mjs'));
+  check('D read 步提示词不含基线保护', !rdP.includes('【基线保护】'));
+}
+
+// ── S2. 阶段2 引擎配套：预算口径/按步累计/强制交卷、技能确认门开关、定位守卫、续跑补位、可观测性、jiraHolds、quick.json ──
+{
+  const readRun = (r) => JSON.parse(fs.readFileSync(path.join(r.runDir, 'run.json'), 'utf8'));
+  const logLen = () => (fs.existsSync(logFile) ? readLog().length : 0);
+  const sh = (cwd, ...a) => execFileSync('git', a, { cwd, encoding: 'utf8' }).trim();
+  const oneStep = (name, step) => ({ name, roles: { dev: 'cl' }, steps: [{ id: 'locate', title: '定位', role: 'dev', ask: false, ...step }] });
+
+  // 1. scope=main：子代理请求不计入预算；默认口径同样的流会超限
+  {
+    const pMain = path.join(tmp, 'p-s2-scope-main'); fs.mkdirSync(pMain);
+    const rM = await runWorkflow(oneStep('s2-scope-main', { prompt: 'S2_SUBAGENT_FLOOD', budget: { maxRequests: 4, scope: 'main' } }), { task: 's2', cfg: mkCfg(), cwd: pMain, ui: mkUi(), autoApprove: true });
+    const runM = readRun(rM);
+    const pAll = path.join(tmp, 'p-s2-scope-all'); fs.mkdirSync(pAll);
+    const rA = await runWorkflow(oneStep('s2-scope-all', { prompt: 'S2_SUBAGENT_FLOOD', budget: { maxRequests: 4 } }), { task: 's2', cfg: mkCfg(), cwd: pAll, ui: mkUi(), autoApprove: true });
+    const runA = readRun(rA);
+    check('S2 scope=main 只计主会话请求：子代理多不触发预算',
+      rM.ok && !runM.stopReason && runM.calls[0].mainRequests === 2 && runM.calls[0].requests === 8 && !runM.calls[0].budgetExceeded,
+      JSON.stringify({ ok: rM.ok, stop: runM.stopReason, req: runM.calls[0].requests, main: runM.calls[0].mainRequests }));
+    check('S2 默认 scope 同样的流计入子代理请求并触发 stopReason=budget',
+      !rA.ok && rA.stopReason === 'budget' && runA.stopReason === 'budget' && runA.calls[0].budgetExceeded?.requests === 5 && runA.calls[0].budgetExceeded?.scope === 'all',
+      JSON.stringify({ ok: rA.ok, stop: runA.stopReason, exc: runA.calls[0].budgetExceeded }));
+  }
+
+  // 2. 按步累计：瞬态失败前 3 次 + 续接 3 次，单次都不超 4，累计超限
+  {
+    const p = path.join(tmp, 'p-s2-accum'); fs.mkdirSync(p);
+    const cfg = mkCfg(); cfg.transientBackoffMs = 10;
+    const r = await runWorkflow(oneStep('s2-accum', { prompt: 'S2_ACCUM', budget: { maxRequests: 4 } }), { task: 's2', cfg, cwd: p, ui: mkUi(), autoApprove: true });
+    const run = readRun(r);
+    const cs = run.calls.filter((c) => c.stepId === 'locate');
+    check('S2 预算按步累计：瞬态重试续接后累计超限 → stopReason=budget',
+      !r.ok && r.stopReason === 'budget' && run.stopReason === 'budget' && cs.length === 2 && !cs[0].ok && cs[1].resumed && cs[1].sessionId === cs[0].sessionId
+        && run.log.some((l) => l.transient) && cs[1].budgetExceeded?.requests === 5,
+      JSON.stringify({ ok: r.ok, stop: run.stopReason, calls: cs.map((c) => ({ ok: c.ok, resumed: c.resumed, sid: c.sessionId, exc: c.budgetExceeded })) }));
+  }
+
+  // 3. wrapUp 成功：超限后续接同一会话交卷，交卷输出被采用
+  {
+    const p = path.join(tmp, 'p-s2-wrapup'); fs.mkdirSync(p);
+    const before = logLen();
+    const r = await runWorkflow(oneStep('s2-wrapup', { prompt: 'S2_WRAPUP', budget: { maxRequests: 3, scope: 'main', wrapUp: true } }), { task: 's2', cfg: mkCfg(), cwd: p, ui: mkUi(), autoApprove: true });
+    const run = readRun(r);
+    const lg = readLog().slice(before);
+    const firstSid = run.calls[0]?.sessionId;
+    check('S2 wrapUp 成功：续接同一会话发送「预算已用尽」且交卷输出被采用',
+      r.ok && run.status === 'done' && run.stopReason !== 'budget' && lg.length === 2 && lg[0].resumeId === null && !!firstSid && lg[1].resumeId === firstSid
+        && lg[1].prompt.includes('预算已用尽') && run.ctx?.steps?.locate?.output === 'S2 交卷结论：根因在 a.js:10'
+        && run.calls[0].budgetExceeded?.requests === 4 && run.log.some((l) => l.budgetWrapUp === 'start') && run.log.some((l) => l.budgetWrapUp === 'done'),
+      JSON.stringify({ ok: r.ok, status: run.status, stop: run.stopReason, firstSid, log: lg.map((x) => ({ r: x.resumeId, p: x.prompt.slice(0, 20) })), out: run.ctx?.steps?.locate?.output }));
+  }
+
+  // 4. wrapUp 失败：交卷续接失败不开新会话，status=failed、stopReason=budget
+  {
+    const p = path.join(tmp, 'p-s2-wrapup-fail'); fs.mkdirSync(p);
+    const cfg = mkCfg(); cfg.custom.cl.env = { TEST_LOG: logFile, TEST_MODE: 'claude', S2_WRAPUP_FAIL: '1' };
+    const before = logLen();
+    const r = await runWorkflow(oneStep('s2-wrapup-fail', { prompt: 'S2_WRAPUP', budget: { maxRequests: 3, scope: 'main', wrapUp: true } }), { task: 's2', cfg, cwd: p, ui: mkUi(), autoApprove: true });
+    const run = readRun(r);
+    const lg = readLog().slice(before);
+    check('S2 wrapUp 失败：不开新会话、status=failed、stopReason=budget',
+      !r.ok && run.status === 'failed' && r.stopReason === 'budget' && run.stopReason === 'budget' && lg.length === 2 && lg[1].resumeId === run.calls[0].sessionId
+        && !lg.slice(1).some((x) => x.resumeId === null) && !run.log.some((l) => l.decision === 'resume-fallback') && run.log.some((l) => l.budgetWrapUp === 'failed'),
+      JSON.stringify({ ok: r.ok, status: run.status, stop: run.stopReason, log: lg.map((x) => x.resumeId) }));
+  }
+
+  // 5. skillGate:false 不重派；对照组仍重派
+  {
+    const pOff = path.join(tmp, 'p-s2-gate-off'); fs.mkdirSync(pOff);
+    const rOff = await runWorkflow(oneStep('s2-gate-off', { prompt: 'TRIGGER_SKILL_GATE 定位', skillGate: false }), { task: 's2', cfg: mkCfg(), cwd: pOff, ui: mkUi(), autoApprove: true });
+    const runOff = readRun(rOff);
+    const pOn = path.join(tmp, 'p-s2-gate-on'); fs.mkdirSync(pOn);
+    const rOn = await runWorkflow(oneStep('s2-gate-on', { prompt: 'TRIGGER_SKILL_GATE 定位' }), { task: 's2', cfg: mkCfg(), cwd: pOn, ui: mkUi(), autoApprove: true });
+    const runOn = readRun(rOn);
+    check('S2 skillGate:false 输出含确认门也只调用 1 次、不重派',
+      rOff.ok && runOff.calls.length === 1 && !runOff.log.some((l) => l.skillGateChoice), JSON.stringify({ ok: rOff.ok, calls: runOff.calls.length }));
+    check('S2 skillGate 未设置的对照组仍两段式重派', rOn.ok && runOn.calls.length === 2 && runOn.log.some((l) => l.skillGateChoice), JSON.stringify({ ok: rOn.ok, calls: runOn.calls.length }));
+  }
+
+  // 6. 定位守卫：还原到步骤开始快照（脏文件保留步骤前内容），.omc 保留，不写 index
+  {
+    const p = path.join(tmp, 'p-s2-guard'); fs.mkdirSync(p);
+    sh(p, 'init', '-q');
+    fs.writeFileSync(path.join(p, 'a.txt'), 'A head\n');
+    fs.writeFileSync(path.join(p, 'b.txt'), 'B head\n');
+    sh(p, 'add', '-A'); sh(p, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'init');
+    fs.writeFileSync(path.join(p, 'a.txt'), 'A dirty before step\n');
+    const r = await runWorkflow(oneStep('s2-guard', { mode: 'edit', docsOnly: true, guardNoCodeChange: true, prompt: 'S2_GUARD_WRITE 定位' }), { task: 's2', cfg: mkCfg(), cwd: p, ui: mkUi(), autoApprove: true });
+    const run = readRun(r);
+    // git restore 受 core.autocrlf 影响会把 LF 写成 CRLF，只比内容不比换行符
+    const rd = (f) => (fs.existsSync(path.join(p, f)) ? fs.readFileSync(path.join(p, f), 'utf8').replace(/\r\n/g, '\n') : null);
+    const out = run.ctx?.steps?.locate?.output || '';
+    const guardLog = run.log.find((l) => l.guardRestored);
+    const staged = sh(p, 'diff', '--cached', '--name-only');
+    check('S2 守卫：临时文件删除、b 恢复提交内容、a 恢复步骤前脏内容、.omc 保留、index 未写入',
+      r.ok && rd('OrchaTmp_x.test.js') === null && rd('b.txt') === 'B head\n' && rd('a.txt') === 'A dirty before step\n' && rd('.omc/x.md') === 'keep\n' && staged === '',
+      JSON.stringify({ ok: r.ok, err: r.error, tmpFile: rd('OrchaTmp_x.test.js'), a: rd('a.txt'), b: rd('b.txt'), omc: rd('.omc/x.md'), staged }));
+    check('S2 守卫：输出追加「【orcha 守卫】」且 log 记 guardRestored',
+      out.includes('【orcha 守卫】') && Array.isArray(guardLog?.guardRestored) && guardLog.guardRestored.length === 3
+        && guardLog.guardRestored.every((f) => !f.includes('.omc')),
+      JSON.stringify({ tail: out.slice(-200), guardLog }));
+  }
+
+  // 7. 续跑补位：旧记录无 locate → 先补跑 locate 再跑 impl；起点前步骤齐全的记录续跑不补跑
+  {
+    const p = path.join(tmp, 'p-s2-backfill'); fs.mkdirSync(p);
+    const cfg = mkCfg(); cfg.custom.cl.env = { TEST_LOG: logFile, TEST_MODE: 'claude', S2_FAIL_FLAG: path.join(tmp, 's2-bf-fail.flag') };
+    const implStep = { id: 'impl', title: '实现', role: 'dev', mode: 'edit', ask: false, prompt: 'S2_BF_IMPL S2_FAIL_ONCE 实现' };
+    const locateStep = { id: 'locate', title: '定位', role: 'dev', ask: false, prompt: 'S2_BF_LOCATE 定位' };
+    const oldWf = { name: 's2-bf', roles: { dev: 'cl' }, steps: [implStep] };
+    const newWf = { name: 's2-bf', roles: { dev: 'cl' }, steps: [locateStep, implStep] };
+    const r1 = await runWorkflow(oldWf, { task: 's2bf', cfg, cwd: p, ui: mkUi(), autoApprove: true });
+    const before = logLen();
+    const r2 = await runWorkflow(newWf, { task: 's2bf', cfg, cwd: p, ui: mkUi(), autoApprove: true, resume: { runId: path.basename(r1.runDir), adopt: false } });
+    const run2 = readRun(r2);
+    const lg = readLog().slice(before);
+    const iLoc = lg.findIndex((x) => x.prompt.includes('S2_BF_LOCATE'));
+    const iImpl = lg.findIndex((x) => x.prompt.includes('S2_BF_IMPL'));
+    check('S2 续跑补位：旧记录缺 locate 时先补跑 locate 再从 impl 继续',
+      !r1.ok && r2.ok && run2.status === 'done' && iLoc >= 0 && iImpl > iLoc && lg.length === 2
+        && run2.log.some((l) => l.step === 'locate' && l.backfill === true) && !!run2.ctx?.steps?.locate,
+      JSON.stringify({ first: r1.status, second: r2.status, order: lg.map((x) => x.prompt.slice(0, 14)) }));
+
+    const p2 = path.join(tmp, 'p-s2-backfill-full'); fs.mkdirSync(p2);
+    const cfg2 = mkCfg(); cfg2.custom.cl.env = { TEST_LOG: logFile, TEST_MODE: 'claude', S2_FAIL_FLAG: path.join(tmp, 's2-bf-fail2.flag') };
+    const r3 = await runWorkflow(newWf, { task: 's2bf2', cfg: cfg2, cwd: p2, ui: mkUi(), autoApprove: true });
+    const before2 = logLen();
+    const r4 = await runWorkflow(newWf, { task: 's2bf2', cfg: cfg2, cwd: p2, ui: mkUi(), autoApprove: true, resume: { runId: path.basename(r3.runDir), adopt: false } });
+    const run4 = readRun(r4);
+    const lg2 = readLog().slice(before2);
+    check('S2 续跑补位：起点前步骤已完成的记录续跑不补跑任何步骤',
+      !r3.ok && r4.ok && lg2.length === 1 && lg2[0].prompt.includes('S2_BF_IMPL') && !run4.log.some((l) => l.backfill),
+      JSON.stringify({ first: r3.status, second: r4.status, order: lg2.map((x) => x.prompt.slice(0, 14)) }));
+  }
+
+  // 8. 可观测性：requests / mainRequests / peakContext / toolOutputs 写入 call
+  {
+    const p = path.join(tmp, 'p-s2-obs'); fs.mkdirSync(p);
+    const r = await runWorkflow(oneStep('s2-obs', { prompt: 'S2_OBS' }), { task: 's2', cfg: mkCfg(), cwd: p, ui: mkUi(), autoApprove: true });
+    const c = readRun(r).calls[0] || {};
+    const to = c.toolOutputs || {};
+    check('S2 可观测性：call 含 requests/mainRequests/peakContext/toolOutputs',
+      r.ok && c.requests === 3 && c.mainRequests === 2 && c.peakContext === 2200
+        && to.main?.count === 1 && to.main?.big === 1 && to.main?.maxChars === 9000 && to.main?.totalChars === 9000
+        && to.sub?.count === 1 && to.sub?.big === 0 && to.sub?.maxChars === 100,
+      JSON.stringify({ ok: r.ok, requests: c.requests, mainRequests: c.mainRequests, peakContext: c.peakContext, toolOutputs: to }));
+  }
+
+  // 9. jiraHolds 跨轮累积：第 1 轮审核标需拍板，第 2 轮只给 PASS，holds 仍保留
+  {
+    const p = path.join(tmp, 'p-s2-holds'); fs.mkdirSync(p);
+    const wf = {
+      name: 's2-holds', roles: { dev: 'cl' },
+      steps: [
+        { id: 'impl', title: '实现', role: 'dev', reviewedBy: 'review', ask: false, prompt: 'S2 impl' },
+        {
+          id: 'loop', title: '审核循环', type: 'loop', max: 2, until: "has('review', 'VERDICT: PASS')",
+          steps: [
+            { id: 'fix', title: '修复', role: 'dev', when: "has('review', 'VERDICT: FAIL')", ask: false, prompt: 'S2 fix' },
+            { id: 'review', title: '审核', role: 'dev', ask: false, prompt: 'S2_HOLD_REVIEW I{{iter}}' },
+          ],
+        },
+      ],
+    };
+    const r = await runWorkflow(wf, { task: 's2', cfg: mkCfg(), cwd: p, ui: mkUi(), autoApprove: true });
+    const run = readRun(r);
+    const holds = run.ctx?.jiraHolds || [];
+    const revCalls = run.calls.filter((c) => c.stepId === 'review').length;
+    check('S2 jiraHolds 跨轮累积：第 2 轮 PASS 后 ABC-1 仍为 flagged',
+      r.ok && revCalls === 2 && holds.length === 1 && holds[0].key === 'ABC-1' && holds[0].state === 'flagged' && holds[0].why === '规格冲突',
+      JSON.stringify({ ok: r.ok, status: run.status, revCalls, holds }));
+  }
+
+  // 10. quick.json 阶段2 字段
+  {
+    const q = JSON.parse(fs.readFileSync(new URL('../workflows/quick.json', import.meta.url), 'utf8'));
+    const loc = q.steps.find((s) => s.id === 'locate');
+    const impl = q.steps.find((s) => s.id === 'impl');
+    const ls = q.steps.find((s) => s.id === 'loop').steps;
+    const fix = ls.find((s) => s.id === 'fix');
+    const fixOpus = ls.find((s) => s.id === 'fix-opus');
+    const revP = [].concat(ls.find((s) => s.id === 'review')?.prompt || []).join('\n');
+    check('S2 quick locate：opus、docsOnly、skillGate=false、guardNoCodeChange、budget={120,main,wrapUp}',
+      loc?.model === 'opus' && loc.docsOnly === true && loc.skillGate === false && loc.guardNoCodeChange === true
+        && JSON.stringify(loc.budget) === JSON.stringify({ maxRequests: 120, scope: 'main', wrapUp: true }),
+      JSON.stringify(loc && { model: loc.model, docsOnly: loc.docsOnly, skillGate: loc.skillGate, guard: loc.guardNoCodeChange, budget: loc.budget }));
+    check('S2 quick impl=sonnet、fix=sonnet(iter===2)、fix-opus=opus(iter>=3)',
+      impl?.model === 'sonnet' && fix?.model === 'sonnet' && String(fix?.when).includes('iter === 2') && fixOpus?.model === 'opus' && String(fixOpus?.when).includes('iter >= 3'),
+      JSON.stringify({ impl: impl?.model, fix: [fix?.model, fix?.when], fixOpus: [fixOpus?.model, fixOpus?.when] }));
+    check('S2 quick review 提示词含定位结论、【需拍板】与「双方均无法复现」',
+      revP.includes('{{steps.locate.output}}') && revP.includes('【需拍板】') && revP.includes('双方均无法复现'));
+  }
+
+  // ── R. 审核反驳闭环 + handoff 跳过定位与模型覆盖测试 ──
+  // R1. extractMustFix 截断新分段【需拍板】【已撤回/接受未采纳】
+  {
+    const sample = [
+      '【必须修复】',
+      '1. 真实 P0 问题',
+      '【需拍板】',
+      '1. 业务口径分歧_SHOULD_NOT_IN_BLOCKERS',
+      '【已撤回/接受未采纳】',
+      '1. 已撤回误报_SHOULD_NOT_IN_BLOCKERS',
+      '【建议】',
+      '1. 风格建议',
+      'VERDICT: FAIL',
+    ].join('\n');
+    const must = extractMustFix(sample);
+    check('R1 extractMustFix 遇【需拍板】和【已撤回/接受未采纳】正确截断',
+      must.includes('真实 P0 问题') && !must.includes('SHOULD_NOT_IN_BLOCKERS'), must);
+  }
+
+  // R2. hasExplicitRebuttal 过滤表头与否定词，命中真实未采纳
+  {
+    check('R2 hasExplicitRebuttal 忽略表头与否定词',
+      !hasExplicitRebuttal('| 意见 | 处理（已改 / 未采纳 / 转需拍板） | 位置 |\n|---|---|---|\n| 1 | 已改 | a.js |')
+      && !hasExplicitRebuttal('本轮全部已修复，无未采纳项，没有不认同的意见。'));
+    check('R2 hasExplicitRebuttal 命中真实未采纳/不认同/转需拍板',
+      hasExplicitRebuttal('- 问题1：未采纳（见 src/a.js:10）')
+      && hasExplicitRebuttal('| 问题2 | 转需拍板 | 需产品确认 |')
+      && hasExplicitRebuttal('结论：不认同，原因如下'));
+  }
+
+  // R3. checkLoopNoProgress：零改动 + 有效反驳放行 1 次复审（撤回 PASS）；若仍 FAIL 第 2 次零改动照常早停
+  {
+    const mkGitProj = (name) => {
+      const p = path.join(tmp, name); fs.mkdirSync(p, { recursive: true });
+      sh(p, 'init'); sh(p, 'config', 'user.email', 't@t.local'); sh(p, 'config', 'user.name', 't');
+      fs.writeFileSync(path.join(p, 'prog.txt'), 'init\n'); sh(p, 'add', '.'); sh(p, 'commit', '-m', 'init');
+      return p;
+    };
+    const pPass = mkGitProj('p-r3-rebut-pass');
+    const wfPass = {
+      name: 'r3-pass', roles: { dev: 'cl', reviewer: 'cx' },
+      steps: [
+        { id: 'impl', title: '实现', role: 'dev', mode: 'edit', ask: false, prompt: 'T_PROG_WRITE' },
+        {
+          id: 'loop', title: '审核/修复', type: 'loop', max: 3, until: "has('review', 'VERDICT: PASS')",
+          steps: [
+            { id: 'fix', title: '修复', role: 'dev', mode: 'edit', ask: false, when: "has('review', 'VERDICT: FAIL') && iter === 2", prompt: 'R3_FIX_REBUT_1' },
+            { id: 'review', title: '审核', role: 'reviewer', ask: false, prompt: 'R3_REV_PASS_ON_REBUT {{diff}}\n{{steps.fix.output}}' },
+          ],
+        },
+      ],
+    };
+    const rPass = await runWorkflow(wfPass, { task: 'r3', cfg: mkCfg(), cwd: pPass, ui: mkUi(), autoApprove: true });
+    const runPass = readRun(rPass);
+    const revCallsPass = runPass.calls.filter((c) => c.stepId === 'review').length;
+    check('R3 零改动但有有效未采纳反驳 → 放行 1 次复审并撤回 PASS',
+      rPass.ok && runPass.status === 'done' && revCallsPass === 2 && runPass.log.some((l) => l.rebuttalBypass),
+      JSON.stringify({ ok: rPass.ok, status: runPass.status, revCallsPass }));
+
+    const pStop = mkGitProj('p-r3-rebut-stop');
+    const wfStop = {
+      name: 'r3-stop', roles: { dev: 'cl', reviewer: 'cx' },
+      steps: [
+        { id: 'impl', title: '实现', role: 'dev', mode: 'edit', ask: false, prompt: 'T_PROG_WRITE' },
+        {
+          id: 'loop', title: '审核/修复', type: 'loop', max: 4, until: "has('review', 'VERDICT: PASS')",
+          steps: [
+            { id: 'fix', title: '修复', role: 'dev', mode: 'edit', ask: false, when: "has('review', 'VERDICT: FAIL') && iter === 2", prompt: 'R3_FIX_REBUT_1' },
+            { id: 'fix-opus', title: '修复Opus', role: 'dev', mode: 'edit', ask: false, when: "has('review', 'VERDICT: FAIL') && iter >= 3", prompt: 'R3_FIX_REBUT_2' },
+            { id: 'review', title: '审核', role: 'reviewer', ask: false, prompt: 'R3_REV_ALWAYS_FAIL {{diff}}\n{{steps.fix.output}}\n{{steps.fix-opus.output}}' },
+          ],
+        },
+      ],
+    };
+    const rStop = await runWorkflow(wfStop, { task: 'r3-stop', cfg: mkCfg(), cwd: pStop, ui: mkUi(), autoApprove: true });
+    const runStop = readRun(rStop);
+    const revCallsStop = runStop.calls.filter((c) => c.stepId === 'review').length;
+    check('R3 反驳复审后仍 FAIL 且第 3 轮仍零改动 → 触发无进展早停（不再第 3 次复审）',
+      revCallsStop === 2 && runStop.log.some((l) => l.rebuttalBypass) && runStop.log.some((l) => l.noProgress),
+      JSON.stringify({ revCallsStop, bypass: runStop.log.filter((l) => l.rebuttalBypass).length, noProg: runStop.log.filter((l) => l.noProgress).length }));
+  }
+
+  // R4. handoff 跳过 locate + 继承纯净 locate + {{handoff}} 渲染 + modelOverrides 对齐 expectModel
+  {
+    const p = path.join(tmp, 'p-r4-handoff'); fs.mkdirSync(p, { recursive: true });
+    const before = logLen();
+    const wf = {
+      name: 'r4-handoff', roles: { dev: 'cl', reviewer: 'cx' },
+      steps: [
+        { id: 'locate', title: '定位', role: 'dev', when: '!handoff || !handoff.skipLocate', ask: false, prompt: 'SHOULD_NOT_RUN_LOCATE' },
+        { id: 'impl', title: '实现', role: 'dev', model: 'sonnet', expectModel: 'sonnet', ask: false, prompt: 'R4_IMPL_CHECK\n{{handoff}}\n## LOCATE\n{{steps.locate.output}}' },
+        { id: 'review', title: '审核', role: 'reviewer', ask: false, prompt: 'R4_REV_PASS\n{{handoff}}' },
+      ],
+    };
+    const cfgR4 = mkCfg();
+    cfgR4.custom.cl.args = [fakeCli, '{{MODEL}}', '{{RESUME}}'];
+    cfgR4.custom.cl.modelArgs = ['--model', '{{MODEL}}'];
+    const r = await runWorkflow(wf, {
+      task: 'WUYE-73549 修改楼层出租率',
+      cfg: cfgR4, cwd: p, ui: mkUi(), autoApprove: true,
+      handoff: {
+        parentRunId: '2026-12-16T15-30-14',
+        key: 'WUYE-73549',
+        question: '楼层出租率是否封顶？',
+        decision: '参考顶部汇总出租率统计，不要单间面积封顶',
+        features: ['租控图页面楼层出租率统计'],
+        codeFiles: [{ file: 'src/FloorStats.cs', lines: '120-165', source: 'locate' }],
+        commits: [{ repo: 'backend', branch: 'test/V20261217', commit: '12345678abcd', pushed: true, files: ['src/FloorStats.cs'] }],
+        skipLocate: true,
+        implModel: 'opus',
+        prevLocate: '原始纯净定位结论_UNIQUE_LOC',
+        targetKeys: ['WUYE-73549'],
+      },
+    });
+    const run = readRun(r);
+    const lg = readLog().slice(before);
+    const implLog = lg.find((x) => x.prompt.includes('R4_IMPL_CHECK'));
+    const revLog = lg.find((x) => x.prompt.includes('R4_REV_PASS'));
+    check('R4 handoff 跳过 locate、注入纯净定位与拍板上下文且无 [object Object]',
+      r.ok && !run.calls.some((c) => c.stepId === 'locate')
+      && run.log.some((l) => l.step === 'locate' && l.skipped)
+      && implLog?.prompt.includes('原始纯净定位结论_UNIQUE_LOC')
+      && implLog?.prompt.includes('参考顶部汇总出租率统计')
+      && !implLog?.prompt.includes('[object Object]')
+      && revLog?.prompt.includes('参考顶部汇总出租率统计')
+      && run.ctx?.steps?.locate?.output === '原始纯净定位结论_UNIQUE_LOC',
+      JSON.stringify({ ok: r.ok, calls: run.calls.map((c) => c.stepId), parent: run.parentRunId }));
+    check('R4 modelOverrides 覆盖 impl 为 opus 且对齐 expectModel 不触发 provider-drift',
+      r.ok && run.status === 'done' && !run.stopReason
+      && implLog?.args.includes('--model') && implLog?.args.includes('opus')
+      && run.modelOverrides?.impl === 'opus'
+      && run.handoff && !('prevLocate' in run.handoff) && fs.existsSync(run.handoff.handoffFile)
+      && !!run.decisionContext?.canSkipLocate,
+      JSON.stringify({ status: run.status, stop: run.stopReason, args: implLog?.args, overrides: run.modelOverrides }));
+  }
+
+  // R5. quick.json 与 team.json 反驳闭环与 handoff 静态校验
+  {
+    const q = JSON.parse(fs.readFileSync(new URL('../workflows/quick.json', import.meta.url), 'utf8'));
+    const loc = q.steps.find((s) => s.id === 'locate');
+    const implP = q.steps.find((s) => s.id === 'impl').prompt.join('\n');
+    const ls = q.steps.find((s) => s.id === 'loop').steps;
+    const fixP = ls.find((s) => s.id === 'fix').prompt.join('\n');
+    const fixOpusP = ls.find((s) => s.id === 'fix-opus').prompt.join('\n');
+    const revP = ls.find((s) => s.id === 'review').prompt.join('\n');
+    check('R5 quick.json 已接线 handoff 与反驳核查闭环',
+      String(loc.when).includes('handoff.skipLocate')
+      && implP.includes('{{handoff}}') && fixP.includes('{{handoff}}') && fixOpusP.includes('{{handoff}}') && revP.includes('{{handoff}}')
+      && revP.includes('{{steps.fix.output}}') && revP.includes('{{steps.fix-opus.output}}') && revP.includes('已撤回/接受未采纳'));
+
+    const t = JSON.parse(fs.readFileSync(new URL('../workflows/team.json', import.meta.url), 'utf8'));
+    const criticP = t.steps.find((s) => s.id === 'consensus').steps.find((s) => s.id === 'critic').prompt.join('\n');
+    const tRevP = t.steps.find((s) => s.id === 'review-loop').steps.find((s) => s.id === 'review').prompt.join('\n');
+    check('R5 team.json critic 与 review-loop.review 已接入修订/修复方回应与防复读规则',
+      criticP.includes('{{steps.plan-revise.output}}') && criticP.includes('{{steps.design-revise.output}}') && criticP.includes('{{steps.api-revise.output}}')
+      && tRevP.includes('{{steps.fix.output}}') && tRevP.includes('{{steps.review.output}}') && tRevP.includes('已撤回/接受未采纳'));
+  }
 }
 
 fs.rmSync(tmp, { recursive: true, force: true });

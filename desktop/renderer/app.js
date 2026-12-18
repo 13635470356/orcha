@@ -333,6 +333,8 @@ async function loadSettings() {
   document.querySelectorAll('.desktop-only').forEach((el) => (el.hidden = !A.desktop));
   $('#settings-path').textContent = `配置目录：${info.home}`;
   $('#set-timeout').value = cfg.defaultTimeoutMin;
+  $('#set-light-model').value = cfg.lightModel || '';
+  $('#set-batch-test-cmd').value = cfg.batchTestCmd || '';
   $('#set-full-stream').checked = !!cfg.fullStreamLog;
   $('#set-overrides').value = JSON.stringify(cfg.overrides || {}, null, 2);
   $('#set-custom').value = JSON.stringify(cfg.custom || {}, null, 2);
@@ -353,6 +355,8 @@ async function loadSettings() {
   $('#set-jira-service').value = jira.serviceField || jd.serviceField || '';
   $('#set-jira-resolved').value = jira.resolvedStatus || jd.resolvedStatus || '';
   $('#set-jira-pushed').value = jira.pushedStatus || jd.pushedStatus || '';
+  $('#set-jira-open-ids').value = Array.isArray(jira.openStatusIds) ? jira.openStatusIds.join(',') : (jira.openStatusIds || '');
+  $('#set-jira-bug-ids').value = Array.isArray(jira.bugTypeIds) ? jira.bugTypeIds.join(',') : (jira.bugTypeIds || '');
 }
 $('#settings-save').addEventListener('click', guard(async () => {
   let overrides, custom;
@@ -365,10 +369,17 @@ $('#settings-save').addEventListener('click', guard(async () => {
     jira: {
       baseUrl: v('#set-jira-base'), user: v('#set-jira-user'), pass: $('#set-jira-pass').value, projects: v('#set-jira-projects'),
       causeField: v('#set-jira-cause'), serviceField: v('#set-jira-service'), resolvedStatus: v('#set-jira-resolved'), pushedStatus: v('#set-jira-pushed'),
+      openStatusIds: v('#set-jira-open-ids'), bugTypeIds: v('#set-jira-bug-ids'),
     },
   };
   const commit = { protectedBranches: v('#set-protected') };
-  await call('config:save', { defaultTimeoutMin: Number($('#set-timeout').value) || 30, fullStreamLog: $('#set-full-stream').checked, overrides, custom, integrations, commit });
+  await call('config:save', {
+    defaultTimeoutMin: Number($('#set-timeout').value) || 30,
+    lightModel: v('#set-light-model'),
+    batchTestCmd: v('#set-batch-test-cmd'),
+    fullStreamLog: $('#set-full-stream').checked,
+    overrides, custom, integrations, commit,
+  });
   await call('app:saveSettings', { maxConcurrent: Number($('#set-max').value) || 3, trayOnClose: $('#set-tray').checked, openAtLogin: $('#set-login').checked });
   toast('已保存。改了工具配置的话，到"工具"页重新检测。');
 }));
@@ -377,57 +388,77 @@ $('#settings-save').addEventListener('click', guard(async () => {
 const IN = { files: [], links: [], dirs: [] };
 try { Object.assign(IN, JSON.parse(lsGet('inputs') || '{}')); } catch { /* 忽略 */ }
 const linkLabel = (u) => (/figma\.com/.test(u) ? 'Figma' : /atlassian\.net|\/wiki\/|viewpage\.action|\/display\//.test(u) ? 'Confluence' : '链接');
+// 通用 chip 渲染（追加到 box，不清空）：item 为字符串或 { name, path }；kind 为标签文本或 (item) => 标签
+function renderChips(box, list, kind, onRemove) {
+  list.forEach((it, i) => {
+    const text = typeof it === 'string' ? it : it.name;
+    const title = typeof it === 'string' ? it : it.path;
+    box.append(h('span', { class: 'in-chip', title }, h('span', { class: 'k' }, typeof kind === 'function' ? kind(it) : kind), h('span', { class: 'n' }, text),
+      h('button', { title: '移除', onclick: () => onRemove(i) }, '×')));
+  });
+}
 function renderInputs() {
   lsSet('inputs', JSON.stringify(IN));
   const box = $('#inputs-list'); box.innerHTML = '';
-  IN.files.forEach((f, i) => box.append(h('span', { class: 'in-chip', title: f.path }, h('span', { class: 'k' }, '文件'), h('span', { class: 'n' }, f.name),
-    h('button', { title: '移除', onclick: () => { IN.files.splice(i, 1); renderInputs(); } }, '×'))));
-  IN.links.forEach((u, i) => box.append(h('span', { class: 'in-chip', title: u }, h('span', { class: 'k' }, linkLabel(u)), h('span', { class: 'n' }, u),
-    h('button', { title: '移除', onclick: () => { IN.links.splice(i, 1); renderInputs(); } }, '×'))));
+  renderChips(box, IN.files, '文件', (i) => { IN.files.splice(i, 1); renderInputs(); });
+  renderChips(box, IN.links, linkLabel, (i) => { IN.links.splice(i, 1); renderInputs(); });
   const dbox = $('#dirs-list'); dbox.innerHTML = '';
-  IN.dirs.forEach((d, i) => dbox.append(h('span', { class: 'in-chip', title: d }, h('span', { class: 'k' }, '目录'), h('span', { class: 'n' }, d),
-    h('button', { title: '移除', onclick: () => { IN.dirs.splice(i, 1); renderInputs(); } }, '×'))));
+  renderChips(dbox, IN.dirs, '目录', (i) => { IN.dirs.splice(i, 1); renderInputs(); });
 }
-// 额外代码目录：桌面版用系统选择框，网页版手动输入路径
-$('#dirs-add').addEventListener('click', guard(async () => {
-  let d = A.desktop ? await call('os:pickFolder') : null;
+// 额外代码目录：桌面版用系统选择框，网页版手动输入路径；返回路径或 null
+async function pickDirPath() {
+  let d = A.desktop ? await call('os:pickFolder', '选择代码目录') : null;
   if (!d || typeof d !== 'string') {
     const r = await dialog({ title: '添加代码目录', text: '填写代码仓库的完整路径，例如 G:\\website\\my-frontend', input: 'D:\\code\\my-app', buttons: [{ label: '取消', value: null }, { label: '添加', value: 'ok', cls: 'primary' }] });
     d = r?.text;
   }
-  if (d && !IN.dirs.some((x) => x.toLowerCase() === d.toLowerCase())) { IN.dirs.push(d); renderInputs(); }
-}));
-async function addFileObjects(fileList) {
+  return d || null;
+}
+// 向目录列表追加（忽略大小写去重），返回是否有新增
+function pushDir(list, d) {
+  if (!d || list.some((x) => x.toLowerCase() === d.toLowerCase())) return false;
+  list.push(d); return true;
+}
+// 弹窗输入需求链接，返回通过 URL 校验的链接数组
+async function promptLinks() {
+  const r = await dialog({ title: '添加需求链接', text: 'Confluence 页面、Figma 设计稿（可带 node-id 指定画板）或任意网页。需要登录的页面请先在"设置 → 集成"里配置令牌；取不到时会交给子 agent 用它的 MCP 访问。', input: 'https://...', buttons: [{ label: '取消', value: null }, { label: '添加', value: 'ok', cls: 'primary' }] });
+  if (!r?.text) return [];
+  const ok = [];
+  for (const u of r.text.split(/\s+/).filter(Boolean)) {
+    try { new URL(u); ok.push(u); } catch { toast(`不是有效的网址：${u}`, true); }
+  }
+  return ok;
+}
+// 把浏览器 File 上传到服务端，结果 { name, path } 追加到 target
+async function addFileObjects(fileList, target = IN.files) {
   for (const f of fileList) {
     if (f.size > 80 * 1024 * 1024) { toast(`${f.name} 超过 80MB`, true); continue; }
     const base64 = await new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(',')[1] || ''); r.onerror = rej; r.readAsDataURL(f); });
     const path = await call('inputs:upload', { name: f.name, base64 });
-    IN.files.push({ name: f.name, path });
+    target.push({ name: f.name, path });
   }
-  renderInputs();
 }
+// 桌面版系统选文件，向 target 追加 { name, path }；返回是否已处理（false 表示需走网页上传）
+async function pickFilesInto(target) {
+  if (!A.desktop) return false;
+  const paths = await call('os:pickFiles');
+  if (!Array.isArray(paths)) return false;
+  paths.forEach((p) => target.push({ name: baseName(p), path: p }));
+  return true;
+}
+$('#dirs-add').addEventListener('click', guard(async () => { if (pushDir(IN.dirs, await pickDirPath())) renderInputs(); }));
 $('#inputs-add-file').addEventListener('click', guard(async () => {
-  if (A.desktop) {
-    const paths = await call('os:pickFiles');
-    if (Array.isArray(paths)) { paths.forEach((p) => IN.files.push({ name: baseName(p), path: p })); renderInputs(); return; }
-  }
+  if (await pickFilesInto(IN.files)) { renderInputs(); return; }
   $('#inputs-file').click();
 }));
-$('#inputs-file').addEventListener('change', guard(async (e) => { await addFileObjects([...e.target.files]); e.target.value = ''; }));
-$('#inputs-add-link').addEventListener('click', guard(async () => {
-  const r = await dialog({ title: '添加需求链接', text: 'Confluence 页面、Figma 设计稿（可带 node-id 指定画板）或任意网页。需要登录的页面请先在"设置 → 集成"里配置令牌；取不到时会交给子 agent 用它的 MCP 访问。', input: 'https://...', buttons: [{ label: '取消', value: null }, { label: '添加', value: 'ok', cls: 'primary' }] });
-  if (!r?.text) return;
-  for (const u of r.text.split(/\s+/).filter(Boolean)) {
-    try { new URL(u); IN.links.push(u); } catch { toast(`不是有效的网址：${u}`, true); }
-  }
-  renderInputs();
-}));
+$('#inputs-file').addEventListener('change', guard(async (e) => { await addFileObjects([...e.target.files]); renderInputs(); e.target.value = ''; }));
+$('#inputs-add-link').addEventListener('click', guard(async () => { IN.links.push(...await promptLinks()); renderInputs(); }));
 const zone = $('#inputs-zone');
 ['dragenter', 'dragover'].forEach((t) => zone.addEventListener(t, (e) => { e.preventDefault(); zone.classList.add('over'); }));
 ['dragleave', 'drop'].forEach((t) => zone.addEventListener(t, (e) => { e.preventDefault(); zone.classList.remove('over'); }));
 zone.addEventListener('drop', guard(async (e) => {
   const text = e.dataTransfer.getData('text/uri-list') || e.dataTransfer.getData('text/plain');
-  if (e.dataTransfer.files.length) await addFileObjects([...e.dataTransfer.files]);
+  if (e.dataTransfer.files.length) { await addFileObjects([...e.dataTransfer.files]); renderInputs(); }
   else if (/^https?:\/\//.test(text)) { IN.links.push(text.trim()); renderInputs(); }
 }));
 renderInputs();
@@ -436,7 +467,7 @@ renderInputs();
 const JOBS = new Map();   // jobId → 任务信息（来自 job:update）
 const VIEWS = new Map();  // jobId → RunView
 let SEL = null;           // 当前查看的任务
-const statusText = { queued: '排队中', running: '运行中', waiting: '等你拍板', done: '完成', 'done-arbitrated': '完成（AI拍板）', 'awaiting-approval': '待拍板', failed: '失败', stopped: '已停止' };
+const statusText = { queued: '排队中', running: '运行中', waiting: '等你拍板', done: '完成', 'done-arbitrated': '完成（AI拍板）', 'done-flagged': '完成（待拍板）', 'awaiting-approval': '待拍板', failed: '失败', stopped: '已停止' };
 const jobStatusText = (j) => (j.status === 'running' && j.waitHint ? j.waitHint : j.status === 'done' && j.unmet ? '完成（未达标）' : statusText[j.status] || j.status);
 
 // 新建任务表单
@@ -444,6 +475,7 @@ function formCwd() { return $('#run-cwd').value.trim(); }
 async function loadRunForm() {
   if (!$('#run-cwd').value && S.cwd) $('#run-cwd').value = S.cwd;
   await loadFormWorkflows();
+  await loadBatches();
 }
 async function loadFormWorkflows() {
   const sel = $('#run-wf');
@@ -455,7 +487,6 @@ async function loadFormWorkflows() {
 }
 function applyWfBranchDefaults(b) {
   $('#run-branch-auto').checked = !!b?.auto;
-  $('#run-commit-unmet').checked = b?.onUnmet === 'local-commit' || !!b?.auto;
 }
 async function showRoles() {
   const box = $('#run-wf-roles'); box.innerHTML = '';
@@ -480,12 +511,11 @@ async function showRoles() {
 function syncRunBranchUi() {
   const showBranch = $('#run-branch-auto').checked || !!$('#run-branch').value.trim();
   $('#run-branch-row').hidden = !showBranch;
-  $('#run-commit-unmet-wrap').hidden = !$('#run-commit').checked;
 }
 function formPost() {
   const branch = $('#run-branch').value.trim();
   const autoBranch = $('#run-branch-auto').checked || !!branch;
-  return { commit: $('#run-commit').checked, jira: $('#run-jira').checked, autoBranch, ...(branch ? { branch } : {}), commitUnmet: $('#run-commit-unmet').checked };
+  return { push: $('#run-push').checked, jira: $('#run-jira').checked, autoBranch, ...(branch ? { branch } : {}) };
 }
 function updateStartButton() {
   const cwd = formCwd().toLowerCase().replace(/[\\/]+$/, '');
@@ -494,17 +524,16 @@ function updateStartButton() {
   $('#run-start').title = busy ? '这个项目已有任务，新任务会在它结束后自动开始' : '';
 }
 $('#run-wf').addEventListener('change', guard(async () => { lsSet('wfname', baseName($('#run-wf').value).replace(/\.json$/, '')); await showRoles(); }));
-$('#run-cwd').addEventListener('change', guard(loadFormWorkflows));
+$('#run-cwd').addEventListener('change', guard(async () => { await loadFormWorkflows(); await loadBatches(); }));
 $('#run-cwd').addEventListener('input', updateStartButton);
 $('#run-cwd-pick').addEventListener('click', guard(async () => {
   const d = await pickProjectDialog(formCwd());
-  if (d) { $('#run-cwd').value = d; await call('project:use', d); await loadFormWorkflows(); }
+  if (d) { $('#run-cwd').value = d; await call('project:use', d); await loadFormWorkflows(); await loadBatches(); }
 }));
 $('#run-task').value = lsGet('task') || '';
 $('#run-task').addEventListener('input', () => lsSet('task', $('#run-task').value));
 $('#run-branch-auto').addEventListener('change', syncRunBranchUi);
 $('#run-branch').addEventListener('input', syncRunBranchUi);
-$('#run-commit').addEventListener('change', syncRunBranchUi);
 $('#form-toggle').addEventListener('click', () => { const c = $('#run-form').classList.toggle('collapsed'); $('#form-toggle').textContent = c ? '展开' : '收起'; });
 
 function resetRunForm() {
@@ -516,10 +545,11 @@ function resetRunForm() {
   $('#run-dry').checked = false;
   $('#run-auto').checked = false;
   $('#run-branch').value = '';
-  $('#run-commit').checked = false;
+  $('#run-push').checked = true;
   $('#run-jira').checked = false;
   applyWfBranchDefaults(S.wfBranch);
   syncRunBranchUi();
+  updateStartButton();
   toast('已重置新建任务表单');
 }
 $('#run-reset').addEventListener('click', resetRunForm);
@@ -527,16 +557,247 @@ $('#run-start').addEventListener('click', guard(async () => {
   const cwd = formCwd();
   if (!cwd) { $('#run-cwd-pick').click(); return; }
   await call('project:use', cwd);
-  const job = await call('run:start', { cwd, file: $('#run-wf').value, task: $('#run-task').value, inputs: { files: IN.files.map((f) => f.path), links: IN.links, dirs: IN.dirs }, dryRun: $('#run-dry').checked, autoApprove: $('#run-auto').checked, post: formPost() });
-  onJob(job);
-  selectJob(job.id);
-  toast(job.status === 'queued' ? `已加入队列：${job.queuedReason}` : '任务已开始');
+  const inputs = { files: IN.files.map((f) => f.path), links: IN.links, dirs: IN.dirs };
+  const post = formPost();
+  // 后端自动判定：单次运行 / 自动拆单批次 / 不启动
+  const { kind, warnings = [], keys = [], ...r } = await call('run:start', { cwd, file: $('#run-wf').value, task: $('#run-task').value, inputs, dryRun: $('#run-dry').checked, autoApprove: $('#run-auto').checked, post });
+  const warnText = warnings.length ? `；⚠ ${warnings.join('；')}` : '';
+  if (kind === 'none') { toast(`${r.reason}${warnText}`, r.blocked || !!warnings.length); return; }
+  if (kind === 'batch') {
+    BATCHES.set(r.batchId, r);
+    renderBatches();
+    toast(`已自动拆为 ${r.groups?.length || 0} 组批次（${keys.length} 单）${warnText}`, !!warnings.length);
+    return;
+  }
+  onJob(r);
+  selectJob(r.id);
+  toast(`${r.status === 'queued' ? `已加入队列：${r.queuedReason}` : '任务已开始'}${warnText}`, !!warnings.length);
 }));
 $('#run-schedule').addEventListener('click', guard(() => openScheduleEditor({
   cwd: formCwd(), workflow: $('#run-wf').value, task: $('#run-task').value,
   inputs: { files: IN.files.map((f) => f.path), links: [...IN.links], dirs: [...IN.dirs] }, approval: $('#run-auto').checked ? 'auto' : 'wait',
   post: formPost(),
 })));
+
+// ───────── Jira 批次预览弹窗与状态面板（刷新/重启后从磁盘清单重建） ─────────
+const BATCHES = new Map();
+const batchStatusLabel = { queued: '排队', running: '执行中', paused: '已暂停', 'awaiting-approval': '待核验', integrating: '集成门禁中', publishing: '发布中', complete: '全部完成', 'done-partial': '部分完成（待拍板）', failed: '失败', stopped: '已停止' };
+const groupStatusLabel = { queued: '待执行', running: '运行中', 'awaiting-approval': '待拍板', blocked: '被依赖阻断', deferred: '待拍板（已搁置）', dropped: '已放弃', paused: '已暂停', verified: '已核验', committed: '已本地提交', failed: '失败', stopped: '已停止' };
+const pubStatusLabel = { pending: '待发布', publishing: '发布中', complete: '已发布', failed: '发布失败', uncertain: '结果待核对' };
+
+async function loadBatches() {
+  const cwd = formCwd() || S.cwd;
+  if (!cwd) return;
+  try {
+    const list = await call('batch:list', cwd);
+    BATCHES.clear();
+    for (const b of list.slice(0, 10)) BATCHES.set(b.batchId, b);
+    renderBatches();
+  } catch { /* ignore */ }
+}
+$('#batch-refresh')?.addEventListener('click', guard(loadBatches));
+
+// 待拍板清单：无人值守批次搁置/被阻断的组，由人逐个接受、带意见重跑或放弃
+const decideActionLabel = { accept: '接受', rerun: '带意见重跑', drop: '放弃' };
+async function decideGroup(b, g, action) {
+  const label = decideActionLabel[action];
+  const ans = await dialog({
+    title: `${label}：${g.id}`,
+    text: action === 'drop' ? '放弃后该组不再执行，其单子标为未修复且不回写 Jira。可选填放弃原因。' : action === 'rerun' ? '将以人工值守方式重跑该组（拍板请求会正常弹出）。可填写给 agent 的补充意见。' : '接受搁置的改动并继续。可选填备注。',
+    input: '备注/意见（可选）',
+    buttons: [{ label: '取消', value: null }, { label, value: 'ok', cls: action === 'drop' ? 'danger' : 'primary' }],
+  });
+  if (!ans) return;
+  const r = await call('batch:decide', { cwd: b.cwd, batchId: b.batchId, groupId: g.id, action, note: ans.text });
+  BATCHES.set(r.batchId, r); renderBatches(); toast(`${g.id}：已${label}`);
+}
+function renderDecisionList(b) {
+  const items = (b.pendingDecisions || []).map((gid) => (b.groups || []).find((g) => g.id === gid)).filter(Boolean).map((g) => {
+    const d = g.deferred;
+    const reason = g.status === 'deferred' ? (d?.reason || '需人工拍板') : `依赖 ${g.waitingDecision} 待拍板，未执行`;
+    const blockers = d?.arbiter?.blockers || [];
+    const parked = d?.parked || [];
+    return h('div', { style: 'padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:var(--panel)' },
+      h('div', { class: 'row between', style: 'gap:8px;flex-wrap:wrap' },
+        h('div', {}, h('b', { class: 'mono' }, g.id), ` [${g.keys.join(',')}] `, h('span', { class: 'chip edit' }, groupStatusLabel[g.status] || g.status)),
+        h('div', { class: 'wf-actions' },
+          g.status === 'deferred' ? h('button', { class: 'btn small primary', onclick: guard(() => decideGroup(b, g, 'accept')) }, '接受') : null,
+          h('button', { class: 'btn small', onclick: guard(() => decideGroup(b, g, 'rerun')) }, '带意见重跑'),
+          h('button', { class: 'btn small danger', onclick: guard(() => decideGroup(b, g, 'drop')) }, '放弃'))),
+      h('div', { style: 'font-size:12.5px;color:var(--text-2);margin-top:4px' }, reason),
+      d?.arbiter ? h('div', { style: 'font-size:12px;color:var(--text-3);margin-top:2px' }, `AI 仲裁：${d.arbiter.verdict}${d.arbiter.tool ? ` · ${d.arbiter.tool}` : ''}${d.arbiter.reason ? `（${d.arbiter.reason}）` : ''}`) : null,
+      blockers.length ? h('details', { style: 'margin-top:4px;font-size:12.5px' }, h('summary', {}, `仲裁阻断项（${blockers.length}）`), h('ul', { style: 'margin:4px 0 0 18px;padding:0' }, blockers.map((x) => h('li', {}, typeof x === 'string' ? x : JSON.stringify(x))))) : null,
+      parked.length ? h('div', { style: 'margin-top:4px;font-size:12px' }, h('div', { style: 'color:var(--text-3)' }, '已搁置的补丁（工作区已还原）：'),
+        parked.map((p) => h('div', { style: 'display:flex;gap:8px;align-items:center;flex-wrap:wrap' },
+          h('span', { class: 'mono', style: 'word-break:break-all' }, p.patchFile || ''), p.files?.length ? h('span', { style: 'color:var(--text-3)' }, `${p.files.length} 个文件`) : null,
+          window.orcha && p.patchFile ? h('button', { class: 'link', onclick: () => call('os:showItem', p.patchFile) }, '打开位置') : null))) : null);
+  });
+  return h('div', { style: 'margin-top:8px;padding:8px 10px;border:1px solid var(--warn);border-radius:8px' },
+    h('div', { class: 'section-t', style: 'color:var(--warn)' }, `待拍板清单（${items.length}）`),
+    h('div', { style: 'display:flex;flex-direction:column;gap:6px' }, items));
+}
+
+// 需拍板单：已提交的组里被审核标为需拍板的单（只评论、未回写流转），之后的批次会扣留它；
+// 人工核对后在面板上释放，之后的批次才会重新规划它（待拍板清单里的组仍按组接受 / 重跑 / 放弃）
+async function releaseFlagged(b, f) {
+  const ok = await dialog({
+    title: `释放需拍板单 ${f.key}`,
+    text: '释放后不再扣留这张单：之后规划到它的批次会重新处理它，已提交的代码不变。',
+    buttons: [{ label: '取消', value: false }, { label: '释放', value: true, cls: 'primary' }],
+  });
+  if (!ok) return;
+  const r = await call('batch:release', { cwd: b.cwd, batchId: b.batchId, key: f.key });
+  BATCHES.set(r.batchId, r); renderBatches();
+  // 发布曾失败或结果不确定的批次，要补发布才会把评论记录了结（从未发布过的没有评论记录需要了结）
+  const publishUnsettled = ['failed', 'uncertain'].includes(r.publish?.status);
+  toast(`${f.key}：已释放${publishUnsettled ? '；该批次有发布动作失败或结果不确定，补发布后才了结它的评论记录' : ''}`);
+}
+function renderFlaggedList(b) {
+  const items = b.flaggedIssues || [];
+  if (!items.length) return null;
+  // 提示只在还有可释放的单子时显示；待拍板清单里的组随组拍板；批次执行/发布中不能释放（改动会被覆盖）
+  const busy = ['running', 'integrating', 'publishing'].includes(b.status);
+  const inDecisionList = (f) => (b.pendingDecisions || []).includes(f.groupId);
+  const releasable = items.some((f) => !f.decided && !inDecisionList(f));
+  return h('div', { style: 'margin-top:8px;padding:8px 10px;border:1px solid var(--warn);border-radius:8px' },
+    h('div', { class: 'section-t', style: 'color:var(--warn)' }, `需拍板单（${items.length}）：只评论、未回写流转`),
+    releasable ? h('div', { style: 'font-size:12px;color:var(--text-2)' }, busy ? '批次执行或发布结束后可以释放需拍板的单子。' : '这些单会被后续批次扣留。人工核对后点「释放」，之后的批次才会重新处理它。') : null,
+    h('div', { style: 'display:flex;flex-direction:column;gap:6px;margin-top:4px' }, items.map((f) => h('div', { class: 'row between', style: 'gap:8px;flex-wrap:wrap' },
+      h('div', { style: 'min-width:0' }, h('b', { class: 'mono' }, f.key), ` ${f.groupId} `, f.reason ? h('span', { style: 'color:var(--text-2)' }, f.reason) : null),
+      h('div', { class: 'wf-actions' },
+        f.decided ? h('span', { class: 'chip ok' }, f.decided === 'release' ? '已释放' : '已接受')
+          : inDecisionList(f) ? h('span', { class: 'chip' }, '随本组拍板')
+            : busy ? h('span', { class: 'chip' }, '批次结束后可释放')
+              : h('button', { class: 'btn small', onclick: guard(() => releaseFlagged(b, f)) }, '释放'))))));
+}
+
+function renderBatches() {
+  const panel = $('#batch-panel'), box = $('#batch-list');
+  if (!panel || !box) return;
+  const list = [...BATCHES.values()];
+  panel.hidden = !list.length;
+  box.innerHTML = '';
+  for (const b of list) {
+    const groupsRow = h('div', { style: 'display:flex;flex-wrap:wrap;gap:6px;margin-top:6px' },
+      (b.groups || []).map((g) => h('span', { class: `chip ${g.status === 'committed' || g.status === 'verified' ? 'ok' : ['failed', 'blocked'].includes(g.status) ? 'err' : g.status === 'deferred' ? 'edit' : g.status === 'running' ? 'acc' : ''}`, title: g.error || g.reason || '' },
+        `${g.id}[${g.keys.join(',')}] · ${groupStatusLabel[g.status] || g.status}`)));
+    const costStr = b.usage?.cost != null
+      ? `$${b.usage.cost.toFixed(4)}${b.usage.costUnknownCount ? ` (+${b.usage.costUnknownCount}未记录)` : ''}`
+      : (b.usage?.calls ? '费用未记录' : '-');
+    const tokStr = b.usage?.tokens?.total ? `${fmtTok(b.usage.tokens.total)} tok · ${costStr}` : '';
+    const canResume = ['paused', 'failed', 'awaiting-approval'].includes(b.status) && b.integration?.status !== 'awaiting-approval';
+    const canWaive = ['awaiting-approval', 'failed'].includes(b.integration?.status);
+    const canPublish = ['passed', 'waived'].includes(b.integration?.status) && b.publish?.status !== 'complete';
+    const canCancel = ['running', 'paused', 'awaiting-approval', 'integrating'].includes(b.status);
+    box.append(h('div', { style: 'padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--panel-2)' },
+      h('div', { class: 'row between', style: 'gap:8px;flex-wrap:wrap' },
+        h('div', { style: 'display:flex;flex-wrap:wrap;gap:6px;align-items:center' },
+          h('b', { class: 'mono' }, b.batchId),
+          h('span', { class: `st-badge ${b.status === 'complete' ? 'done' : b.status === 'done-partial' ? 'done-partial' : b.status === 'failed' ? 'failed' : b.status === 'running' ? 'running' : 'stopped'}` }, batchStatusLabel[b.status] || b.status),
+          h('span', { class: 'chip' }, `分支：${b.branchMode === 'isolated' ? '独立分支' : '同分支'}`),
+          h('span', { class: 'chip' }, `集成：${b.integration?.skipped ? '未做批次回归' : b.integration?.status || 'pending'}`),
+          h('span', { class: 'chip' }, `发布：${pubStatusLabel[b.publish?.status] || b.publish?.status || 'pending'}`),
+          tokStr ? h('span', { class: 'chip' }, tokStr) : null),
+        h('div', { class: 'wf-actions' },
+          canResume ? h('button', { class: 'btn small primary', onclick: guard(async () => { const r = await call('batch:resume', { cwd: b.cwd, batchId: b.batchId, recoverStale: true }); BATCHES.set(r.batchId, r); renderBatches(); toast('已恢复批次执行'); }) }, '恢复执行') : null,
+          canWaive ? h('button', { class: 'btn small', onclick: guard(async () => {
+            const ans = await dialog({ title: '人工豁免批次回归门禁', text: '请记录豁免依据（必填，例如：已人工手工回归核心单据场景）', input: '豁免依据', buttons: [{ label: '取消', value: null }, { label: '豁免并继续发布', value: 'ok', cls: 'primary' }] });
+            if (!ans?.text) return;
+            const r = await call('batch:waive', { cwd: b.cwd, batchId: b.batchId, reason: ans.text, autoPublish: true });
+            BATCHES.set(r.batchId, r); renderBatches(); toast('已记录豁免并触发发布');
+          }) }, '人工豁免门禁') : null,
+          canPublish ? h('button', { class: 'btn small primary', onclick: guard(async () => { const r = await call('batch:publish', { cwd: b.cwd, batchId: b.batchId }); BATCHES.set(r.batchId, r); renderBatches(); toast(`发布状态：${pubStatusLabel[r.publish?.status] || r.publish?.status}`); }) }, '补发布') : null,
+          canCancel ? h('button', { class: 'btn small danger', onclick: guard(async () => { const r = await call('batch:cancel', { cwd: b.cwd, batchId: b.batchId }); BATCHES.set(r.batchId, r); renderBatches(); toast('已取消批次（已提交成果已保留）'); }) }, '取消') : null)),
+      b.pauseReason ? h('div', { style: 'font-size:12px;color:var(--warn);margin-top:4px' }, `⚠ ${b.pauseReason}`) : null,
+      b.status === 'done-partial' && b.decisionNote ? h('div', { style: 'font-size:12px;color:var(--warn);margin-top:4px' }, `⚠ ${b.decisionNote}`) : null,
+      b.integration?.skipped ? h('div', { style: 'font-size:12px;color:var(--warn);margin-top:4px' }, `⚠ ${b.integration.note || '未做批次回归（未配置测试命令）'}`) : null,
+      groupsRow,
+      b.pendingDecisions?.length ? renderDecisionList(b) : null,
+      renderFlaggedList(b)));
+  }
+}
+
+function openBatchPreviewModal(initialPlan, runOpts) {
+  let plan = initialPlan;
+  const selectedForMerge = new Set();
+  const bodyBox = h('div', { style: 'display:flex;flex-direction:column;gap:10px' });
+  const startBtn = h('button', { class: 'btn primary', onclick: guard(async () => {
+    startBtn.disabled = true; startBtn.textContent = '启动中…';
+    try {
+      const started = await call('run:startBatch', { ...runOpts, planId: plan.planId, planVersion: plan.version });
+      BATCHES.set(started.batchId, started);
+      renderBatches();
+      m.close();
+      toast(`批次 ${started.batchId} 已启动（${started.groups.length} 组）`);
+    } finally { startBtn.disabled = false; startBtn.textContent = '确认并启动批次'; }
+  }) }, '确认并启动批次');
+
+  const applyEdit = async (edits) => {
+    plan = await call('batch:updatePlan', { cwd: runOpts.cwd, planId: plan.planId, edits });
+    selectedForMerge.clear();
+    render();
+  };
+
+  const render = () => {
+    bodyBox.innerHTML = '';
+    const d = plan.discovery || {};
+    bodyBox.append(h('div', { class: 'kv' },
+      h('div', {}, '计划编号'), h('div', { class: 'mono' }, `${plan.planId} · v${plan.version}`),
+      h('div', {}, '发现模式'), h('div', {}, `${plan.discoveryMode} · 查得总数 ${d.reportedTotal ?? 0} · 分页 ${d.pages ?? 0} 页 · 完整=${d.complete ? '是' : '否'}`),
+      h('div', {}, '待处理 / 跳过 / 缺失'), h('div', {}, `待处理 ${plan.selectedKeys.length} 单 · 已关闭跳过 ${plan.skipped.length} 单 · 缺失 ${plan.missingKeys.length} 单`),
+      plan.jql ? h('div', {}, '安全 JQL') : null, plan.jql ? h('div', { class: 'mono', style: 'font-size:12px;word-break:break-all' }, plan.jql) : null));
+
+    if (plan.warnings?.length) {
+      bodyBox.append(h('div', { style: 'padding:8px 10px;border-radius:6px;background:rgba(245,158,11,.12);color:var(--warn);font-size:12.5px' },
+        plan.warnings.map((w) => h('div', {}, `⚠ ${w}`))));
+    }
+    if (plan.versionCandidates?.length && plan.ambiguous) {
+      bodyBox.append(h('div', { style: 'display:flex;flex-wrap:wrap;gap:6px;align-items:center' },
+        h('span', { style: 'font-size:12.5px' }, '请选择准确版本重新发现：'),
+        ...plan.versionCandidates.map((v) => h('button', { class: 'btn small', onclick: guard(async () => {
+          plan = await call('batch:plan', { ...runOpts, task: plan.task, resolvedVersionId: v.id });
+          render();
+        }) }, `${v.name} (id:${v.id})`))));
+    }
+    if (plan.missingKeys?.length && plan.selectedKeys.length) {
+      bodyBox.append(h('button', { class: 'btn small', onclick: guard(async () => {
+        plan = await call('batch:plan', { ...runOpts, task: plan.task, allowKeysOverride: plan.selectedKeys });
+        render();
+      }) }, `显式剔除缺失的 ${plan.missingKeys.length} 单并重新生成计划`));
+    }
+
+    const mergeBtn = h('button', { class: 'btn small', disabled: selectedForMerge.size < 2, onclick: guard(() => applyEdit({ merge: [...selectedForMerge] })) }, '合并选中组');
+    bodyBox.append(h('div', { class: 'row between' }, h('b', {}, `分组与依赖计划（共 ${plan.groups.length} 组）`), mergeBtn));
+
+    const listEl = h('div', { style: 'display:flex;flex-direction:column;gap:6px;max-height:260px;overflow:auto' });
+    plan.groups.forEach((g, idx) => {
+      const cb = h('input', { type: 'checkbox', checked: selectedForMerge.has(g.id), onchange: () => { if (cb.checked) selectedForMerge.add(g.id); else selectedForMerge.delete(g.id); mergeBtn.disabled = selectedForMerge.size < 2; } });
+      listEl.append(h('div', { style: 'padding:8px 10px;border:1px solid var(--line);border-radius:6px;display:flex;justify-content:space-between;gap:8px;align-items:center' },
+        h('label', { class: 'check', style: 'margin:0;flex:1' }, cb,
+          h('div', {},
+            h('div', {}, h('b', {}, g.id), ' ', g.keys.map((k) => h('span', { class: 'chip acc', style: 'margin-right:4px' }, `${k}${plan.issuesMeta?.[k]?.summary ? ` ${plan.issuesMeta[k].summary.slice(0, 24)}` : ''}`)),
+              g.strong ? h('span', { class: 'chip ok' }, '强关联') : null,
+              g.oversized ? h('span', { class: 'chip err' }, '超4单保持完整') : null,
+              g.dependsOn?.length ? h('span', { class: 'chip' }, `依赖：${g.dependsOn.join(', ')}`) : null),
+            h('small', { style: 'color:var(--text-3)' }, g.reason))),
+        h('div', { class: 'wf-actions' },
+          idx > 0 ? h('button', { class: 'btn small', title: '上移（校验拓扑顺序）', onclick: guard(() => { const ord = plan.groups.map((x) => x.id); [ord[idx - 1], ord[idx]] = [ord[idx], ord[idx - 1]]; return applyEdit({ order: ord }); }) }, '↑') : null,
+          idx < plan.groups.length - 1 ? h('button', { class: 'btn small', title: '下移（校验拓扑顺序）', onclick: guard(() => { const ord = plan.groups.map((x) => x.id); [ord[idx], ord[idx + 1]] = [ord[idx + 1], ord[idx]]; return applyEdit({ order: ord }); }) }, '↓') : null,
+          g.keys.length > 1 && !g.strong ? h('button', { class: 'btn small', onclick: guard(() => applyEdit({ split: { groupId: g.id } })) }, '拆分') : null,
+          h('button', { class: 'btn small danger', onclick: guard(() => applyEdit({ selectedKeys: plan.selectedKeys.filter((k) => !g.keys.includes(k)) })) }, '移除'))));
+    });
+    bodyBox.append(listEl);
+    startBtn.disabled = !plan.validation?.ok || (plan.ambiguous && !plan.zeroResult);
+  };
+  render();
+
+  const m = openModal({
+    title: 'Jira 批量拆单计划预览',
+    wide: true,
+    body: bodyBox,
+    footer: [h('button', { class: 'btn', onclick: () => m.close() }, '取消'), startBtn],
+  });
+}
 
 // 任务列表
 function onJob(j) {
@@ -558,7 +819,7 @@ function renderJobs() {
     box.append(h('div', { class: 'job' + (SEL === j.id ? ' sel' : ''), onclick: () => selectJob(j.id) },
       h('div', { class: 'l1' }, h('span', { class: 'pj' }, j.project), j.source === 'schedule' ? h('span', { class: 'chip acc', title: j.scheduleName }, '⏰ 定时') : null, h('span', { class: `js ${j.status}${j.unmet ? ' unmet' : ''}` }, jobStatusText(j))),
       h('div', { class: 'tk', title: j.task }, j.task),
-      h('div', { class: 'mt' }, h('span', {}, j.workflowName), j.autoApprove ? h('span', {}, '无人值守') : null, (j.post?.branch || j.post?.autoBranch) ? h('span', {}, `🌿 ${j.post.branch || '需求分支'}`) : null, j.post?.commit ? h('span', {}, '自动提交') : null, j.post?.jira ? h('span', {}, '回写Jira') : null, j.queuedReason && j.status === 'queued' ? h('span', {}, j.queuedReason) : null, j.error ? h('span', { style: 'color:var(--err)' }, j.error.slice(0, 60)) : null)));
+      h('div', { class: 'mt' }, h('span', {}, j.workflowName), j.autoApprove ? h('span', {}, '无人值守') : null, (j.post?.branch || j.post?.autoBranch) ? h('span', {}, `🌿 ${j.post.branch || '需求分支'}`) : null, j.post?.push ? h('span', {}, '推送') : null, j.post?.jira ? h('span', {}, '回写Jira') : null, j.queuedReason && j.status === 'queued' ? h('span', {}, j.queuedReason) : null, j.flaggedKeys?.length ? h('span', { style: 'color:var(--warn)', title: '需人工拍板的 Jira 单' }, `⚠ 待拍板：${j.flaggedKeys.join('、')}`) : null, j.error ? h('span', { style: 'color:var(--err)' }, j.error.slice(0, 60)) : null)));
   }
   const active = list.filter((j) => ['running', 'waiting'].includes(j.status)).length;
   const queued = list.filter((j) => j.status === 'queued').length;
@@ -573,7 +834,7 @@ function renderJobHead() {
   if (!j) return;
   const live = ['running', 'waiting', 'queued'].includes(j.status);
   box.append(...[h('span', { class: `js ${j.status}${j.unmet ? ' unmet' : ''}`, style: 'margin:0' }, jobStatusText(j)),
-    h('div', { style: 'min-width:0;flex:1' }, h('div', { class: 't', title: j.task }, `${j.project} · ${j.task}`), h('div', { class: 'p' }, j.cwd)),
+    h('div', { style: 'min-width:0;flex:1' }, h('div', { class: 't', title: j.task }, `${j.project} · ${j.task}`), h('div', { class: 'p' }, j.cwd), j.flaggedKeys?.length ? h('div', { style: 'font-size:12px;color:var(--warn)' }, `⚠ 需人工拍板：${j.flaggedKeys.join('、')}（详见记录目录 post.md）`) : null),
     j.runDir ? h('button', { class: 'btn small', onclick: () => call('os:openPath', j.runDir) }, '记录目录') : null,
     live ? h('button', { class: 'btn small danger', onclick: guard(async () => {
       const ok = await dialog({ title: `停止任务（${j.project}）？`, text: '会立即结束这个任务的所有子 agent。已经改动的代码不会回滚。', buttons: [{ label: '继续运行', value: false }, { label: '停止', value: true, cls: 'primary' }] });
@@ -743,6 +1004,11 @@ class RunView {
   endTabs() { for (const p of this.panels.values()) if (p.dot.classList.contains('busy')) p.dot.className = 'dot'; }
 }
 A.on('run:event', ({ jobId, type, data }) => {
+  if (jobId === '__batch__' && type === 'batch-update' && data?.batchId) {
+    BATCHES.set(data.batchId, data);
+    renderBatches();
+    return;
+  }
   let v = VIEWS.get(jobId);
   if (!v) { v = new RunView({ id: jobId, cwd: '' }); VIEWS.set(jobId, v); }
   v.handle(type, data);
@@ -752,32 +1018,39 @@ A.on('run:event', ({ jobId, type, data }) => {
 
 // ───────── 定时任务页 ─────────
 const fmtTime = (iso) => (iso ? new Date(iso).toLocaleString() : '-');
-const schedStatus = { done: '完成', 'done-unmet': '完成（未达标）', 'done-arbitrated': '完成（AI拍板）', 'awaiting-approval': '待拍板', failed: '失败', stopped: '已停止', missed: '错过' };
+const schedStatus = { done: '完成', 'done-unmet': '完成（未达标）', 'done-arbitrated': '完成（AI拍板）', 'done-flagged': '完成（待拍板）', 'awaiting-approval': '待拍板', failed: '失败', stopped: '已停止', missed: '错过', paused: '已暂停（需处理）' };
 async function loadSchedules() {
   const [list, log] = await Promise.all([call('sched:list'), call('sched:log')]);
   const box = $('#sched-list'); box.innerHTML = '';
   if (!list.length) box.append(h('div', { class: 'card empty' }, '还没有定时任务。可以点右上角新建，或在"任务"页填好需求后点"设为定时任务…"'));
   for (const x of list) {
-    const sw = h('button', { class: 'switch' + (x.enabled ? ' on' : ''), title: x.enabled ? '已启用' : '已停用', onclick: guard(async () => { await call('sched:enable', x.id, !x.enabled); loadSchedules(); }) });
+    // 因需人工处理而暂停的计划已停用：开关与「下次」处写明怎么恢复
+    const pausedOff = !x.enabled && x.lastStatus === 'paused';
+    const sw = h('button', { class: 'switch' + (x.enabled ? ' on' : ''), title: x.enabled ? '已启用' : pausedOff ? '已暂停（需处理）：处理后打开开关重新启用' : '已停用', onclick: guard(async () => { await call('sched:enable', x.id, !x.enabled); loadSchedules(); }) });
     const hist = h('div', { hidden: true, style: 'grid-column:1/-1' }, h('table', { class: 'tbl' },
       h('tr', {}, ['时间', '结果', '说明', ''].map((t) => h('th', {}, t))),
       (x.history || []).map((r) => h('tr', {}, h('td', {}, fmtTime(r.at)), h('td', {}, h('span', { class: `st-badge ${r.status === 'missed' ? 'stopped' : r.status}` }, schedStatus[r.status] || r.status)),
-        h('td', { style: 'color:var(--text-2);font-size:12.5px' }, r.error || ''), h('td', {}, r.runDir ? h('button', { class: 'link', onclick: () => call('os:openPath', r.runDir) }, '记录目录') : null)))));
+        h('td', { style: 'color:var(--text-2);font-size:12.5px' }, r.error || '', r.flaggedKeys?.length ? h('span', { style: 'color:var(--warn)' }, `⚠ 待拍板：${r.flaggedKeys.join('、')}`) : null), h('td', {}, r.runDir ? h('button', { class: 'link', onclick: () => call('os:openPath', r.runDir) }, '记录目录') : null)))));
     box.append(h('div', { class: 'card sc' + (x.enabled ? '' : ' off') }, sw,
       h('div', { style: 'min-width:0' },
         h('div', { class: 'nm' }, x.name, h('span', { class: 'chip acc' }, x.whenText), h('span', { class: 'chip' + (x.approval === 'wait' ? ' you' : '') }, x.approval === 'wait' ? '等我拍板' : '无人值守'),
           (x.post?.branch || x.post?.autoBranch) ? h('span', { class: 'chip' }, `🌿 ${x.post.branch || '需求分支'}`) : null,
-          x.splitBy === 'jira' ? h('span', { class: 'chip acc', title: x.jql || '' }, '按Jira拆单') : null,
-          x.post?.commit ? h('span', { class: 'chip' }, '自动提交') : null, x.post?.jira ? h('span', { class: 'chip' }, '回写Jira') : null,
+          x.post?.push ? h('span', { class: 'chip' }, '推送') : null, x.post?.jira ? h('span', { class: 'chip' }, '回写Jira') : null,
           x.lastStatus ? h('span', { class: `st-badge ${x.lastStatus === 'missed' ? 'stopped' : x.lastStatus}` }, `上次：${schedStatus[x.lastStatus] || x.lastStatus}`) : null),
-        h('div', { class: 'ds' }, h('span', {}, `📁 ${x.project}`), h('span', {}, `⇄ ${baseName(x.workflow).replace(/\.json$/, '')}`), h('span', {}, `下次：${x.enabled ? fmtTime(x.nextRun) : '已停用'}`)),
+        h('div', { class: 'ds' }, h('span', {}, `📁 ${x.project}`), h('span', {}, `⇄ ${baseName(x.workflow).replace(/\.json$/, '')}`), h('span', {}, `下次：${x.enabled ? fmtTime(x.nextRun) : pausedOff ? '已暂停（处理后重新启用）' : '已停用'}`)),
         h('div', { class: 'ds', title: x.task }, h('span', { style: 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap' }, x.task))),
       h('div', { class: 'wf-actions' },
         h('button', { class: 'btn small', onclick: guard(async () => {
           const j = await call('sched:runNow', x.id);
-          if (!j) { toast('JQL 未查到匹配的 Jira 单子，未启动任务'); return; }
+          if (!j) { toast('未启动任务'); return; }
+          if (j._none) { toast(j.reason || '未发现待处理单，未启动任务', !!j.blocked); return; }
+          if (j._isBatch) {
+            if (j.batch) { BATCHES.set(j.batch.batchId, j.batch); renderBatches(); }
+            go('run');
+            toast(`已启动批次 ${j.batch?.batchId || ''}`);
+            return;
+          }
           onJob(j); go('run'); selectJob(j.id);
-          if (j._batchCount > 1) toast(`已按 Jira 拆分为 ${j._batchCount} 个串行任务`);
         }) }, '立即运行'),
         (x.history || []).length ? h('button', { class: 'btn small', onclick: () => (hist.hidden = !hist.hidden) }, '历史') : null,
         h('button', { class: 'btn small', onclick: () => openScheduleEditor(x) }, '编辑'),
@@ -795,34 +1068,30 @@ A.on('sched:changed', () => { if (S.page === 'schedules') loadSchedules(); });
 A.on('sched:log', () => { if (S.page === 'schedules') loadSchedules(); });
 $('#sched-new').addEventListener('click', () => openScheduleEditor({ cwd: S.cwd }));
 
-/** “完成后”分支/提交/回写复选框：返回容器和读取当前值的函数 */
+/** “完成后”分支/推送/回写复选框：返回容器和读取当前值的函数 */
 function makePostBox(post = {}, wfBranch = null) {
   const autoOn = post.autoBranch !== undefined ? !!post.autoBranch : (Boolean(post.branch) || !!wfBranch?.auto);
   const autoBranch = h('input', { type: 'checkbox', checked: autoOn });
   const branchInp = h('input', { type: 'text', value: post.branch || '', class: 'mono', placeholder: '可选：指定需求分支名（留空自动生成 feature/编号-摘要）' });
   const branchRow = h('div', { style: 'padding-left:22px', hidden: !autoOn && !post.branch }, branchInp);
-  const commit = h('input', { type: 'checkbox', checked: !!post.commit });
-  const commitUnmet = h('input', { type: 'checkbox', checked: post.commitUnmet !== undefined ? !!post.commitUnmet : (wfBranch?.onUnmet === 'local-commit' || autoOn) });
-  const unmetWrap = h('label', { class: 'check', style: 'padding-left:22px', hidden: !post.commit }, commitUnmet, ' 未达标（done-unmet）时也在需求分支仅本地提交（不推送）');
+  // 推送：新建默认勾选；已有对象取 push，旧记录只有 commit 时按 commit
+  const push = h('input', { type: 'checkbox', checked: post.push !== undefined ? !!post.push : post.commit !== undefined ? !!post.commit : true });
   const jira = h('input', { type: 'checkbox', checked: !!post.jira });
   const sync = () => {
     branchRow.hidden = !autoBranch.checked && !branchInp.value.trim();
-    unmetWrap.hidden = !commit.checked;
   };
   autoBranch.addEventListener('change', sync);
   branchInp.addEventListener('input', sync);
-  commit.addEventListener('change', sync);
   const box = h('div', { style: 'display:flex;flex-direction:column;gap:8px' },
     h('label', { class: 'check' }, autoBranch, ' 自动创建需求分支（停在保护分支时自动派生）'),
     branchRow,
-    h('label', { class: 'check' }, commit, ' 完成后自动提交、拉取、推送（保护分支未建新分支时只本地提交）'),
-    unmetWrap,
+    h('label', { class: 'check' }, push, ' 完成后拉取并推送（保护分支只本地提交）'),
     h('label', { class: 'check' }, jira, ' 完成后回写 Jira（需求里有编号时）'));
   return {
     box,
     get: () => {
       const b = branchInp.value.trim();
-      return { commit: commit.checked, jira: jira.checked, autoBranch: autoBranch.checked || !!b, ...(b ? { branch: b } : {}), commitUnmet: commitUnmet.checked };
+      return { push: push.checked, jira: jira.checked, autoBranch: autoBranch.checked || !!b, ...(b ? { branch: b } : {}) };
     },
   };
 }
@@ -830,18 +1099,40 @@ function makePostBox(post = {}, wfBranch = null) {
 async function openScheduleEditor(x = {}) {
   const st = {
     id: x.id, name: x.name || '', cwd: x.cwd || S.cwd || '', workflow: x.workflow || '', task: x.task || '',
-    inputs: { files: [...(x.inputs?.files || [])], links: [...(x.inputs?.links || [])], dirs: [...(x.inputs?.dirs || [])] },
+    inputs: { files: (x.inputs?.files || []).map((p) => ({ name: baseName(p), path: p })), links: [...(x.inputs?.links || [])], dirs: [...(x.inputs?.dirs || [])] },
     when: x.when ? { ...x.when } : { kind: 'weekly', days: [1, 2, 3, 4, 5], time: '09:00' }, approval: x.approval || 'auto',
   };
   const name = h('input', { type: 'text', value: st.name, placeholder: '例如：每天早上自动修复 lint 问题' });
   const cwd = h('input', { type: 'text', value: st.cwd, class: 'grow', placeholder: 'D:\\code\\my-app' });
   const wfSel = h('select', {});
   const task = h('textarea', { rows: 3, placeholder: '需求，写法和手动运行一样' }); task.value = st.task;
-  const links = h('textarea', { rows: 2, placeholder: '需求链接，每行一个（可选）' }); links.value = st.inputs.links.join('\n');
-  const dirs = h('textarea', { rows: 2, placeholder: '代码目录，每行一个（可选：项目文件夹之外需要读写的代码仓库）' }); dirs.value = st.inputs.dirs.join('\n');
   const filesBox = h('div', { class: 'inputs-list' });
-  const renderFiles = () => { filesBox.innerHTML = ''; st.inputs.files.forEach((f, i) => filesBox.append(h('span', { class: 'in-chip', title: f }, h('span', { class: 'k' }, '文件'), h('span', { class: 'n' }, baseName(f)), h('button', { onclick: () => { st.inputs.files.splice(i, 1); renderFiles(); } }, '×')))); };
-  renderFiles();
+  const linksBox = h('div', { class: 'inputs-list' });
+  const dirsBox = h('div', { class: 'inputs-list' });
+  const renderSchedInputs = () => {
+    filesBox.innerHTML = ''; linksBox.innerHTML = ''; dirsBox.innerHTML = '';
+    renderChips(filesBox, st.inputs.files, '文件', (i) => { st.inputs.files.splice(i, 1); renderSchedInputs(); });
+    renderChips(linksBox, st.inputs.links, linkLabel, (i) => { st.inputs.links.splice(i, 1); renderSchedInputs(); });
+    renderChips(dirsBox, st.inputs.dirs, '目录', (i) => { st.inputs.dirs.splice(i, 1); renderSchedInputs(); });
+  };
+  renderSchedInputs();
+  const fileInp = h('input', { type: 'file', multiple: true, hidden: true });
+  fileInp.addEventListener('change', guard(async () => { await addFileObjects([...fileInp.files], st.inputs.files); renderSchedInputs(); fileInp.value = ''; }));
+  const addFileBtn = h('button', { class: 'btn small', onclick: guard(async () => {
+    if (await pickFilesInto(st.inputs.files)) renderSchedInputs(); else fileInp.click();
+  }) }, '＋ 添加文件');
+  const addLinkBtn = h('button', { class: 'btn small', onclick: guard(async () => { st.inputs.links.push(...await promptLinks()); renderSchedInputs(); }) }, '＋ 添加链接');
+  const addDirBtn = h('button', { class: 'btn small', onclick: guard(async () => { if (pushDir(st.inputs.dirs, await pickDirPath())) renderSchedInputs(); }) }, '＋ 添加目录');
+  // 完成后选项：新建时按工作流 branch 默认值初始化，编辑已有任务保留已存值
+  let postBox = null;
+  const postHost = h('div');
+  const refreshPost = async (first) => {
+    if (!first && x.id) return;
+    let wfBranch = null;
+    try { if (wfSel.value) wfBranch = (await call('wf:load', cwd.value.trim() || S.cwd, wfSel.value)).wf.branch || null; } catch { /* 取不到就不套用默认 */ }
+    postBox = makePostBox(first ? (x.post || {}) : {}, wfBranch);
+    postHost.innerHTML = ''; postHost.append(postBox.box);
+  };
   const loadWfs = async () => {
     wfSel.innerHTML = '';
     try {
@@ -850,8 +1141,10 @@ async function openScheduleEditor(x = {}) {
       for (const w of list) wfSel.append(h('option', { value: w.file, selected: w.file === st.workflow || w.name === cur }, `${w.name}（${scopeLabel[w.scope]}）`));
     } catch (e) { toast(e.message, true); }
   };
-  cwd.addEventListener('change', loadWfs);
-  await loadWfs();
+  const reloadWfs = async (first) => { await loadWfs(); await refreshPost(first); };
+  cwd.addEventListener('change', () => reloadWfs(false));
+  wfSel.addEventListener('change', guard(() => refreshPost(false)));
+  await reloadWfs(true);
 
   // 时间规则
   const kinds = [['daily', '每天'], ['weekly', '每周'], ['interval', '每隔几小时'], ['once', '只执行一次'], ['cron', 'cron 表达式']];
@@ -895,34 +1188,23 @@ async function openScheduleEditor(x = {}) {
     }
   };
   renderApproval();
-  const postBox = makePostBox(x.post);
-  const splitJira = h('input', { type: 'checkbox', checked: x.splitBy === 'jira' });
-  const jqlInp = h('textarea', { rows: 2, class: 'mono', placeholder: '例如：project = WUYE AND assignee = currentUser() AND status in (新建, 处理中) ORDER BY priority DESC' });
-  jqlInp.value = x.jql || '';
-  const jqlWrap = h('div', { style: 'padding-left:22px', hidden: !splitJira.checked }, jqlInp, h('small', { style: 'color:var(--text-3)' }, '到点时按 JQL 查询 Jira 单子，每单生成 1 个独立 run，同目录自动串行执行。'));
-  splitJira.addEventListener('change', () => { jqlWrap.hidden = !splitJira.checked; });
-  const splitBox = h('div', { style: 'display:flex;flex-direction:column;gap:8px' },
-    h('label', { class: 'check' }, splitJira, ' 按 Jira JQL 一单一 run 拆分'),
-    jqlWrap);
 
   const m = openModal({
     title: st.id ? '编辑定时任务' : '新建定时任务', wide: true,
     body: [
       h('label', { class: 'field' }, h('span', {}, '名称'), name),
-      h('div', { class: 'row' }, h('label', { class: 'field grow' }, h('span', {}, '项目文件夹'), h('div', { class: 'row', style: 'gap:6px' }, cwd, h('button', { class: 'btn', onclick: guard(async () => { const d = await pickProjectDialog(cwd.value); if (d) { cwd.value = d; loadWfs(); } }) }, '选择…'))),
+      h('div', { class: 'row' }, h('label', { class: 'field grow' }, h('span', {}, '项目文件夹'), h('div', { class: 'row', style: 'gap:6px' }, cwd, h('button', { class: 'btn', onclick: guard(async () => { const d = await pickProjectDialog(cwd.value); if (d) { cwd.value = d; await call('project:use', d); await reloadWfs(false); } }) }, '选择…'))),
         h('label', { class: 'field grow' }, h('span', {}, '工作流'), wfSel)),
       h('label', { class: 'field' }, h('span', {}, '需求'), task),
-      h('div', { class: 'field' }, h('span', {}, '批量拆分（可选）'), splitBox),
-      h('div', { class: 'field' }, h('span', {}, '需求素材（可选）'), filesBox, h('div', { class: 'inputs-actions' }, A.desktop ? h('button', { class: 'btn small', onclick: guard(async () => { const ps = await call('os:pickFiles'); if (Array.isArray(ps)) { st.inputs.files.push(...ps); renderFiles(); } }) }, '＋ 添加文件') : h('small', { style: 'color:var(--text-3)' }, '网页模式请在"任务"页添加文件后点"设为定时任务…"')), links),
-      h('label', { class: 'field' }, h('span', {}, '代码目录（可选）'), dirs),
+      h('div', { class: 'field' }, h('span', {}, '需求素材（可选）'), filesBox, linksBox, h('div', { class: 'inputs-actions' }, addFileBtn, addLinkBtn, fileInp)),
+      h('div', { class: 'field' }, h('span', {}, '代码目录（可选：项目文件夹之外需要读写的代码仓库）'), dirsBox, h('div', { class: 'inputs-actions' }, addDirBtn)),
       h('div', { class: 'field' }, h('span', {}, '什么时候执行'), kindSeg, whenBox, preview),
       h('div', { class: 'field' }, h('span', {}, '拍板方式'), approval),
-      h('div', { class: 'field' }, h('span', {}, '完成后'), postBox.box),
+      h('div', { class: 'field' }, h('span', {}, '完成后'), postHost),
     ],
     footer: [h('button', { class: 'btn', onclick: () => m.close() }, '取消'), h('button', { class: 'btn primary', onclick: guard(async () => {
       const saved = await call('sched:save', { id: st.id, name: name.value.trim(), cwd: cwd.value.trim(), workflow: wfSel.value, task: task.value.trim(),
-        splitBy: splitJira.checked ? 'jira' : '', jql: jqlInp.value.trim(),
-        inputs: { files: st.inputs.files, links: links.value.split(/\s+/).filter(Boolean), dirs: dirs.value.split('\n').map((x) => x.trim()).filter(Boolean) }, when: st.when, approval: st.approval, post: postBox.get(), enabled: x.enabled ?? true });
+        inputs: { files: st.inputs.files.map((f) => f.path), links: st.inputs.links, dirs: st.inputs.dirs }, when: st.when, approval: st.approval, post: postBox.get(), enabled: x.enabled ?? true });
       m.close();
       toast(`已保存，下次执行：${fmtTime(saved.nextRun)}`);
       go('schedules');
@@ -997,8 +1279,8 @@ async function openStepDetail(view, stepId, title) {
 
 // 记录页
 const HS = { list: [], cur: null };
-const statusLabel = { done: '完成', 'done-unmet': '完成（未达标）', 'done-arbitrated': '完成（AI拍板）', 'awaiting-approval': '待拍板', failed: '失败', stopped: '已停止', running: '运行中' };
-const stopReasonLabel = { 'user-stop': '手动停止', 'app-exit': '程序退出', crash: '异常退出', timeout: '超时', 'provider-drift': '渠道模型漂移', budget: '预算超限' };
+const statusLabel = { done: '完成', 'done-unmet': '完成（未达标）', 'done-arbitrated': '完成（AI拍板）', 'done-flagged': '完成（待拍板）', 'awaiting-approval': '待拍板', failed: '失败', stopped: '已停止', running: '运行中' };
+const stopReasonLabel = { 'user-stop': '手动停止', 'app-exit': '程序退出', crash: '异常退出', timeout: '超时', 'provider-drift': '渠道模型漂移', budget: '预算超限', quota: '限额暂停' };
 const runStatusBadge = (r) => (r.status === 'running' && r.stale
   ? { cls: 'stopped', text: '已中断（原因未知）' }
   : { cls: r.status, text: statusLabel[r.status] || r.status });
@@ -1010,7 +1292,9 @@ async function loadHistory() {
   for (const r of HS.list) {
     const sb = runStatusBadge(r);
     box.append(h('div', { class: 'wf-item' + (HS.cur === r.id ? ' active' : ''), onclick: (e) => { box.querySelectorAll('.wf-item').forEach((x) => x.classList.remove('active')); e.currentTarget.classList.add('active'); openRun(r.id); } },
-      h('div', { class: 'n' }, new Date(r.startedAt || r.id.replace(/T(\d+)-(\d+)-(\d+)/, 'T$1:$2:$3Z')).toLocaleString(), h('span', { class: `st-badge ${sb.cls}` }, sb.text)),
+      h('div', { class: 'n' }, new Date(r.startedAt || r.id.replace(/T(\d+)-(\d+)-(\d+)/, 'T$1:$2:$3Z')).toLocaleString(),
+        h('span', { class: `st-badge ${sb.cls}` }, sb.text),
+        r.parentRunId ? h('span', { class: 'chip acc' }, r.handoffKey ? `↳ 拍板 ${r.handoffKey}` : '↳ 增量承接') : null),
       h('div', { class: 'd' }, `${r.workflow || ''} · ${r.task}`)));
   }
 }
@@ -1024,28 +1308,50 @@ async function openRun(id) {
   const callsBox = h('div', { style: 'display:flex;flex-direction:column;gap:12px' });
   const renderCalls = () => { callsBox.innerHTML = ''; callsBox.append(...callsView(run, stepSel.value ? [stepSel.value] : stepIds).filter(Boolean)); };
   stepSel.addEventListener('change', renderCalls);
-  // 汇总本次运行各 CLI 的 Token 消耗
+  // 汇总本次运行各 CLI 的 Token 消耗与费用（缓存读取单价远低于普通输入，只看 Token 会放大消耗；未记录费用的工具单独注明）
   const runTok = { in: 0, cacheRead: 0, out: 0, total: 0 };
   const byCli = new Map();
+  let runCost = 0;
+  const costedCli = new Set();
   for (const c of run.calls || []) {
+    if (c.cost) { runCost += c.cost; costedCli.add(c.tool); }
     if (!c.tokens?.total) continue;
     runTok.in += c.tokens.in || 0; runTok.cacheRead += c.tokens.cacheRead || 0; runTok.out += c.tokens.out || 0; runTok.total += c.tokens.total || 0;
     byCli.set(c.tool, (byCli.get(c.tool) || 0) + c.tokens.total);
   }
-  const tokSummary = runTok.total ? `${fmtTok(runTok.total)}（${[...byCli.entries()].map(([t, n]) => `${t} ${fmtTok(n)}`).join(' · ')}）` : null;
+  const cliPart = [...byCli.entries()].map(([t, n]) => `${t} ${fmtTok(n)}${runCost && !costedCli.has(t) ? '（费用未记录）' : ''}`).join(' · ');
+  const tokSummary = runTok.total ? `${fmtTok(runTok.total)} tok${runCost ? ` · $${runCost.toFixed(2)}` : ''}（${cliPart}）` : null;
   const sb = runStatusBadge(run);
+  const flaggedItems = (run.flaggedJiraKeys || []).length ? run.flaggedJiraKeys : (run.postResult?.flagged || []);
+  // 待拍板信息：无 Jira 单级待确认项时，回退显示工作流层的 flagged 步骤
+  const flaggedSteps = !flaggedItems.length
+    ? (run.flagged || []).map((f) => `${f.step}${f.reason ? `：${f.reason}` : ''}`)
+    : [];
+  const canFollowUp = run.status !== 'running' || run.stale;
+  const hasGenericFlag = !flaggedItems.length && ((run.flagged || []).length > 0 || run.status === 'awaiting-approval');
   box.append(
     h('div', { class: 'row between' }, h('h2', {}, '运行详情', h('span', { class: `st-badge ${sb.cls}` }, sb.text)),
       h('div', { class: 'wf-actions' }, h('button', { class: 'btn', onclick: () => call('os:openPath', run.dir) }, '打开记录目录'),
+        h('button', { class: 'btn', onclick: guard(() => openPendingJiraModal(run)) }, '检查剩余 Jira 单'),
         h('button', { class: 'btn', onclick: guard(() => openManualPost(run)) }, '建分支 / 提交'),
         // "运行中"可能是程序被直接关掉后留下的，能否继续由后端判断
         ['failed', 'stopped', 'running', 'awaiting-approval'].includes(run.status) ? h('button', { class: 'btn primary', onclick: guard(() => openResume(run)) }, '继续执行') : null,
+        canFollowUp ? h('button', { class: 'btn primary', onclick: guard(() => openFollowUpModal(run)) }, '带意见增量修改') : null,
         h('button', { class: 'btn', onclick: () => { $('#run-task').value = run.task; lsSet('task', run.task); $('#run-cwd').value = S.cwd; go('run'); } }, '用这个需求再跑一次'))),
+    flaggedItems.length ? renderRunFlaggedPanel(run, flaggedItems) : (hasGenericFlag ? renderGenericDecisionPanel(run) : null),
     h('div', { class: 'kv' }, h('div', {}, '工作流'), h('div', {}, run.workflow), h('div', {}, '开始'), h('div', {}, run.startedAt ? new Date(run.startedAt).toLocaleString() : '-'),
       h('div', {}, '结束'), h('div', {}, run.endedAt ? new Date(run.endedAt).toLocaleString() : '-'),
+      run.parentRunId ? h('div', {}, '承接自') : null,
+      run.parentRunId ? h('div', { class: 'row', style: 'gap:6px;flex-wrap:wrap' },
+        h('button', { class: 'link mono', onclick: () => openRun(run.parentRunId) }, run.parentRunId),
+        run.handoff?.skipLocate ? h('span', { class: 'chip ok' }, '已跳过重复定位') : null,
+        run.modelOverrides?.impl ? h('span', { class: 'chip acc' }, `实现模型 ${run.modelOverrides.impl}`) : null) : null,
+      run.followUps?.length ? h('div', {}, '增量修改') : null,
+      run.followUps?.length ? h('div', {}, `已发起 ${run.followUps.length} 次（最近：${String(run.followUps.at(-1)?.note || '').slice(0, 60)}）`) : null,
       run.stopReason ? h('div', {}, '停止原因') : null, run.stopReason ? h('div', {}, `${stopReasonLabel[run.stopReason] || run.stopReason} (${run.stopReason})`) : null,
       run.arbiter ? h('div', {}, 'AI 仲裁') : null, run.arbiter ? h('div', {}, `${run.arbiter.verdict}${run.arbiter.tool ? ` · ${run.arbiter.tool}` : ''}${run.arbiter.reason ? `（${run.arbiter.reason}）` : ''}`) : null,
       (run.targetBranch || run.postResult?.branch) ? h('div', {}, '需求分支') : null, (run.targetBranch || run.postResult?.branch) ? h('div', { class: 'mono' }, run.targetBranch || run.postResult?.branch) : null,
+      flaggedSteps.length ? h('div', {}, '待拍板') : null, flaggedSteps.length ? h('div', { style: 'color:var(--warn)' }, flaggedSteps.join('；')) : null,
       tokSummary ? h('div', {}, 'Token') : null, tokSummary ? h('div', { title: tokTitle(runTok) }, tokSummary) : null,
       run.error ? h('div', {}, '错误') : null, run.error ? h('div', { style: 'color:var(--err)' }, run.error) : null),
     h('div', {}, h('div', { class: 'section-t' }, '需求'), h('div', { class: 'md-box', style: 'min-height:0;max-height:180px' }, md(run.task))),
@@ -1053,6 +1359,337 @@ async function openRun(id) {
     h('div', {}, h('div', { class: 'row between', style: 'margin-bottom:8px' }, h('div', { class: 'section-t', style: 'margin:0' }, `每一步的输入和输出（${run.calls.length} 次调用）`), stepSel), callsBox));
   renderCalls();
 }
+/** 渲染结构化拍板 / 前序上下文摘要（拍板详情、相关功能、代码文件、已有提交） */
+function renderDecisionContextBox(dc, item = null, { showQuestion = true } = {}) {
+  if (!dc) return null;
+  const question = showQuestion ? (item?.question || '') : '';
+  const features = (item?.features?.length ? item.features : dc.features) || [];
+  const files = (dc.codeFiles || []).map((f) => (typeof f === 'string' ? f : `${f.file}${f.lines ? `:${f.lines}` : ''}`));
+  const commits = dc.commits || [];
+  if (!question && !features.length && !files.length && !commits.length) return null;
+
+  const parts = [];
+  if (question) {
+    parts.push(h('div', { class: 'dc-sec' }, h('b', {}, '拍板内容详情：'), h('div', { class: 'dc-pre' }, question)));
+  }
+  if (features.length) {
+    parts.push(h('div', { class: 'dc-sec' }, h('b', {}, '相关功能 / 影响范围：'),
+      h('ul', { class: 'dc-list' }, features.slice(0, 5).map((f) => h('li', {}, f)))));
+  }
+  if (files.length) {
+    const head = files.slice(0, 6);
+    const rest = files.slice(6);
+    parts.push(h('div', { class: 'dc-sec' }, h('b', {}, `相关代码文件（${files.length}）：`),
+      h('div', { class: 'dc-files' }, head.map((f) => h('code', {}, f))),
+      rest.length ? h('details', { class: 'dc-more' }, h('summary', {}, `展开其余 ${rest.length} 个文件`),
+        h('div', { class: 'dc-files' }, rest.map((f) => h('code', {}, f)))) : null));
+  }
+  if (commits.length) {
+    parts.push(h('div', { class: 'dc-sec' }, h('b', {}, '已有前置提交：'),
+      h('div', { class: 'dc-files' }, commits.map((c) => h('code', {}, `${c.repo}@${c.branch || '-'} ${String(c.commit || '').slice(0, 8)}${c.pushed ? ' (已推)' : ''}`)))));
+  }
+  return h('div', { class: 'dc-box' }, parts);
+}
+
+/** 记录页：非 Jira 待拍板 / awaiting-approval 通用拍板面板 */
+function renderGenericDecisionPanel(run) {
+  const dc = run.decisionContext;
+  const item = (dc?.items || [])[0] || null;
+  return h('div', { class: 'flag-panel' },
+    h('div', { class: 'row between', style: 'gap:8px' },
+      h('div', { class: 'section-t', style: 'margin:0;color:var(--warn)' }, '✋ 待人工拍板'),
+      h('div', { class: 'wf-actions' },
+        h('button', { class: 'btn small primary', onclick: guard(() => openFollowUpModal(run)) }, '带意见增量修改'))),
+    renderDecisionContextBox(dc, item, { showQuestion: true }));
+}
+
+/** 记录页：单次运行待人工确认（flaggedJiraKeys）面板 */
+function renderRunFlaggedPanel(run, items) {
+  const dc = run.decisionContext || null;
+  const unresolved = items.filter((f) => !f.decided).length;
+  const decText = (f) => {
+    if (f.decided === 'accept') return `已认可并补写 Jira${f.jiraStatus ? `（${f.jiraStatus}）` : ''}`;
+    if (f.decided === 'rerun') return '已带意见继续修改';
+    if (f.decided === 'dismiss') return '已标记人工处理';
+    return '待确认';
+  };
+  return h('div', { class: 'flag-panel' + (unresolved ? '' : ' resolved') },
+    h('div', { class: 'row between', style: 'gap:8px' },
+      h('div', { class: 'section-t', style: `margin:0;color:${unresolved ? 'var(--warn)' : 'var(--ok)'}` },
+        unresolved ? `✋ 待人工确认（${unresolved} 单未处理）` : `✔ 人工确认记录（${items.length} 单已处理）`),
+      unresolved ? h('small', { style: 'color:var(--text-3)' }, '这些单子此前只发了 Jira 评论、未回写流转，请在这里拍板选择') : null),
+    items.map((f) => {
+      const dcItem = (dc?.items || []).find((x) => String(x.key || '').toUpperCase() === String(f.key || '').toUpperCase()) || null;
+      const showDetailQ = Boolean(dcItem?.question && dcItem.question.trim() !== String(f.why || '').trim());
+      return h('div', { class: 'flag-item' },
+        h('div', { style: 'flex:1;min-width:240px' },
+          h('div', { class: 'row', style: 'gap:6px;flex-wrap:wrap' },
+            h('b', { class: 'mono' }, f.key),
+            h('span', { class: 'chip ' + (f.decided ? 'ok' : 'you') }, decText(f)),
+            f.error ? h('span', { class: 'chip err' }, `评论失败：${f.error}`) : null),
+          f.why ? h('div', { class: 'why' }, f.why) : null,
+          renderDecisionContextBox(dc, dcItem, { showQuestion: showDetailQ }),
+          f.decisionNote ? h('div', { class: 'note' }, `确认意见：${f.decisionNote}${f.decidedAt ? `（${new Date(f.decidedAt).toLocaleString()}）` : ''}`) : null),
+        !f.decided ? h('div', { class: 'wf-actions' },
+          h('button', { class: 'btn small primary', onclick: guard(() => openFlaggedDecisionModal(run, f, 'accept')) }, '认可并回写 Jira'),
+          h('button', { class: 'btn small', onclick: guard(() => openFlaggedDecisionModal(run, f, 'rerun')) }, '带意见继续修改'),
+          h('button', { class: 'btn small', onclick: guard(() => openFlaggedDecisionModal(run, f, 'dismiss')) }, '标记已处理')) : null);
+    }));
+}
+
+/** 统一弹窗：拍板后带意见继续修改（flagged rerun）与普通已完成记录的增量修改（followUp） */
+async function openFollowUpModal(run, { item = null, mode = 'followUp' } = {}) {
+  const cwd = S.cwd;
+  const info = await call('runs:handoffInfo', cwd, run.id, item?.key || '');
+  const isFlaggedRerun = mode === 'flaggedRerun' && item?.key;
+  const noteArea = h('textarea', {
+    rows: 4,
+    placeholder: isFlaggedRerun
+      ? '必填：明确写出你的拍板选择，例如：\n1. 参考顶部汇总出租率统计，不要楼层下房间在租面积封顶\n2. 其他统计逻辑保持不变'
+      : '必填：写出你的增量修改要求（将基于前序定位与代码文件直接修改，无需重新定位复现）',
+  });
+
+  const st = {
+    auto: !!run.autoApprove,
+    skipLocate: !!info.canSkipLocate,
+    implModel: '',
+  };
+
+  const skipCb = h('input', {
+    type: 'checkbox',
+    checked: st.skipLocate,
+    disabled: !info.canSkipLocate,
+    onchange: () => { st.skipLocate = skipCb.checked; },
+  });
+  const skipHint = info.canSkipLocate
+    ? '已保留前序定位结论与代码文件；勾选后跳过「定位与复现」直接进入实现，若本次拍板改变了大范围模块可取消勾选强制重定位。'
+    : info.locateUnresolved
+      ? '前序记录标为「定位未定」，本次需重新定位。'
+      : '前序记录没有可复用的定位结论，将按常规流程执行。';
+  const skipBox = h('label', { class: 'check', style: 'margin:0' },
+    skipCb,
+    h('span', {},
+      h('b', {}, '复用本次定位结论与代码文件，跳过重新定位复现（推荐）'),
+      h('div', { style: 'font-size:12px;color:var(--text-3);margin-top:2px' }, skipHint)));
+
+  let modelBox = null;
+  if (info.hasImplStep) {
+    const defM = info.defaultImplModel || '';
+    const opts = [['', `沿用默认${defM ? `（${defM}）` : ''}`]];
+    for (const m of ['sonnet', 'opus']) {
+      if (m !== defM) opts.push([m, m === 'opus' ? 'opus（更强推理，适合复杂口径调整）' : 'sonnet（默认均衡）']);
+    }
+    const sel = h('select', { onchange: () => { st.implModel = sel.value; } },
+      opts.map(([val, label]) => h('option', { value: val }, label)));
+    modelBox = h('label', { class: 'field' }, h('span', {}, '实现步骤模型（可选）'), sel);
+  }
+
+  const radioBox = h('div', { class: 'radio' });
+  const renderRadio = () => {
+    radioBox.innerHTML = '';
+    for (const [v, t, d] of [
+      [true, '无人值守', '自动通过拍板，按你下面给出的确认结论直接改完、审核并收尾。'],
+      [false, '等我拍板', '遇到拍板、提问和失败时弹窗等你处理。'],
+    ]) {
+      radioBox.append(h('label', { class: st.auto === v ? 'on' : '', onclick: () => { st.auto = v; renderRadio(); } },
+        h('input', { type: 'radio', name: 'followup-auto', checked: st.auto === v }), h('div', {}, h('b', {}, t), h('small', {}, d))));
+    }
+  };
+  renderRadio();
+
+  const postBox = makePostBox(info.post || run.post || { push: true, jira: true });
+  const dirtyWarn = info.hasUncommittedChanges
+    ? h('div', { class: 'dc-warn' },
+      `⚠ 原记录在 ${(info.dirtyRepos || []).map((x) => x.name).join('、')} 还有未提交的代码改动。`,
+      info.status === 'awaiting-approval'
+        ? '请先关闭弹窗点击「继续执行」，或先点「建分支 / 提交」做本地提交检查点后再发起新的增量修改，避免前序改动被跳过。'
+        : '请先关闭弹窗点击「建分支 / 提交」完成本地提交，再发起增量修改，避免前序改动被当作旧脏文件跳过。')
+    : null;
+
+  const okBtn = h('button', {
+    class: 'btn primary',
+    disabled: !!info.hasUncommittedChanges,
+    onclick: guard(async () => {
+      const note = noteArea.value.trim();
+      if (!note) { toast('请先填写你的确认结论或修改要求', true); noteArea.focus(); return; }
+      okBtn.disabled = true; okBtn.textContent = '启动中…';
+      try {
+        let job = null;
+        if (isFlaggedRerun) {
+          const res = await call('run:decideFlagged', {
+            cwd, runId: run.id, key: item.key, action: 'rerun', note,
+            skipLocate: st.skipLocate, implModel: st.implModel, autoApprove: st.auto, post: postBox.get(),
+          });
+          job = res.rerun?.job || null;
+        } else {
+          const res = await call('run:followUp', {
+            cwd, runId: run.id, key: item?.key || '', note,
+            skipLocate: st.skipLocate, implModel: st.implModel, autoApprove: st.auto, post: postBox.get(),
+          });
+          job = res.job || null;
+        }
+        m.close();
+        await loadHistory();
+        if (job) {
+          onJob(job);
+          go('run');
+          selectJob(job.id);
+        }
+        toast(`${item?.key ? `${item.key} ` : ''}已发起增量修改${st.skipLocate ? '（跳过重复定位）' : ''}`);
+      } catch (e) {
+        okBtn.disabled = false; okBtn.textContent = '带意见开始修改';
+        throw e;
+      }
+    }),
+  }, '带意见开始修改');
+
+  const ctxBox = renderDecisionContextBox(info.decisionContext, info.item, { showQuestion: true });
+  const m = openModal({
+    title: isFlaggedRerun ? `带意见继续修改 · ${item.key}` : `带意见增量修改 · ${run.id}`,
+    wide: true,
+    body: [
+      dirtyWarn,
+      ctxBox,
+      h('p', { class: 'hint' }, '将承接前序记录的定位结论、相关代码文件与前置提交，按你的意见直接增量修改、审核并收尾（不回退已认可改动）。'),
+      h('label', { class: 'field' }, h('span', {}, '你的拍板结论 / 修改要求（必填）'), noteArea),
+      skipBox,
+      modelBox,
+      h('div', { class: 'section-t' }, '拍板方式'), radioBox,
+      h('div', { class: 'section-t' }, '完成后'), postBox.box,
+    ].filter(Boolean),
+    footer: [h('button', { class: 'btn', onclick: () => m.close() }, '取消'), okBtn],
+  });
+}
+/** 弹窗：对单次运行记录里的待确认 Jira 单做人工拍板选择 */
+async function openFlaggedDecisionModal(run, item, action) {
+  const cwd = S.cwd;
+  const noteArea = h('textarea', {
+    rows: 4,
+    placeholder: action === 'accept'
+      ? '可选：写下你的确认结论，将一并写入 Jira 备注（例如：经确认，合同视图与房间卡片在租面积保持现状不改）'
+      : action === 'rerun'
+        ? '必填：明确写出你的拍板选择，例如：\n1. 合同视图也要纳入楼层出租率封顶\n2. 房间卡片在租面积显示保持不封顶'
+        : '可选：备注处理方式（例如：已在 Jira 手动回写并流转）',
+  });
+  const qBox = item.why ? h('div', { style: 'padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--panel-2);font-size:13px;white-space:pre-wrap' },
+    h('b', {}, '待确认事项：'), item.why) : null;
+
+  if (action === 'accept') {
+    const commits = (run.postResult?.commit || []).filter((c) => c && !c.error && (c.commit || c.files?.length));
+    const pushedAll = commits.length > 0 && commits.every((c) => c.pushed);
+    const commitHint = commits.length
+      ? h('div', { class: 'hint' },
+        `已提交改动：${commits.map((c) => `${c.repo} ${c.branch || ''} ${c.commit ? c.commit.slice(0, 8) : ''}${c.pushed ? '（已推送）' : '（仅本地提交）'}`).join('；')}。`,
+        pushedAll ? '确认后将自动起草原因分析、影响的服务与备注回写到 Jira，并流转至推送后状态。' : '代码尚未全部推送，确认后将回写内容并停留在「已解决」状态。')
+      : h('div', { class: 'hint', style: 'color:var(--err)' }, '本次运行尚未检测到已提交的代码改动，请先关闭此弹窗并点击「建分支 / 提交」后再补写 Jira。');
+    const okBtn = h('button', {
+      class: 'btn primary',
+      disabled: !commits.length,
+      onclick: guard(async () => {
+        okBtn.disabled = true; okBtn.textContent = '正在起草并回写 Jira…';
+        try {
+          const res = await call('run:decideFlagged', { cwd, runId: run.id, key: item.key, action: 'accept', note: noteArea.value.trim() });
+          m.close();
+          toast(`${item.key} 已补写 Jira（当前状态：${res.jira?.status || '-'}）`);
+          await loadHistory();
+          await openRun(run.id);
+        } catch (e) {
+          okBtn.disabled = false; okBtn.textContent = '确认并回写 Jira';
+          throw e;
+        }
+      }),
+    }, '确认并回写 Jira');
+    const m = openModal({
+      title: `认可当前改动并补写 Jira · ${item.key}`,
+      wide: true,
+      body: [qBox, commitHint, h('label', { class: 'field' }, h('span', {}, '确认结论（可选，写入 Jira 备注）'), noteArea)],
+      footer: [h('button', { class: 'btn', onclick: () => m.close() }, '取消'), okBtn],
+    });
+    return;
+  }
+
+  if (action === 'rerun') {
+    return openFollowUpModal(run, { item, mode: 'flaggedRerun' });
+  }
+
+  const okBtn = h('button', {
+    class: 'btn primary',
+    onclick: guard(async () => {
+      okBtn.disabled = true; okBtn.textContent = '处理中…';
+      try {
+        await call('run:decideFlagged', { cwd, runId: run.id, key: item.key, action: 'dismiss', note: noteArea.value.trim() });
+        m.close();
+        toast(`${item.key} 已标记为人工处理完成`);
+        await loadHistory();
+        await openRun(run.id);
+      } catch (e) {
+        okBtn.disabled = false; okBtn.textContent = '确认标记已处理';
+        throw e;
+      }
+    }),
+  }, '确认标记已处理');
+  const m = openModal({
+    title: `标记已人工处理 · ${item.key}`,
+    body: [
+      qBox,
+      h('p', { class: 'hint' }, '仅关闭这条记录的待确认标记，不会写入 Jira，也不会修改代码。'),
+      h('label', { class: 'field' }, h('span', {}, '备注（可选）'), noteArea),
+    ],
+    footer: [h('button', { class: 'btn', onclick: () => m.close() }, '取消'), okBtn],
+  });
+}
+/** 按需检查某条历史运行记录的剩余未处理 Jira 单子，并可一键进入批次预览补跑 */
+async function openPendingJiraModal(run) {
+  const cwd = S.cwd;
+  toast('正在按证据优先级提取剩余单并复查 Jira 状态…');
+  const info = await call('runs:pendingJira', cwd, run.id);
+  const selected = new Set((info.remainingOpen || []).map((x) => x.key));
+  const body = [];
+  if (info.remainingOpen?.length) {
+    body.push(h('div', { class: 'section-t' }, `明确剩余待处理（${info.remainingOpen.length} 单）`));
+    body.push(h('div', { style: 'display:flex;flex-direction:column;gap:6px' }, info.remainingOpen.map((it) => {
+      const cb = h('input', { type: 'checkbox', checked: true, onchange: () => { if (cb.checked) selected.add(it.key); else selected.delete(it.key); runBtn.disabled = !selected.size; runBtn.textContent = `批量处理剩余 ${selected.size} 单`; } });
+      return h('label', { class: 'check', style: 'margin:0' }, cb, h('b', {}, it.key), ' ', it.summary || '', h('span', { class: 'chip' }, it.status || '待处理'), h('small', { style: 'color:var(--text-3)' }, `（${it.reason}）`));
+    })));
+  } else {
+    body.push(h('div', { class: 'empty', style: 'padding:12px' }, '没有明确剩余的开放 Jira 单子。'));
+  }
+  if (info.alreadyClosed?.length) {
+    body.push(h('div', { class: 'section-t' }, `已关闭跳过（${info.alreadyClosed.length}）`),
+      h('div', { style: 'font-size:12.5px;color:var(--text-3)' }, info.alreadyClosed.map((x) => `${x.key}(${x.status})`).join('、')));
+  }
+  if (info.pendingPost?.length) {
+    body.push(h('div', { class: 'section-t' }, `已提交但回写未完成/待核对（${info.pendingPost.length}）`),
+      h('div', { style: 'font-size:12.5px;color:var(--warn)' }, info.pendingPost.map((x) => `${x.key}: ${x.error}`).join('；')));
+  }
+  if (info.unfixed?.length) {
+    body.push(h('div', { class: 'section-t' }, `明确未修复（${info.unfixed.length}）`),
+      h('div', { style: 'font-size:12.5px;color:var(--text-3)' }, info.unfixed.map((x) => `${x.key}: ${x.why}`).join('；')));
+  }
+  if (info.lowConfidenceSuggestions?.length) {
+    body.push(h('div', { class: 'section-t' }, `低置信度正文提及（需人工勾选确认，不自动入队）`),
+      h('div', { style: 'display:flex;flex-wrap:wrap;gap:6px' }, info.lowConfidenceSuggestions.map((it) => {
+        const cb = h('input', { type: 'checkbox', onchange: () => { if (cb.checked) selected.add(it.key); else selected.delete(it.key); runBtn.disabled = !selected.size; runBtn.textContent = `批量处理剩余 ${selected.size} 单`; } });
+        return h('label', { class: 'check', style: 'margin:0' }, cb, it.key);
+      })));
+  }
+  const runBtn = h('button', { class: 'btn primary', disabled: !selected.size, onclick: guard(async () => {
+    const keys = [...selected];
+    const wfFile = run.workflowFile || run.workflow || 'quick';
+    const post = { push: true, jira: !!(run.post?.jira), autoBranch: false };
+    const plan = await call('batch:plan', { cwd, workflow: wfFile, task: run.task, allowKeysOverride: keys, inputs: { dirs: run.dirs || [] }, post });
+    m.close();
+    go('run');
+    openBatchPreviewModal(plan, { cwd, workflow: wfFile, inputs: { files: [], links: [], dirs: run.dirs || [] }, post, dryRun: false, autoApprove: false });
+  }) }, `批量处理剩余 ${selected.size} 单`);
+  const m = openModal({
+    title: `历史记录剩余 Jira 单核查 · ${run.id}`,
+    wide: true,
+    body,
+    footer: [h('button', { class: 'btn', onclick: () => m.close() }, '关闭'), runBtn],
+  });
+}
+
 /** 继续执行失败/停止的运行：选择失败步骤重跑还是采用已有输出，以及拍板方式 */
 async function openResume(run) {
   const cwd = S.cwd;

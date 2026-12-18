@@ -27,9 +27,14 @@ export const KNOWN_TOOLS = {
     stream: 'claude-json', // 解析事件流，实时显示工具调用/思考文本、提取会话 ID 和 Token
     promptVia: 'stdin',
     modelArgs: ['--model', '{{MODEL}}'],
+    // 辅助起草步骤（Jira 回写草稿、拆单筛选/语义分组）默认用的轻量模型；config.lightModel 优先，工作流设置了 expectModel 时不自动降级
+    lightModel: 'sonnet',
     resumeArgs: ['--resume', '{{SESSION}}'],
     // -p 模式没人能点"同意"，acceptEdits 会拒绝 git/node 等命令和工作目录外的操作，所以改代码时放开全部权限
     editArgs: ['--permission-mode', 'bypassPermissions'],
+    // 不用工具的辅助调用（Jira 回写起草、拆单筛选/语义分组）：关掉内置工具和全部 MCP，首请求上下文约 22k → 8k
+    // {{EMPTY_MCP}} 由 runner 替换为空 MCP 配置文件路径（不直接传 JSON，规避 .cmd 走 shell 时的引号转义）
+    noToolsArgs: ['--tools', '', '--strict-mcp-config', '--mcp-config', '{{EMPTY_MCP}}'],
     // --add-dir 是可变参数，会吞掉后面的非选项参数，所以交互模式下放在 {{PROMPT}} 之后
     dirArgs: ['--add-dir', '{{DIR}}'],
     sessionIdArgs: ['--session-id', '{{SESSION}}'],
