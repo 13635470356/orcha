@@ -186,12 +186,15 @@ orcha schedule rm|enable|disable <id>
 
 ### 三端入口
 
-- **运行页**：直接点“开始运行”，后端自动判断；判为批次时显示批次面板（可「恢复执行」「人工豁免门禁」「补发布」「取消」，需拍板单可逐单「释放」；刷新或重启后从磁盘清单重建）；判为不启动时给出原因。
+- **运行页**：直接点“开始运行”，后端自动判断；判为批次时显示批次面板（可「恢复执行」「人工豁免门禁」「补发布」「取消」，需拍板单可逐单「释放」；已完成/已停止的批次可「归档」收进折叠区，归档后才能「删除」；刷新或重启后从磁盘清单重建）；判为不启动时给出原因。
 - **命令行**：`orcha run quick --task "处理我在修复版本 V20261215（宿舍收费）下的 Jira bug" --push --jira`，需求命中拆单规则时自动进入批次并等待批次结束。批次管理：
   ```
   orcha batch list|status|resume|cancel|publish|waive [batchId] [--cwd 项目路径] [--reason "豁免依据"] [--scope "未验证范围"]
   orcha batch decide <batchId> <组id> accept|rerun|drop [--note "拍板意见"]
   orcha batch release <batchId> <单号>          释放审核标为需拍板的单子（人工已核对，之后的批次不再扣留它）
+  orcha batch archive <batchId> | --finished     归档已完成/已停止的批次（--finished 归档全部已结束的；batch list 默认不显示，加 --all 查看）
+  orcha batch unarchive <batchId>                恢复显示已归档的批次
+  orcha batch delete <batchId> --yes             永久删除已归档的批次
   ```
 - **定时任务**：与单次运行同一套判定，保存的任务文本不需要额外勾选。无人值守模式只在发现完整且无歧义时入队。
 - **记录页历史补跑**：在「记录」页详情按需点击「检查剩余 Jira 单」，按证据优先级（`pendingJiraKeys`/批次清单 → `[[JIRA]]` 未处理/留待下批 → 原始任务清单扣除已证实完成 → 自由正文低置信度建议，排除参考/历史根因单号）核查实时 Jira 状态，并可一键进入预览补跑剩余单。
@@ -199,6 +202,7 @@ orcha schedule rm|enable|disable <id>
 ### 关键行为与边界说明
 
 - **每组一律本地提交**：自动编辑批次每组完成后形成本地提交检查点，不需要额外勾选；是否推送由 `--push`（`manifest.post.push`）决定，推送发生在批次发布阶段。
+- **归档与删除**：归档只隐藏显示，记录、搁置补丁和需拍板单的扣留都不变；执行中、已暂停、失败或有待拍板组的批次不能归档（失败的批次先「取消」）；已归档的批次再恢复执行、豁免或补发布时会自动回到面板。由另一个 orcha 进程执行中的批次只能在那个窗口取消。删除不可恢复，只能对已归档的批次做，会删掉批次清单、搁置补丁及其快照引用、分组分析记录，不动运行记录、代码提交和 Token 统计；还有未处理的需拍板单，或残留独立分支工作目录时拒绝删除。
 - **执行与发布分离**：单组审核通过并本地提交只表示该组达到 `committed`；全部组完成后执行**批次级回归门禁**（回归命令取工作流 `batchTestCmd` ＞ 设置里的 `batchTestCmd`）。**没有测试命令时跳过回归**，批次面板显示「未做批次回归」并写入发布说明，然后照常发布；有命令但失败时批次记为失败（集成门禁 `failed`，不推送不回写），可在批次面板记录依据人工豁免后发布。独立分支模式先在临时集成 worktree 按拓扑依赖顺序合并全部提交再验证。门禁通过后才统一推送与回写 Jira（起草优先使用定向精简材料、`lightModel` 与禁工具路径，网络异常标为 `uncertain` 并在补发布时先回查 Jira 状态避免重复评论）。
 - **需拍板单只评论、跨批次扣留**：审核标为需拍板（`flagged`）的单，发布时不回写、不流转，只在 Jira 上加评论「待人工确认：原因」；没有 outcome 的单也不回写（避免默认按已修复发布）；批次面板 accept 后仍保持 `flagged`。这些单会被后续批次扣留，不再重新规划，直到出现下列任一情况：该单在 Jira 上状态发生变化（已被人工处理）；所在组在批次面板被 accept / drop；你在批次面板对该单点「释放」（或 `orcha batch release`）。已提交组里的需拍板单不在待拍板清单里，不能对组 accept / drop，而 Jira 上只加评论不改状态时也不会自动解除——这时用「释放」：已提交的代码不变，之后的批次会重新规划它，尚未送达的「待人工确认」评论也不再发送。
 - **待拍板组不阻塞后续（无人值守）**：某组需要人工拍板（AI 仲裁 `ESCALATE`、或无提交且无无需修复依据）或执行失败时，不再暂停整批：该组改动另存为补丁（`.orcha/batches/<batchId>/groups/<组>/parked/*.patch`，并用 `refs/orcha/parked/...` 保住快照）后还原工作区，组状态记为 `deferred`；依赖它的下游组记入同一份待拍板清单（`waitingDecision`），其余独立组照常执行。全部执行完后对已完成的组照常走回归门禁、推送和 Jira 回写，批次状态记为 `done-partial` 并给出 `decisionNote`（几组待拍板）。限额暂停、手动停止仍按原规则暂停整批；有人值守批次的失败组仍暂停整批。
@@ -262,7 +266,7 @@ WUYE-124 未修复：缺少接口耗时数据
 对于单次运行记录里的待拍板单，结束时会自动零费用提取结构化拍板上下文（`decisionContext` + 产出物 `decision-handoff.md`，含拍板详情、相关功能/影响范围、已定位代码文件与已有前置提交），可在记录页详情顶部的**「待人工确认」**面板（或命令行 `orcha run decide <runId> <单号> accept|rerun|dismiss [--note "确认意见"] [--relocate] [--impl-model sonnet|opus] [--cwd 路径]`）逐单拍板：
 
 - **认可并回写 Jira（`accept`）**：可选填确认结论，复用本次已提交/推送的改动与 diff 自动起草并幂等补写 Jira（已推送同步流转到推送后状态，未推送停在已解决状态）。
-- **带意见继续修改（`rerun`）**：默认复用前序定位结论与代码文件、跳过 `locate` 重复定位复现，直接按拍板意见增量修改并自动继承原分支；弹窗支持取消勾选强制重定位（CLI 加 `--relocate`）、可选实现模型（默认沿用工作流 `sonnet`，可选 `opus`，CLI 加 `--impl-model`）。若原记录仍有未提交改动，会先提醒点击「建分支 / 提交」或「继续执行」以免前序改动被跳过。普通已完成记录和非 Jira 待拍板记录详情页同样提供「带意见增量修改」入口。
+- **带意见继续修改（`rerun`）**：默认复用前序定位结论与代码文件、跳过 `locate` 重复定位复现，直接按拍板意见增量修改并自动继承原分支；前序定位没有给出选定方案（定位未定、拍板意见不可行）时一律重新定位；弹窗支持取消勾选强制重定位（CLI 加 `--relocate`）、可选实现模型（默认沿用工作流 `sonnet`，可选 `opus`，CLI 加 `--impl-model`）。若原记录仍有未提交改动，会先提醒点击「建分支 / 提交」或「继续执行」以免前序改动被跳过。普通已完成记录和非 Jira 待拍板记录详情页同样提供「带意见增量修改」入口。
 - **标记已处理（`dismiss`）**：仅关闭待确认标记，不写入 Jira、不改代码。
 
 全部待拍板单处理完毕后，该条记录自动解除「完成（待拍板）」恢复为正常完成态；旧版本留下的 `status: "done"` 但含未决 `flaggedJiraKeys` 的历史记录也会自动识别为待拍板并支持上述操作。
@@ -405,9 +409,9 @@ WUYE-124 未修复：缺少接口耗时数据
   3. **你拍板**：`gate-plan` 通过 `files` 直接展示磁盘最新文档（`PLAN.md`、`DESIGN.md`、`API.md`、`SPEC-AMENDMENTS.md`）和 Critic 结论。提意见时选退回到哪里：“改方案 / 设计稿 / 接口约定”会带着意见重跑共识循环；“需求理解有偏差”会先按意见修订 `SPEC.md`，再重跑共识循环。
   4. **自动执行**（拍板通过后不再打扰你）：Claude 以 `/oh-my-claudecode:ralph` 写后端，Gemini 写前端，在独立 worktree 里并行；然后 Claude 验收、GPT 审查和修复（`fix` 采用全新短会话 + `{{diff}}` + 调用链检查）、自动检查、交付汇报。执行中遇到的问题按默认处理，记录在 `docs/orcha/ISSUES.md`，汇报里单列。
 - **quick**（两段式缺陷修复）：
-  1. **`locate` 定位与复现**（claude **Opus**，`mode: "edit"` + `docsOnly`）：只定位、复现并把 T1–T3 落盘到 `<项目目录>/.omc/jira-fix-bug/<KEY>/`，不改业务代码。允许用 `jira-fix-bug` 技能的第 1–2 步查询单子，之后按提示词里的定位规则分析（检索纪律、每单盲搜/整文件读取配额、跨文件探索派 Explore 子代理）；复现可新建文件名含 `OrchaTmp` 的临时测试文件，结束前删除。该步声明 `skillGate: false`、`guardNoCodeChange: true`（结束后把 `.omc`/`.orcha` 以外的改动还原并在输出末尾追加【orcha 守卫】说明）、`budget: { maxRequests: 120, scope: "main", wrapUp: true }`（只计主会话 120 次请求，用尽后强制交卷）。输出即“定位结论”（`artifact`），无法定位的单在 `[[JIRA]]` 标「未修复：定位不足」。
-  2. **`impl` 实现**（claude **Sonnet**）：以 `{{steps.locate.output}}` 为输入，不重新查询 Jira 和分析根因，只改结论列出的位置，改后按复现路径验证；结论与代码不符时该单标「未修复：定位不成立」。
-  3. **审核 / 修复循环**（`max: 3`）：codex **分级门禁审核**（仅需求范围内 P0/P1 判 `VERDICT: FAIL`，P2 与无法验证风险不阻断；读取 `{{diff}}`、定位结论与实现方交付说明）→ 你确认 → 修复。`fix`（Sonnet）在第 2 轮修复，`fix-opus`（Opus）从第 3 轮起修复，均采用**全新短会话**，读取 `{{diff}}` 与 `T1~T4`，先列调用链/写入点再改代码。实现与修复步骤均声明 `reviewedBy: "review"`，避免步内重复派发对抗复审子代理。
+  1. **`locate` 定位与复现**（claude **Opus**，`mode: "edit"` + `docsOnly`）：只定位、复现并把 T1–T3 落盘到 `<项目目录>/.omc/jira-fix-bug/<KEY>/`，不改业务代码。允许用 `jira-fix-bug` 技能的第 1–2 步查询单子，之后按提示词里的定位规则分析（检索纪律、每单盲搜/整文件读取配额、跨文件探索派 Explore 子代理）；复现可新建文件名含 `OrchaTmp` 的临时测试文件，结束前删除。该步声明 `skillGate: false`、`guardNoCodeChange: true`（结束后把 `.omc`/`.orcha` 以外的改动还原并在输出末尾追加【orcha 守卫】说明）、`budget: { maxRequests: 120, scope: "main", wrapUp: true }`（只计主会话 120 次请求，用尽后强制交卷）。输出即“定位结论”（`artifact`），无法定位的单在 `[[JIRA]]` 标「未修复：定位不足」。结论必须含「选定方案」（写明做法，不只写 A/B 代号），后续步骤都按它执行；任一环境复现成功即停止复现。
+  2. **`impl` 实现**（claude **Sonnet**）：以 `{{steps.locate.output}}` 为输入，不重新查询 Jira 和分析根因，也不加载 `bug-fix` 技能（所需规则已写进提示词），按「选定方案」修改；只跑编译与相关测试并重走复现路径，不跑全量测试，无关的失败用例只记录，标为「自动化无法判定」的项列为待人工验收；单步累计超过 500 万 Token 时告警（不终止）；结论与代码不符时该单标「未修复：定位不成立」。
+  3. **审核 / 修复循环**（`max: 3`）：codex **分级门禁审核**（仅需求范围内 P0/P1 判 `VERDICT: FAIL`，P2 与无法验证风险不阻断；读取 `{{diff}}`、定位结论与实现方交付说明）→ 你确认 → 修复。`fix`（Sonnet）在第 2 轮修复，`fix-opus`（Opus）从第 3 轮起修复，均采用**全新短会话**（同样按「选定方案」执行），读取 `{{diff}}` 与 `T1~T4`，先列调用链/写入点再改代码。实现与修复步骤均声明 `reviewedBy: "review"`，避免步内重复派发对抗复审子代理。
   4. **审核只降级不升级**：审核把规格冲突、需求不明、需业务确认的问题列入【需拍板】（不判 FAIL）；实现方标「无法复现」的条目由审核再尝试复现，双方都复现不了也列【需拍板】并注明“双方均无法复现”，后续轮次不再审核；第 2 轮起上一轮【需拍板】条目不得再作 P0/P1。审核每轮输出累计的 `[[JIRA]]`（`<KEY> 需拍板：原因` / `<KEY> 未修复：双方均无法复现`），orcha 把它们合并进 `ctx.jiraHolds`（写入 `run.json`，跨轮只增不减）；收尾回写时只能把单子降级为“需拍板”（只评论）或“未修复”，不能升级为已修复。
 - **循环上限与 AI 独立仲裁**（无人值守 / `autoAfter` 静默阶段）：当 `loop` 跑满上限仍未通过时，orcha 自动调用**异工具独立仲裁者**（新会话，禁止与作者同工具）审查剩余阻断项：
   - `APPROVE_WITH_RISKS`：将接受的风险与缓解措施写入 `docs/orcha/DECISIONS.md`，本次运行记为 **完成（AI拍板）（`done-arbitrated`）**，并照常执行完整提交、推送和 Jira 回写（`quick` 与 `team` 一致）；
@@ -456,6 +460,7 @@ WUYE-124 未修复：缺少接口耗时数据
 | `model` | 步骤级显式模型名（优先级：`step.model` ＞ `wf.models[role/tool]` ＞ 工具配置 `model`），经工具的 `modelArgs` 展开传给 CLI |
 | `expectModel` | 期望的主会话模型名（字符串或数组，支持子串匹配）。仅检查主会话消息（忽略子代理换模型和 CLI 合成的 `<synthetic>` 接口报错消息）；有人值守漂移告警，无人值守立即终止并记 `stopReason: "provider-drift"` |
 | `budget` / `maxTokens` / `maxRequests` | 步骤预算护栏（默认关闭）：`{ "maxTokens": 500000, "maxRequests": 80, "warnRatio": 0.8, "scope": "main", "wrapUp": true }`。接近阈值（默认 80%）发出告警，超过硬阈值强制终止并记 `stopReason: "budget"`。另有只告警不终止的软阈值 `warnTokens` / `warnRequests`；内置 `quick` 的实现/修复步骤与 `team` 的修复步骤设了 `warnRequests`，提醒单步请求数异常膨胀。**预算按步累计**：同一步内的瞬态故障重试、续接共用一份额度，不会每次重试重新给满。`scope`：`"main"` 时请求数只计主会话（不含子代理消息），不写则计全部请求。`wrapUp`：`true` 时超过硬阈值不直接失败，而是续接同一会话要求“立即按输出格式给出已有结论，不得再调用工具”，交卷轮另给 5 次主会话请求（从 0 计数）；交卷只做一次，续接失败也不开新会话，按预算超限失败处理（`stopReason: "budget"`） |
+| `lean` | 精简启动（仅 claude 的后台步骤）：`true` 关闭全部插件和 MCP，只留 Bash、读写搜索、Skill、内置子代理，实测首请求上下文约 3.9 万 → 1.7 万；`{ "plugins": ["playwright"] }` 保留指定插件（约 1.8 万，此时用户级 MCP 也保留；插件没安装或没启用会告警，并按不带插件运行）；`false` 切回完整环境。写在工作流顶层时作为各步骤默认值，步骤上的写法优先。`~/.claude/skills` 下的技能不受影响。`quick` 默认开启，其中实现/修复步骤保留 Playwright；`team` 不开启 |
 | `skillGate` | 仅对 `agent` 步骤有意义：写 `false` 时关闭“技能确认门两段式重派”（无人值守下检测到 `bug-fix` 3.1 类确认门时自动按推荐授权重派）。`quick` 的 `locate` 步骤只需输出定位结论，设为 `false`，输出里出现确认门标志也不重派 |
 | `guardNoCodeChange` | `true` 时该步骤是“不得改代码”的守卫步：步骤开始前对每个基线仓库（含惰性子仓库）拍快照，结束或失败后与快照比对，`.orcha` / `.omc` 以外的改动一律还原到步骤开始时的状态（只改工作区、不写暂存区；新增文件删除；步骤前已脏的文件不受影响），告警、写入 `run.json` 的 `log`，并在步骤输出末尾追加【orcha 守卫】说明 |
 | `when` | 条件，不满足就跳过这一步 |
@@ -532,7 +537,7 @@ qwen、copilot、cursor 也在识别列表里，但它们的调用参数没有�
 }
 ```
 
-可以覆盖的字段有：`args`、`interactiveArgs`、`editArgs`、`dirArgs`、`modelArgs`（展开 `{{MODEL}}`，如 `["--model", "{{MODEL}}"]` 或 `["-m", "{{MODEL}}"]`）、`model`（工具默认模型名）、`sessionIdArgs`（前台交互步传给 Claude 用于用量回填）、`resumeArgs`、`resumeTemplate`、`env`（与内置 `env` 做深合并，保留 `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`，且**仅注入后台调用，不影响交互步**）、`promptVia`（`stdin` / `file` / `arg`）、`stream`（`claude-json` / `codex-json` / `agy-json` / `opencode-json` / `gemini-json` / `copilot-json`）、`skillDirs`、`noToolsArgs`（不用工具的辅助调用——Jira 回写起草、拆单筛选/语义分组——追加的参数；claude 内置为 `["--tools", "", "--strict-mcp-config", "--mcp-config", "{{EMPTY_MCP}}"]`，即关掉内置工具和全部 MCP，`{{EMPTY_MCP}}` 替换为 `~/.orcha/empty-mcp.json` 空 MCP 配置文件路径，首请求上下文约 8k）、`path`（手动指定可执行文件）。占位符 `{{EDIT}}` 在 edit 模式下会替换成 `editArgs`，`{{MODEL}}` 在配置了模型时替换成 `modelArgs`，`{{PROMPT}}` 会替换成提示词或“读文件”指令，`{{DIRS}}` 会对每个代码目录展开一次 `dirArgs`（其中 `{{DIR}}` 换成目录），`{{RESUME}}` 在续接会话时替换成 `resumeArgs`（其中 `{{SESSION}}` 换成会话 ID）。自己改 `args` 时记得保留 `{{MODEL}}`、`{{DIRS}}` 和 `{{RESUME}}`。
+可以覆盖的字段有：`args`、`interactiveArgs`、`editArgs`、`dirArgs`、`leanArgs` / `leanPluginArgs`（精简启动参数）、`modelArgs`（展开 `{{MODEL}}`，如 `["--model", "{{MODEL}}"]` 或 `["-m", "{{MODEL}}"]`）、`model`（工具默认模型名）、`sessionIdArgs`（前台交互步传给 Claude 用于用量回填）、`resumeArgs`、`resumeTemplate`、`env`（与内置 `env` 做深合并，保留 `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`，且**仅注入后台调用，不影响交互步**）、`promptVia`（`stdin` / `file` / `arg`）、`stream`（`claude-json` / `codex-json` / `agy-json` / `opencode-json` / `gemini-json` / `copilot-json`）、`skillDirs`、`noToolsArgs`（不用工具的辅助调用——Jira 回写起草、拆单筛选/语义分组——追加的参数；claude 内置为 `["--tools", "", "--strict-mcp-config", "--mcp-config", "{{EMPTY_MCP}}"]`，即关掉内置工具和全部 MCP，`{{EMPTY_MCP}}` 替换为 `~/.orcha/empty-mcp.json` 空 MCP 配置文件路径，首请求上下文约 8k）、`path`（手动指定可执行文件）。占位符 `{{EDIT}}` 在 edit 模式下会替换成 `editArgs`，`{{MODEL}}` 在配置了模型时替换成 `modelArgs`，`{{PROMPT}}` 会替换成提示词或“读文件”指令，`{{DIRS}}` 会对每个代码目录展开一次 `dirArgs`（其中 `{{DIR}}` 换成目录），`{{RESUME}}` 在续接会话时替换成 `resumeArgs`（其中 `{{SESSION}}` 换成会话 ID）。自己改 `args` 时记得保留 `{{MODEL}}`、`{{DIRS}}` 和 `{{RESUME}}`。
 
 ### 同一个 CLI 配成不同模型：custom
 
@@ -580,6 +585,6 @@ qwen、copilot、cursor 也在识别列表里，但它们的调用参数没有�
 - **费用统计**：只有 Claude 的事件流会返回费用；订阅制账号显示的是换算值，不是实际扣费。其他工具只统计次数和耗时。
 - **模型/渠道漂移检测与操作约定**：`expectModel` 会监测主会话实际返回的 `message.model`（忽略子代理换模型）；但如果外部代理（如 CC Switch）切换了同名上游渠道且返回的模型名完全相同，事件流里不会留下切换痕迹（这是代理层的固有限制）。因此约定：**orcha 运行期间不要切换全局渠道**。
 - **429 / 1308 周期限额自动等待**：当上游返回带重置时间的 429/1308 限额错误时，orcha 自动解析重置时刻（按本地 `+08:00`）、发出「限额等待至 HH:mm」状态、可随时手动停止，并在到点后用原会话 ID 续接恢复，不重跑已做过的工作。重置时间超过 `quotaMaxWaitMin`（`~/.orcha/config.json`，默认 60 分钟，常见于周/月限额）时不再干等：无人值守直接停止并记 `stopReason: "quota"`（批次中本组与整批暂停，后续组不启动），有人值守询问「停止 / 一直等待」；到点后从记录页「继续执行」或 `orcha batch resume` 续跑（续跑会续接被中断步骤的原会话，续接失败才以新会话重新执行）。
-- **Token 消耗**：实测大头是改代码步骤的请求次数（每次请求都会带上整段会话上下文），提示词本身很小。已内置的节省措施：接口临时故障续接原会话而不是整步重跑；续跑续接被中断步骤的会话；Jira 回写起草、拆单筛选/语义分组等辅助步骤在未配置 `lightModel` 时，Claude 默认用 `sonnet`（工作流设了 `expectModel` 时不降级，可在设置里改 `lightModel`）；需求命中自动拆单规则时按批次一单一组运行，避免单个会话上下文随单数膨胀。`quick` 把定位（Opus）与实现（Sonnet）分开，定位步用 `budget.scope: "main"` + `wrapUp` 限制主会话请求数；`orcha stats` 的「上下文峰值」「大输出(>8KB)」两列用来定位上下文膨胀。续接会话的重试调用只回填本次调用的用量（按 `timestamp` 过滤会话日志），不会重复累计整段会话。想进一步省，可在工作流 `models` 里给 `fix` 等步骤指定较小模型（会影响修复质量，需自行权衡）。
+- **Token 消耗**：实测大头是改代码步骤的请求次数（每次请求都会带上整段会话上下文），提示词本身很小。已内置的节省措施：接口临时故障续接原会话而不是整步重跑；续跑续接被中断步骤的会话；Jira 回写起草、拆单筛选/语义分组等辅助步骤在未配置 `lightModel` 时，Claude 默认用 `sonnet`（工作流设了 `expectModel` 时不降级，可在设置里改 `lightModel`）；需求命中自动拆单规则时按批次一单一组运行，避免单个会话上下文随单数膨胀。`quick` 把定位（Opus）与实现（Sonnet）分开，定位步用 `budget.scope: "main"` + `wrapUp` 限制主会话请求数，并默认精简启动（`lean`）；记录页和批次面板把 Token 拆成“缓存读 / 新输入 / 输出”，缓存读取单价远低于新输入，判断消耗以费用为准；`orcha stats` 的「上下文峰值」「大输出(>8KB)」两列用来定位上下文膨胀。续接会话的重试调用只回填本次调用的用量（按 `timestamp` 过滤会话日志），不会重复累计整段会话。想进一步省，可在工作流 `models` 里给 `fix` 等步骤指定较小模型（会影响修复质量，需自行权衡）。
 - **没有回写 Jira**：先看运行开始时的提示（配置不全、没识别到编号），再看本次是否有代码改动、运行是否为“完成”“完成（AI拍板）”或“完成（待拍板）”（后者被点名的单子只评论不回写）。Jira 返回 401 / 403 时会停止所有 Jira 操作，检查用户名和密码后再运行。
 - **已验证范围**：所有流程都在 Linux 上用模拟 CLI 测试过；尚未在真实 Windows 和真实 CLI 上跑过。第一次使用请先加 `--dry-run`，并用 `quick` 这类小工作流试跑。

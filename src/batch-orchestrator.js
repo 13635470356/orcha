@@ -400,6 +400,7 @@ export class BatchOrchestrator {
     manifest.paused = false;
     manifest.pauseReason = '';
     manifest.cancelled = false;
+    delete manifest.archived; // 已归档的批次恢复执行后重新显示在面板上
     manifest.pid = process.pid;
     manifest.status = 'running';
     for (const g of manifest.groups) {
@@ -431,6 +432,8 @@ export class BatchOrchestrator {
     const active = this.activeBatches.get(batchId);
     const manifest = active?.manifest || loadBatchManifest(cwd, batchId);
     if (!manifest) throw new Error(`找不到批次 ${batchId}`);
+    // 其它进程正在跑的批次收不到停止信号，只改清单会让它继续改代码并把清单写回来
+    if (!active && this._isBusy(manifest)) throw new Error(`批次 ${batchId} 正由${this.publishing.has(batchId) ? '本进程发布' : `另一个进程（pid=${manifest.pid}）执行或发布`}，请在原来的窗口取消，或等它结束`);
     manifest.cancelled = true;
     manifest.paused = false;
     manifest.pauseReason = '用户已取消批次（已提交的组成果已保留）';
@@ -465,6 +468,7 @@ export class BatchOrchestrator {
     manifest.integration.waivedAt = new Date().toISOString();
     manifest.paused = false;
     manifest.pauseReason = '';
+    delete manifest.archived; // 已归档的批次重新操作后回到面板，避免失败了看不到
     saveBatchManifest(manifest);
     this.emit('batch-update', this.statusView(manifest));
     if (autoPublish) return this.publishBatch(cwd, batchId);
@@ -488,6 +492,7 @@ export class BatchOrchestrator {
       const reasons = [...(lock.conflicts || []), ...(lock.staleLocks || [])].map((x) => x.reason).join('；');
       throw new Error(`发布前无法获取仓库锁：${reasons}`);
     }
+    delete manifest.archived; // 已归档的批次补发布后回到面板，避免发布失败了看不到
     this.publishing.add(batchId);
     try {
       await this._runPublishStage(manifest, cfg, wf, signal);
@@ -515,7 +520,77 @@ export class BatchOrchestrator {
     const flaggedIssues = manifest.groups.flatMap((g) => g.keys
       .filter((k) => g.issueOutcomes?.[k]?.status === 'flagged')
       .map((k) => ({ key: k, groupId: g.id, reason: g.issueOutcomes[k].reason || '', decided: g.issueOutcomes[k].decided || '' })));
-    return { ...manifest, usage, pendingDecisions: pendingDecisionGroups(manifest).map((g) => g.id), flaggedIssues };
+    return {
+      ...manifest, usage, pendingDecisions: pendingDecisionGroups(manifest).map((g) => g.id), flaggedIssues,
+      archiveBlock: this._archiveBlock(manifest), deleteBlock: this._deleteBlock(manifest), // 不能归档/删除的原因，空串表示可以
+    };
+  }
+
+  /** 批次是否正在执行或发布：本进程看运行与补发布登记，其它进程看清单状态且该进程仍在 */
+  _isBusy(manifest) {
+    const busy = ['running', 'integrating', 'publishing'].includes(manifest.status);
+    return this.activeBatches.has(manifest.batchId) || this.publishing.has(manifest.batchId)
+      || (busy && manifest.pid !== process.pid && pidAlive(manifest.pid));
+  }
+
+  /** 不能归档的原因：只有已完成/已停止的批次能归档，未了结的批次继续留在面板上 */
+  _archiveBlock(manifest) {
+    if (this._isBusy(manifest)) return '批次正在执行或发布中';
+    if (manifest.status === 'done-partial') return '还有待拍板的组，请先接受、重跑或放弃';
+    if (!['complete', 'stopped'].includes(manifest.status)) return '批次还没有结束，请先恢复执行或取消';
+    return '';
+  }
+
+  /** 不能删除的原因：先归档才能删；未拍板的需拍板单靠清单扣留，删掉会让之后的批次重复修复 */
+  _deleteBlock(manifest) {
+    if (!manifest.archived) return '请先归档再删除';
+    const blocked = this._archiveBlock(manifest);
+    if (blocked) return blocked;
+    const undecided = manifest.cancelled ? [] : manifest.groups.flatMap((g) => g.keys.filter((k) => g.issueOutcomes?.[k]?.status === 'flagged' && !g.issueOutcomes[k].decided));
+    if (undecided.length) return `需拍板单 ${undecided.join('、')} 还没有处理，请先释放`;
+    const wtRoot = path.join(batchDirOf(manifest.cwd, manifest.batchId), 'worktrees');
+    // 正常清理后会留下空的 <组>/ 目录，只有里面还有仓库工作目录才算残留
+    if (fs.existsSync(wtRoot) && fs.readdirSync(wtRoot, { withFileTypes: true }).some((d) => !d.isDirectory() || fs.readdirSync(path.join(wtRoot, d.name)).length)) return `还保留着独立分支工作目录，可能有未合回的改动，请先人工处理：${wtRoot}`;
+    return '';
+  }
+
+  _loadManifest(cwd, batchId) {
+    const manifest = loadBatchManifest(cwd, batchId);
+    if (!manifest || manifest.batchId !== batchId) throw new Error(`找不到批次清单 ${batchId}`);
+    return manifest;
+  }
+
+  /** 归档 / 取消归档：只改显示标记，清单、补丁与需拍板单的扣留都不变。返回 statusView */
+  setArchived(cwd, batchId, archived) {
+    const manifest = this._loadManifest(cwd, batchId);
+    const blocked = archived ? this._archiveBlock(manifest) : '';
+    if (blocked) throw new Error(`批次 ${batchId} 不能归档：${blocked}`);
+    if (archived) manifest.archived = new Date().toISOString();
+    else delete manifest.archived;
+    saveBatchManifest(manifest);
+    this.emit('batch-update', this.statusView(manifest));
+    return this.statusView(manifest);
+  }
+
+  /** 归档全部已结束（已完成/已停止）的批次，返回归档的批次 id */
+  archiveFinished(cwd) {
+    const ids = listBatchManifests(cwd).filter((m) => !m.archived && !this._archiveBlock(m)).map((m) => m.batchId);
+    for (const id of ids) this.setArchived(cwd, id, true);
+    return ids;
+  }
+
+  /** 永久删除已归档的批次：批次目录（清单、搁置补丁、分组分析记录）与搁置快照引用；不动运行记录、代码提交和 Token 统计 */
+  deleteBatch(cwd, batchId) {
+    const manifest = this._loadManifest(cwd, batchId);
+    const blocked = this._deleteBlock(manifest);
+    if (blocked) throw new Error(`批次 ${batchId} 不能删除：${blocked}`);
+    for (const repo of manifest.repos || []) {
+      if (!fs.existsSync(repo.dir)) continue;
+      const refs = G.git(repo.dir, ['for-each-ref', '--format=%(refname)', `refs/orcha/parked/${batchId}/`]).out.split('\n').filter(Boolean);
+      for (const ref of refs) G.git(repo.dir, ['update-ref', '-d', ref]);
+    }
+    fs.rmSync(batchDirOf(cwd, batchId), { recursive: true, force: true });
+    return { batchId, deleted: true };
   }
 
   /**
@@ -529,8 +604,7 @@ export class BatchOrchestrator {
     if (!manifest) throw new Error(`找不到批次清单 ${batchId}`);
     // 执行中/发布中的批次在内存里持有清单并多次落盘，这时释放会被覆盖：本进程看运行与补发布登记，
     // 其它进程（如命令行里正在跑的批次）看清单状态且该进程仍在
-    const busy = ['running', 'integrating', 'publishing'].includes(manifest.status);
-    if (this.activeBatches.has(batchId) || this.publishing.has(batchId) || (busy && manifest.pid !== process.pid && pidAlive(manifest.pid))) {
+    if (this._isBusy(manifest)) {
       throw new Error(`批次 ${batchId} 正在执行或发布中，请等它结束后再释放`);
     }
     const target = String(key || '').trim().toUpperCase();

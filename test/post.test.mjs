@@ -765,7 +765,7 @@ process.stdin.on('end', () => {
   // DF4：extractDecisionContext 提取拍板详情/功能/代码文件/提交 + decision-handoff.md + 定位未定判定
   const df4RunDir = path.join(dir, '.orcha', 'runs', 'df4-run');
   fs.mkdirSync(df4RunDir, { recursive: true });
-  fs.writeFileSync(path.join(df4RunDir, 'changes.backend.diff'), 'diff --git a/src/Extra.cs b/src/Extra.cs\n--- a/src/Extra.cs\n+++ b/src/Extra.cs\n@@ -1 +1 @@\n-a\n+b\n');
+  fs.writeFileSync(path.join(df4RunDir, 'changes.backend.diff'), 'diff --git a/src/Extra.cs b/src/Extra.cs\n--- a/src/Extra.cs\n+++ b/src/Extra.cs\n@@ -1 +1 @@\n-a\n+b\ndiff --git a/src/.omc/state/x.json b/src/.omc/state/x.json\n@@ -0,0 +1 @@\n+{}\n');
   const longQ = '楼层出租率超过100%原因说明：' + '详细分析'.repeat(600);
   const df4Run = {
     id: 'df4-run',
@@ -787,6 +787,7 @@ process.stdin.on('end', () => {
             '- 线索分支：租控图页面楼层统计',
             '- 影响范围：租控图楼层汇总卡片与顶部汇总指标',
             '- 目标位置：`backend/src/FloorStats.cs:120-165`、`backend/src/SummaryCalc.cs:40-80`',
+            '- 选定方案：封顶口径对齐 — 改 `backend/src/PlanOnly.cs:1-9`',
           ].join('\n'),
         },
         review: {
@@ -796,7 +797,14 @@ process.stdin.on('end', () => {
     },
   };
   const dc4 = extractDecisionContext(df4Run, df4RunDir);
+  check('DF4 交接不含插件状态文件，「选定方案」段不并入目标位置', !dc4.codeFiles.some((f) => /\.omc|PlanOnly/.test(f.file)), JSON.stringify(dc4.codeFiles));
   const docPath = writeDecisionHandoffDoc(df4RunDir, dc4, df4Run);
+  {
+    const legacy = { ...df4Run, decisionContext: { ...dc4, codeFiles: [...dc4.codeFiles, { file: 'repo/src/.omc/state/y.json', lines: '' }], omcFiles: ['.omc/jira-fix-bug/WUYE-73549/T1.md', '.omc/jira-fix-bug/WUYE-1/T1.md'] } };
+    const hp = buildHandoffPayload(legacy, df4RunDir, { key: 'WUYE-73549', note: 'x' });
+    check('DF4 旧记录承接时过滤状态文件与其它单子的分析文档',
+      !hp.codeFiles.some((f) => f.file.includes('.omc')) && JSON.stringify(hp.omcFiles) === '[".omc/jira-fix-bug/WUYE-73549/T1.md"]', JSON.stringify(hp.omcFiles));
+  }
   check('DF4 extractDecisionContext 提取功能、代码文件（含行号与 diff 兜底）、提交、截断超长拍板详情',
     dc4.canSkipLocate === true && dc4.locateUnresolved === false
     && dc4.features.some((f) => f.includes('租控图'))
@@ -809,6 +817,11 @@ process.stdin.on('end', () => {
   const dcUnres = extractDecisionContext({ ...df4Run, ctx: { steps: { locate: { output: 'WUYE-73549 定位未定：命中过多' } } } }, df4RunDir);
   check('DF4 定位未定时 canSkipLocate=false 且 locateUnresolved=true',
     dcUnres.canSkipLocate === false && dcUnres.locateUnresolved === true);
+  // 定位没有给出选定方案（含拍板意见不可行）时，界面、命令行承接都必须重新定位
+  const handoffOf = (output) => buildHandoffPayload({ ...df4Run, ctx: { steps: { locate: { output } } } }, df4RunDir, { key: 'WUYE-73549', note: '改用新口径', skipLocate: true });
+  check('DF4 没有选定方案时承接不跳过定位；「无需改接口」之类的正常方案不误判',
+    ['选定方案：无（定位未定）', '**选定方案**：无', '选定方案：无（拍板意见不可行：接口不存在）', 'WUYE-73549 需拍板：拍板意见不可行（接口不存在）'].every((o) => handoffOf(o).skipLocate === false)
+    && ['选定方案：无需改接口，只改 FloorStats.cs', '选定方案：最小修复 — 改 FloorStats.cs'].every((o) => handoffOf(o).skipLocate === true));
 
   // DF5：inheritRunPost 分支继承 + scopeKeys 多单裁剪（漏 [[JIRA]] 仍默认 fixed）+ 链式防套娃
   const inh1 = inheritRunPost({ targetBranch: 'test/V20261217', post: { push: true, jira: true } });

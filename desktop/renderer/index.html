@@ -111,7 +111,10 @@
         <div class="card" id="batch-panel" hidden style="margin-bottom:12px;padding:12px 14px">
           <div class="row between" style="margin-bottom:8px">
             <b>Jira 批量执行状态</b>
-            <button class="btn small" id="batch-refresh">刷新批次</button>
+            <div class="wf-actions">
+              <button class="btn small" id="batch-archive-all" title="把已完成、已停止的批次收进「已归档」，记录保留">归档全部已结束</button>
+              <button class="btn small" id="batch-refresh">刷新批次</button>
+            </div>
           </div>
           <div id="batch-list" style="display:flex;flex-direction:column;gap:8px"></div>
         </div>

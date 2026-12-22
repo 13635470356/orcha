@@ -21,13 +21,14 @@
 //   model（步骤级模型名，经 tool.modelArgs 传入）, expectModel（主会话漂移校验）, reviewedBy（显式声明外层独立审查步骤 id）,
 //   budget（{maxTokens,maxRequests,warnRatio,warnTokens,warnRequests,scope,wrapUp}）/ maxTokens / maxRequests（硬阈值终止记 stopReason='budget'；warnTokens/warnRequests 只告警；
 //     同一步多次调用累计计数；scope:'main' 请求数只计主会话；wrapUp:true 超限后续接同一会话强制交卷一次（5 次主会话请求，失败不开新会话））,
+//   lean（精简启动，仅 claude：true 关闭全部插件与 MCP 并只留常用内置工具；{plugins:["playwright"]} 保留指定插件；false 切回完整环境；工作流顶层 lean 为各步默认值）,
 //   skillGate:false（不做技能确认门两段式重派）, guardNoCodeChange（步骤结束/失败时把基线仓库里 .orcha/.omc 以外的改动还原到步骤开始快照）,
 //   timeoutMin, ask, maxAsks, use, args, dirs（额外代码目录）, artifact（产出物名称）, session（跨步会话组名）
 //   expect: { includes, minChars } 后台步骤的输出校验，不合格自动重跑一次（防止把进度说明当成交付物）
 //   session: 同名会话组内，工具和工作目录一致的后续步骤自动续接前序会话；未填时仅步内（追问/重做/不合格重试）复用，跨阶段默认隔离
 // 模板变量：{{task}}, {{feedback}}, {{iter}}, {{runDir}}, {{outFile}}, {{diff}}（相对运行前快照 diff 文件路径）, {{docDiff}}（相对上一轮 docs/orcha 快照的文本差异）, {{steps.<id>.output}}, {{steps.<id>.blockers}}（只取【必须修改】段 + 全文路径，找不到时为全文）
 // when/until 辅助函数：task, iter, redo, output(id), has(id, text), ran(id), changed(prefix), fileHas(path, text), fileExists(path)
-// 工作流字段：autoAfter（顶层步骤 id，通过后进入自动执行阶段）, models（角色/工具默认模型映射）, expectModel, budget, branch
+// 工作流字段：autoAfter（顶层步骤 id，通过后进入自动执行阶段）, models（角色/工具默认模型映射）, expectModel, budget, branch, lean
 // 运行状态：running | done | done-arbitrated（AI 拍板通过，照常执行完整收尾）| done-flagged（无人值守非批次审核仲裁升级未触红线，或审核产出 [[JIRA]] 需拍板单，照常收尾并标记待拍板）| done-unmet | awaiting-approval（升级人工拍板，可续跑）| failed | stopped
 // 收尾 post：{ push, jira, autoBranch?, branch? }（postrun.normalizePost，旧 commit → push）；完成类状态一律本地提交，push 时再拉取推送；done-unmet 只本地提交
 // 审核类步骤（被 reviewedBy 指向）输出的 [[JIRA]]「KEY 需拍板/未修复」累积到 ctx.jiraHolds，收尾时只降级不升级
@@ -675,6 +676,10 @@ function headlessRulesFor(env, def, info) {
     r += `\n- 【外层独立审查】本步骤的独立审查已由外层「${revName}」${revTool ? `（${revTool}）` : ''}承担；按 bug-fix 3.4 的降级条款，本步只做自查，不要再派内部 review/critic 对抗复审子代理。`;
   }
   if (def?.stream === 'claude-json') r += CLAUDE_TOOL_DISCIPLINE;
+  if (info.lean && Array.isArray(def?.leanArgs)) {
+    const kept = info.lean.plugins;
+    r += `\n- 【精简环境】本步骤没有加载 oh-my-claudecode、superpowers、LSP、Figma 等插件${kept.length ? `（保留：${kept.join('、')}，其工具先用 ToolSearch 查找再调用）` : ''}：不要查找或派发 oh-my-claudecode:* 子代理，全局说明里派发这类子代理的要求本步不适用；需要子代理时用内置的 Explore / general-purpose；类型检查和编译直接用 Bash 运行项目命令。`;
+  }
   return r;
 }
 const QUIET_RULES = `
@@ -736,6 +741,52 @@ function getEmptyMcpConfigFile() {
   return file;
 }
 
+/** 解析精简启动配置：步骤 lean 优先于工作流 lean，步骤写 false 切回完整环境。返回 null（完整环境）或 { plugins: 保留的插件名 } */
+export function resolveLean(step, wf) {
+  const v = step?.lean ?? wf?.lean ?? false;
+  if (!v) return null;
+  return { plugins: Array.isArray(v.plugins) ? v.plugins.map(String) : [] };
+}
+
+/** 用户级与项目级设置里的 enabledPlugins 合并结果（后者覆盖前者）：{ 'playwright@市场': true } */
+function readEnabledPlugins(def, cwd) {
+  const claudeHome = def.env?.CLAUDE_CONFIG_DIR || process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
+  const merged = {};
+  for (const f of [path.join(claudeHome, 'settings.json'), path.join(cwd, '.claude', 'settings.json'), path.join(cwd, '.claude', 'settings.local.json')]) {
+    let conf = null;
+    try { conf = JSON.parse(fs.readFileSync(f, 'utf8')); } catch { continue; /* 文件不存在或格式错误时没有可关闭的插件 */ }
+    Object.assign(merged, conf?.enabledPlugins || {});
+  }
+  return merged;
+}
+
+/** 保留名单（写「插件名」或「插件名@市场」）里没有安装或没有启用的插件去掉并告警，避免提示词声称有、实际没有 */
+function keepEnabledPlugins(def, lean, cwd, stepId, warn) {
+  if (!lean?.plugins.length || !Array.isArray(def?.leanArgs)) return lean;
+  const enabled = Object.entries(readEnabledPlugins(def, cwd)).filter(([, on]) => on).map(([id]) => id);
+  const missing = lean.plugins.filter((p) => !enabled.some((id) => id === p || id.split('@')[0] === p));
+  if (missing.length) warn(`步骤「${stepId}」要保留的插件 ${missing.join('、')} 没有安装或没有启用，本步按不带该插件运行`);
+  return { plugins: lean.plugins.filter((p) => !missing.includes(p)) };
+}
+
+/** 生成精简启动用的设置文件：把已配置的插件逐个关闭，保留名单里的插件不写入（沿用用户原设置），返回绝对路径 */
+function writeLeanSettings(def, lean, cwd, runDir) {
+  const enabledPlugins = {};
+  for (const id of Object.keys(readEnabledPlugins(def, cwd))) {
+    if (!lean.plugins.includes(id) && !lean.plugins.includes(id.split('@')[0])) enabledPlugins[id] = false;
+  }
+  const file = path.resolve(runDir, `lean-settings${lean.plugins.map((p) => `.${p.replace(/[^\w-]+/g, '_')}`).join('')}.json`);
+  fs.writeFileSync(file, JSON.stringify({ enabledPlugins }, null, 2));
+  return file;
+}
+
+/** 精简启动参数；工具没有定义 leanArgs（非 claude）或步骤未启用时返回空数组 */
+function leanArgsFor(def, info, cwd, runDir) {
+  if (!info.lean || info.disableTools || !Array.isArray(def.leanArgs)) return [];
+  const tpl = info.lean.plugins.length && Array.isArray(def.leanPluginArgs) ? def.leanPluginArgs : def.leanArgs;
+  return tpl.map((a) => (a === '{{EMPTY_MCP}}' ? getEmptyMcpConfigFile() : a === '{{LEAN_SETTINGS}}' ? writeLeanSettings(def, info.lean, cwd, runDir) : a));
+}
+
 async function callOnce(toolId, prompt, env, info) {
   const { cfg, cwd, runDir, dryRun, ui } = env;
   const def = toolDef(cfg, toolId);
@@ -762,7 +813,7 @@ async function callOnce(toolId, prompt, env, info) {
   const resumeSess = info.resumeSession?.id ? info.resumeSession : null;
   const model = resolveModel(info, env.wf, def, toolId, cfg);
   const disableToolsArgs = (info.disableTools && Array.isArray(def.noToolsArgs)) ? def.noToolsArgs.map((a) => (a === '{{EMPTY_MCP}}' ? getEmptyMcpConfigFile() : a)) : [];
-  const args = [...fillArgs(def.args, def, info.mode, def.promptVia === 'arg' ? prompt : instr, dirs, resumeSess?.id || null, null, model), ...disableToolsArgs, ...(info.extraArgs || [])];
+  const args = [...fillArgs(def.args, def, info.mode, def.promptVia === 'arg' ? prompt : instr, dirs, resumeSess?.id || null, null, model), ...disableToolsArgs, ...leanArgsFor(def, info, cwd, runDir), ...(info.extraArgs || [])];
   const stdin = def.promptVia === 'stdin' ? prompt : null;
 
   const callId = crypto.randomUUID();
@@ -779,6 +830,7 @@ async function callOnce(toolId, prompt, env, info) {
     attemptId: env.batch?.attemptId || `${runId}:${env.calls.length + 1}`,
     stage,
     ...(model ? { expectedModel: model } : {}),
+    ...(info.lean && def.leanArgs ? { lean: info.lean } : {}),
   };
   env.calls.push(call); saveRun(env);
   ui.event('tool-start', { tool: toolId, stepId: info.stepId, lane: call.lane, round: info.round, resumed: call.resumed, sessionId: resumeSess?.id || null, cmd: `${path.basename(exe)} ${short(args)}${stdin != null ? '  < 提示词(stdin)' : ''}`, promptFile });
@@ -1001,6 +1053,7 @@ async function callTool(toolId, basePrompt, env, info) {
   const resumable = canResume(def);
   const useAsk = !unattended(env) && (info.ask ?? env.wf.askUser ?? true);
   const dirs = info.dirs || env.dirs;
+  info = { ...info, lean: keepEnabledPlugins(def, info.lean, env.cwd, info.stepId, (text) => env.ui.event('info', { level: 'warn', text })) };
   const hRules = headlessRulesFor(env, def, info);
   const quietSuffix = env.quiet ? QUIET_RULES : env.autoApprove ? AUTO_QUIET_RULES : (useAsk ? ASK_PROTOCOL : '');
   const suffix = hRules + quietSuffix;
@@ -1823,7 +1876,7 @@ async function runOne(step, ctx, env, depth, inLane = false, siblings = null) {
   const warn = (t) => ui.event('info', { level: 'warn', text: t });
   const isRedo = ctx.redoTo === step.id;
   const overrideModel = env.modelOverrides?.[step.id] || null;
-  const info = { stepId: step.id, title: step.title || step.id, role: step.role, mode: step.mode || 'read', docsOnly: !!step.docsOnly, skillGate: step.skillGate, model: overrideModel || step.model || null, modelOverridden: !!overrideModel, expectModel: step.expectModel || null, reviewedBy: step.reviewedBy || null, budget: step.budget || null, maxTokens: step.maxTokens || null, maxRequests: step.maxRequests || null, timeoutMin: step.timeoutMin, ask: step.ask, maxAsks: step.maxAsks, extraArgs: step.args, expect: step.expect,
+  const info = { stepId: step.id, title: step.title || step.id, role: step.role, mode: step.mode || 'read', docsOnly: !!step.docsOnly, skillGate: step.skillGate, lean: resolveLean(step, env.wf), model: overrideModel || step.model || null, modelOverridden: !!overrideModel, expectModel: step.expectModel || null, reviewedBy: step.reviewedBy || null, budget: step.budget || null, maxTokens: step.maxTokens || null, maxRequests: step.maxRequests || null, timeoutMin: step.timeoutMin, ask: step.ask, maxAsks: step.maxAsks, extraArgs: step.args, expect: step.expect,
     sessionGroup: step.session || null, isRedo, redoFeedback: isRedo ? ctx.feedback : '',
     iter: ctx.iter, iterTag: iterTag(ctx), dirs: uniqDirs([...env.dirs, ...resolveDirs(step.dirs, env.rootCwd, ctx)]) };
 
@@ -2257,11 +2310,11 @@ export function renderHandoffBlock(handoff, handoffFileRel = '') {
       '2. 直接以上述代码文件、已有前置提交与前序定位结论为起点，严格按【人工拍板结论】做增量修改；',
       '3. 保留前序已认可的改动，仅针对拍板意见调整或补充，不要无故回退；',
       '4. 若人工拍板指向相邻参照逻辑（如参照其他统计/汇总实现），允许对该参照点及直接相关文件做**小范围定向查阅与修改**，不要因超出首轮定位行号而机械判定「定位不成立」；',
-      '5. 审核必须以【人工拍板结论】为最高业务口径，不得对已人工拍板的口径再提异议或重复列入【需拍板】。');
+      '5. 审核必须以【人工拍板结论】为最高业务口径，不得对已人工拍板的口径再提异议或重复列入【需拍板】；有代码证据证明拍板意见做不成的除外，照列【需拍板】并写明原因。');
   } else {
     lines.push('', '### 【增量执行准则（已重新定位）】',
       '1. 请以本轮新定位结论结合【人工拍板结论】执行增量修改；',
-      '2. 保留前序已认可的改动，审核以【人工拍板结论】为最高业务口径，不得对已拍板口径再提异议。');
+      '2. 保留前序已认可的改动，审核以【人工拍板结论】为最高业务口径，不得对已拍板口径再提异议；有代码证据证明拍板意见做不成的除外，照列【需拍板】并写明原因。');
   }
   return lines.join('\n');
 }

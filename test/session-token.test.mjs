@@ -694,6 +694,45 @@ const mkCfg = () => ({
   check('P0-2 普通步骤不带禁用工具/MCP 参数', !normalArgs.includes('--tools') && !normalArgs.includes('--strict-mcp-config') && !normalArgs.includes('--mcp-config'), JSON.stringify(normalArgs));
 }
 
+// ── 8b2. 精简启动（lean）：关闭插件与 MCP、限制工具；保留插件时按需加载；步骤写 false 切回完整环境 ──
+{
+  const proj = path.join(tmp, 'p-lean'); fs.mkdirSync(path.join(proj, '.claude'), { recursive: true });
+  const leanHome = path.join(tmp, 'lean-claude-home'); fs.mkdirSync(leanHome);
+  fs.writeFileSync(path.join(leanHome, 'settings.json'), JSON.stringify({ enabledPlugins: { 'omc@m1': true, 'playwright@m2': true } }));
+  fs.writeFileSync(path.join(proj, '.claude', 'settings.json'), JSON.stringify({ enabledPlugins: { 'proj-plugin@m3': true } }));
+  const cfgL = mkCfg();
+  Object.assign(cfgL.custom.cl, { leanArgs: KNOWN_TOOLS.claude.leanArgs, leanPluginArgs: KNOWN_TOOLS.claude.leanPluginArgs });
+  cfgL.custom.cl.env = { ...cfgL.custom.cl.env, CLAUDE_CONFIG_DIR: leanHome };
+  const wfL = { name: 'lean-t', lean: true, steps: [
+    { id: 's1', role: 'cl', ask: false, prompt: 'LEAN 默认' },
+    { id: 's2', role: 'cl', ask: false, lean: { plugins: ['playwright'] }, prompt: 'LEAN 保留插件' },
+    { id: 's3', role: 'cl', ask: false, lean: false, prompt: 'LEAN 关闭' },
+    { id: 's4', role: 'cx', ask: false, prompt: 'LEAN 其它工具' },
+    { id: 's5', role: 'cl', ask: false, lean: { plugins: ['not-installed'] }, prompt: 'LEAN 插件不存在' },
+    { id: 's6', role: 'cl', ask: false, lean: { plugins: ['playwright@m2'] }, prompt: 'LEAN 带市场名' },
+  ] };
+  const before = readLog().length;
+  const warns = [];
+  await runWorkflow(wfL, { task: 'lean', cfg: cfgL, cwd: proj, ui: { event(t, d) { if (d?.level === 'warn') warns.push(d.text); } }, autoApprove: true });
+  const [a1, a2, a3, a4, a5, a6] = readLog().slice(before).map((x) => x.args || []);
+  const settingsOf = (a) => JSON.parse(fs.readFileSync(a[a.indexOf('--settings') + 1], 'utf8')).enabledPlugins;
+  const toolsOf = (a) => a[a.indexOf('--tools') + 1].split(',');
+  check('LEAN 工作流默认：空 MCP + 限制工具 + 关闭用户级与项目级全部插件',
+    a1.includes('--strict-mcp-config') && !toolsOf(a1).includes('ToolSearch') && toolsOf(a1).includes('Skill') && !a1.some((x) => /\{\{/.test(x))
+    && JSON.stringify(settingsOf(a1)) === JSON.stringify({ 'omc@m1': false, 'playwright@m2': false, 'proj-plugin@m3': false }), JSON.stringify(a1));
+  check('LEAN 保留插件：不禁 MCP、带 ToolSearch，保留的插件不写入关闭名单',
+    !a2.includes('--strict-mcp-config') && toolsOf(a2).includes('ToolSearch') && JSON.stringify(settingsOf(a2)) === JSON.stringify({ 'omc@m1': false, 'proj-plugin@m3': false }), JSON.stringify(a2));
+  check('LEAN 步骤写 false 切回完整环境；没有 leanArgs 的工具不受影响',
+    [a3, a4].every((a) => !a.includes('--settings') && !a.includes('--tools')), JSON.stringify([a3, a4]));
+  const runDirL = path.join(proj, '.orcha', 'runs', fs.readdirSync(path.join(proj, '.orcha', 'runs'))[0], 'prompts');
+  const pr = (n) => fs.readFileSync(path.join(runDirL, n), 'utf8');
+  check('LEAN 要保留的插件没启用：告警并按不带插件运行；写成「插件名@市场」也能保留',
+    warns.filter((w) => /not-installed.*没有启用/.test(w)).length === 1 && a5.includes('--strict-mcp-config') && !pr('s5.cl.md').includes('保留：')
+    && !a6.includes('--strict-mcp-config') && !('playwright@m2' in settingsOf(a6)), JSON.stringify({ warns, a5, a6 }));
+  check('LEAN 提示词说明精简环境，完整环境与其它工具不加',
+    pr('s1.cl.md').includes('【精简环境】') && pr('s2.cl.md').includes('保留：playwright') && !pr('s3.cl.md').includes('【精简环境】') && !pr('s4.cx.md').includes('【精简环境】'));
+}
+
 // ── 8c. D3 辅助调用默认降级到注册表 lightModel（未配置 config.lightModel、工作流无 expectModel/models 时） ──
 {
   const claudeDef = toolDef({ custom: {}, overrides: {} }, 'claude');
@@ -1779,6 +1818,17 @@ const mkCfg = () => ({
       String(loc.when).includes('handoff.skipLocate')
       && implP.includes('{{handoff}}') && fixP.includes('{{handoff}}') && fixOpusP.includes('{{handoff}}') && revP.includes('{{handoff}}')
       && revP.includes('{{steps.fix.output}}') && revP.includes('{{steps.fix-opus.output}}') && revP.includes('已撤回/接受未采纳'));
+
+    check('R5 quick.json 按「选定方案」执行，不写死方案代号；精简启动仅实现/修复保留 Playwright',
+      loc.expect.includes.includes('选定方案') && [implP, fixP, fixOpusP, revP].every((p) => p.includes('选定方案') && !/方案 ?[AB]\b/.test(p))
+      && q.lean === true && loc.lean === undefined
+      && [q.steps.find((s) => s.id === 'impl'), ...ls.filter((s) => s.id.startsWith('fix'))].every((s) => JSON.stringify(s.lean) === '{"plugins":["playwright"]}'));
+
+    check('R5 quick.json 改代码步骤关闭确认门检测；人工意见优先；没有选定方案或方案不可行的单有出口',
+      [loc, q.steps.find((s) => s.id === 'impl'), ...ls.filter((s) => s.id.startsWith('fix'))].every((s) => s.skillGate === false)
+      && [loc.prompt.join('\n'), implP, fixP, fixOpusP, revP].every((p) => p.includes('人工拍板重跑说明') && p.includes('增量修改意见') && p.includes('人工确认结论'))
+      && [fixP, fixOpusP].every((p) => /人工意见做不成的.*转需拍板.*不一致时按人工意见执行/.test(p)) && /没有选定方案的单.*一律不判 FAIL/.test(revP) && /没有实施的单.*不判 FAIL/.test(revP) && revP.includes('判了 P0/P1 的单不得写「未修复」')
+      && [implP, fixP, fixOpusP].every((p) => p.includes('照抄定位结论里该单的状态行')) && implP.includes('需拍板：拍板意见不可行'));
 
     const t = JSON.parse(fs.readFileSync(new URL('../workflows/team.json', import.meta.url), 'utf8'));
     const criticP = t.steps.find((s) => s.id === 'consensus').steps.find((s) => s.id === 'critic').prompt.join('\n');

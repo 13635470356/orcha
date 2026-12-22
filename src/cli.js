@@ -30,6 +30,9 @@ orcha — 本机 AI 编程 CLI 编排器
   orcha batch list|status|resume|cancel|publish|waive [batchId] [--cwd 路径] [--reason "依据"] [--scope "未验证范围"]
   orcha batch decide <batchId> <组id> accept|rerun|drop [--note "拍板意见"]   处理无人值守批次搁置的待拍板组
   orcha batch release <batchId> <单号>   释放审核标为需拍板的单子（人工已核对，之后的批次不再扣留它）
+  orcha batch archive <batchId> | --finished   归档已完成/已停止的批次（不再显示在列表里，记录保留；--finished 归档全部已结束的）
+  orcha batch unarchive <batchId>        恢复显示已归档的批次（batch list --all 可查看已归档的）
+  orcha batch delete <batchId> --yes     永久删除已归档的批次清单、搁置补丁和分组分析记录（不动运行记录、代码提交和 Token 统计）
   orcha skills [工具id]             列出各工具已安装的 skill/命令/子代理/插件/规则/MCP
   orcha stats [--days 30]           各工具/角色的调用次数、成功率、耗时、费用、提问次数
   orcha schedule list                查看定时任务
@@ -40,7 +43,7 @@ orcha — 本机 AI 编程 CLI 编排器
   orcha ui [--port 7788]            网页模式：在浏览器里使用图形界面（无需安装桌面版）
 `;
 
-const BOOL_FLAGS = new Set(['relocate', 'dry-run', 'yes', 'push', 'jira', 'no-branch', 'no-open', 'wait', 'commit']);
+const BOOL_FLAGS = new Set(['relocate', 'dry-run', 'yes', 'push', 'jira', 'no-branch', 'no-open', 'wait', 'commit', 'finished', 'all']);
 function parseArgs(argv) {
   const pos = [], opts = {};
   for (let i = 0; i < argv.length; i++) {
@@ -257,11 +260,14 @@ export async function main(argv) {
       try {
         if (sub === 'list') {
           mgr.batches.rebuildWorkspace(bcwd);
-          const list = mgr.batches.listBatches(bcwd);
-          if (!list.length) console.log('当前目录还没有批次记录');
+          const allBatches = mgr.batches.listBatches(bcwd);
+          const list = opts.all ? allBatches : allBatches.filter((b) => !b.archived);
+          const hidden = allBatches.length - list.length;
+          if (!allBatches.length) console.log('当前目录还没有批次记录');
+          if (hidden) console.log(`已隐藏 ${hidden} 个归档批次（加 --all 查看）`);
           for (const b of list) {
             const flagged = (b.flaggedIssues || []).filter((f) => !f.decided).map((f) => f.key);
-            console.log(`${b.batchId}  状态=${b.status}  组=${b.groups.length}  集成=${b.integration?.status}  发布=${b.publish?.status}  Token=${fmtTokens(b.usage?.tokens?.total)}${b.pendingDecisions?.length ? `  待拍板=${b.pendingDecisions.join(',')}` : ''}${flagged.length ? `  需拍板单=${flagged.join(',')}` : ''}`);
+            console.log(`${b.batchId}  状态=${b.status}${b.archived ? '（已归档）' : ''}  组=${b.groups.length}  集成=${b.integration?.status}  发布=${b.publish?.status}  Token=${fmtTokens(b.usage?.tokens?.total)}${b.pendingDecisions?.length ? `  待拍板=${b.pendingDecisions.join(',')}` : ''}${flagged.length ? `  需拍板单=${flagged.join(',')}` : ''}`);
           }
         } else if (sub === 'status') {
           if (!batchId) throw new Error('请指定 batchId');
@@ -278,6 +284,20 @@ export async function main(argv) {
           if (!batchId) throw new Error('请指定 batchId');
           const r = mgr.batches.cancelBatch(bcwd, batchId);
           console.log(`批次 ${r.batchId} 已取消（状态：${r.status}）`);
+        } else if (sub === 'archive' || sub === 'unarchive') {
+          if (sub === 'archive' && opts.finished) {
+            const ids = mgr.batches.archiveFinished(bcwd);
+            console.log(ids.length ? `已归档 ${ids.length} 个批次：${ids.join('、')}` : '没有可归档的批次');
+          } else {
+            if (!batchId) throw new Error('请指定 batchId');
+            mgr.batches.setArchived(bcwd, batchId, sub === 'archive');
+            console.log(`批次 ${batchId} 已${sub === 'archive' ? '归档' : '取消归档'}`);
+          }
+        } else if (sub === 'delete') {
+          if (!batchId) throw new Error('请指定 batchId');
+          if (!opts.yes) throw new Error('删除后不能恢复，确认删除请加 --yes');
+          mgr.batches.deleteBatch(bcwd, batchId);
+          console.log(`批次 ${batchId} 已删除（运行记录、代码提交和 Token 统计保留）`);
         } else if (sub === 'publish') {
           if (!batchId) throw new Error('请指定 batchId');
           const r = await mgr.batches.publishBatch(bcwd, batchId);

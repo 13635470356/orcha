@@ -35,6 +35,11 @@ export const KNOWN_TOOLS = {
     // 不用工具的辅助调用（Jira 回写起草、拆单筛选/语义分组）：关掉内置工具和全部 MCP，首请求上下文约 22k → 8k
     // {{EMPTY_MCP}} 由 runner 替换为空 MCP 配置文件路径（不直接传 JSON，规避 .cmd 走 shell 时的引号转义）
     noToolsArgs: ['--tools', '', '--strict-mcp-config', '--mcp-config', '{{EMPTY_MCP}}'],
+    // 精简启动（步骤/工作流 lean）：关掉全部插件和 MCP、只留常用内置工具，首请求上下文约 39k → 17k；~/.claude/skills 与内置子代理仍可用
+    // {{LEAN_SETTINGS}} 由 runner 替换为按用户 enabledPlugins 生成的「关闭插件」设置文件
+    leanArgs: ['--tools', 'Bash,Read,Edit,Write,Grep,Glob,Skill,Agent', '--strict-mcp-config', '--mcp-config', '{{EMPTY_MCP}}', '--settings', '{{LEAN_SETTINGS}}'],
+    // 精简启动但保留部分插件（lean.plugins，如 playwright）：不能禁 MCP；保留 ToolSearch 让 MCP 工具按需加载，否则工具定义会全量进上下文
+    leanPluginArgs: ['--tools', 'Bash,Read,Edit,Write,Grep,Glob,Skill,Agent,ToolSearch', '--settings', '{{LEAN_SETTINGS}}'],
     // --add-dir 是可变参数，会吞掉后面的非选项参数，所以交互模式下放在 {{PROMPT}} 之后
     dirArgs: ['--add-dir', '{{DIR}}'],
     sessionIdArgs: ['--session-id', '{{SESSION}}'],

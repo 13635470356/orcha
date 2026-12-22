@@ -69,6 +69,7 @@ orcha run quick --task "..." --dir D:\code\web --dir D:\code\server   # 代码�
   - **持久化恢复与执行发布分离**：清单原子写入 `.orcha/batches/<batchId>/batch.json`（含 `.bak` 恢复副本）。每组完成后一律本地提交形成检查点；全部组完成后做批次回归门禁，**没有配置测试命令时跳过回归，并在批次面板与发布说明标注「未做批次回归」**；之后统一推送（看 `--push`）并幂等回写 Jira。管理命令：`orcha batch list|status|resume|cancel|publish|waive|decide|release`。
   - **需拍板单只评论、跨批次扣留**：审核标为需拍板的单，发布时不回写、不流转，只在 Jira 上评论「待人工确认：原因」；这些单会被扣留，之后的批次不再重新规划它，直到该单在 Jira 上状态发生变化、所在组被 accept/drop，或你在批次面板对该单点「释放」（`orcha batch release <batchId> <单号>`）。已提交组里的需拍板单不在待拍板清单里，只能用「释放」：人工核对后即使 Jira 状态没变也不再扣留，已提交的代码不变。
   - **无人值守待拍板不阻塞**：某组需要人工拍板或失败时，改动另存为补丁并还原工作区（组状态 `deferred`），依赖它的组一起进入待拍板清单，其余组照常执行并发布，批次记为 `done-partial`；之后在批次面板或 `orcha batch decide <batchId> <组id> accept|rerun|drop` 逐组接受 / 带意见有人值守重跑 / 放弃。
+  - **批次归档与删除**：已完成/已停止的批次可在面板逐个归档或「归档全部已结束」，归档后不再占用面板；先归档才能删除，删除不动运行记录、代码提交和 Token 统计。命令行为 `orcha batch archive|unarchive|delete`。
   - **历史记录剩余单补跑**：「记录」页支持按需点击「检查剩余 Jira 单」，按证据优先级识别未处理单子并排除正文参考单号，一键进入预览补跑。
 - 同一台电脑上只有一个 orcha 进程负责调度（锁文件 `~/.orcha/scheduler.lock`），不会重复执行。orcha 没开着而错过的执行：10 分钟内补跑，更久的跳过并记录为"错过"。
 - 命令行：`orcha schedule list`、`orcha schedule add --name 名称 --task "需求" --workflow quick --cwd 项目 --weekdays 09:00 [--wait] [--branch [名称] | --no-branch] [--push] [--jira]`、`orcha schedule rm|enable|disable <id>`。
@@ -147,9 +148,11 @@ orcha run quick --task "WUYE-123 列表分页错误" --push --jira
 
 | # | 步骤 | 工具 / 模型 | 说明 |
 |---|------|------|------|
-| 1 | `locate` 定位与复现 | claude Opus | 只定位、复现并把 T1–T3 落盘到 `.omc/jira-fix-bug/<KEY>/`，不改业务代码（`guardNoCodeChange` 守卫会把 `.omc` / `.orcha` 以外的改动还原）；预算只计主会话 120 次请求，用尽后强制交卷 |
-| 2 | `impl` 实现 | claude Sonnet | 只改定位结论列出的位置，改后按复现路径验证 |
+| 1 | `locate` 定位与复现 | claude Opus | 只定位、复现并把 T1–T3 落盘到 `.omc/jira-fix-bug/<KEY>/`，不改业务代码（`guardNoCodeChange` 守卫会把 `.omc` / `.orcha` 以外的改动还原）；预算只计主会话 120 次请求，用尽后强制交卷；结论必须写明「选定方案」 |
+| 2 | `impl` 实现 | claude Sonnet | 按定位结论的「选定方案」修改，只跑编译与相关测试并重走复现路径 |
 | 3 | 审核 / 修复循环（最多 3 轮） | codex 审核；`fix` Sonnet 于第 2 轮、`fix-opus` Opus 于第 3 轮起 | 审核【需拍板】不判 FAIL；实现方与审核方都无法复现的条目也列【需拍板】；累计的 `[[JIRA]]` 需拍板 / 未修复只会让回写**降级**，不会升级为已修复 |
+
+`quick` 的 claude 步骤默认**精简启动**（`"lean": true`）：不加载 OMC、superpowers、LSP、Figma 等插件以减少每次请求的上下文，实现/修复步骤保留 Playwright。某一步需要完整环境时，把该步骤的 `lean` 写成 `false`。
 
 ## 自定义分工
 

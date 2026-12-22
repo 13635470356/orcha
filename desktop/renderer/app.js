@@ -300,6 +300,8 @@ const fmtTok = (n) => {
   return n.toLocaleString();
 };
 const tokTitle = (t) => (t?.total ? `总计 ${t.total.toLocaleString()}（新输入 ${(t.in || 0).toLocaleString()} / 缓存 ${(t.cacheRead || 0).toLocaleString()} / 输出 ${(t.out || 0).toLocaleString()}）` : '');
+// 界面上直接拆开显示：缓存读取单价远低于新输入，只看总量会误判消耗
+const tokParts = (t) => (t?.total ? `缓存读 ${fmtTok(t.cacheRead)} / 新输入 ${fmtTok(t.in)} / 输出 ${fmtTok(t.out)}` : '');
 const copyText = (text, label = '已复制') => {
   navigator.clipboard?.writeText(text).then(() => toast(`${label}：${text}`), () => toast(text));
 };
@@ -591,11 +593,45 @@ async function loadBatches() {
   try {
     const list = await call('batch:list', cwd);
     BATCHES.clear();
-    for (const b of list.slice(0, 10)) BATCHES.set(b.batchId, b);
+    // 未归档的最多显示最近 10 个；已归档的单独收在折叠区，不占名额
+    for (const b of list.filter((x) => !x.archived).slice(0, 10)) BATCHES.set(b.batchId, b);
+    for (const b of list.filter((x) => x.archived)) BATCHES.set(b.batchId, b);
     renderBatches();
   } catch { /* ignore */ }
 }
 $('#batch-refresh')?.addEventListener('click', guard(loadBatches));
+$('#batch-archive-all')?.addEventListener('click', guard(async () => {
+  const ids = await call('batch:archiveFinished', { cwd: formCwd() || S.cwd });
+  await loadBatches();
+  toast(ids.length ? `已归档 ${ids.length} 个已结束的批次` : '没有可归档的批次');
+}));
+
+async function archiveBatch(b, archived) {
+  const r = await call('batch:archive', { cwd: b.cwd, batchId: b.batchId, archived });
+  BATCHES.set(r.batchId, r); renderBatches(); toast(archived ? '已归档，可在「已归档」里查看或恢复' : '已恢复显示');
+}
+async function deleteBatch(b) {
+  const ok = await dialog({
+    title: '永久删除批次',
+    text: `将删除 ${b.batchId} 的批次清单、搁置补丁和分组分析记录，删除后不能恢复。运行记录、代码提交和 Token 统计不受影响。`,
+    buttons: [{ label: '取消', value: false }, { label: '永久删除', value: true, cls: 'danger' }],
+  });
+  if (!ok) return;
+  await call('batch:delete', { cwd: b.cwd, batchId: b.batchId });
+  BATCHES.delete(b.batchId); renderBatches(); toast('已删除批次');
+}
+async function cancelBatch(b) {
+  const held = [...new Set([...(b.pendingDecisions || []), ...(b.flaggedIssues || []).filter((f) => !f.decided).map((f) => f.key)])];
+  const ok = await dialog({
+    title: '取消批次',
+    text: `取消后不再执行剩余的组，已提交的成果保留。${held.length ? `待拍板的 ${held.join('、')} 不再扣留，之后的批次可能重新处理。` : ''}`,
+    buttons: [{ label: '返回', value: false }, { label: '取消批次', value: true, cls: 'danger' }],
+  });
+  if (!ok) return;
+  const r = await call('batch:cancel', { cwd: b.cwd, batchId: b.batchId });
+  BATCHES.set(r.batchId, r); renderBatches(); toast('已取消批次（已提交成果已保留）');
+}
+let showArchived = false;   // 已归档折叠区是否展开（重新渲染时保持）
 
 // 待拍板清单：无人值守批次搁置/被阻断的组，由人逐个接受、带意见重跑或放弃
 const decideActionLabel = { accept: '接受', rerun: '带意见重跑', drop: '放弃' };
@@ -674,22 +710,24 @@ function renderFlaggedList(b) {
 function renderBatches() {
   const panel = $('#batch-panel'), box = $('#batch-list');
   if (!panel || !box) return;
-  const list = [...BATCHES.values()];
-  panel.hidden = !list.length;
+  const all = [...BATCHES.values()];
+  const archivedList = all.filter((b) => b.archived);
+  panel.hidden = !all.length;
+  $('#batch-archive-all').disabled = !all.some((b) => !b.archived && !b.archiveBlock);
   box.innerHTML = '';
-  for (const b of list) {
+  const card = (b) => {
     const groupsRow = h('div', { style: 'display:flex;flex-wrap:wrap;gap:6px;margin-top:6px' },
       (b.groups || []).map((g) => h('span', { class: `chip ${g.status === 'committed' || g.status === 'verified' ? 'ok' : ['failed', 'blocked'].includes(g.status) ? 'err' : g.status === 'deferred' ? 'edit' : g.status === 'running' ? 'acc' : ''}`, title: g.error || g.reason || '' },
         `${g.id}[${g.keys.join(',')}] · ${groupStatusLabel[g.status] || g.status}`)));
     const costStr = b.usage?.cost != null
       ? `$${b.usage.cost.toFixed(4)}${b.usage.costUnknownCount ? ` (+${b.usage.costUnknownCount}未记录)` : ''}`
       : (b.usage?.calls ? '费用未记录' : '-');
-    const tokStr = b.usage?.tokens?.total ? `${fmtTok(b.usage.tokens.total)} tok · ${costStr}` : '';
+    const tokStr = b.usage?.tokens?.total ? `${fmtTok(b.usage.tokens.total)} tok（${tokParts(b.usage.tokens)}）· ${costStr}` : '';
     const canResume = ['paused', 'failed', 'awaiting-approval'].includes(b.status) && b.integration?.status !== 'awaiting-approval';
     const canWaive = ['awaiting-approval', 'failed'].includes(b.integration?.status);
     const canPublish = ['passed', 'waived'].includes(b.integration?.status) && b.publish?.status !== 'complete';
-    const canCancel = ['running', 'paused', 'awaiting-approval', 'integrating'].includes(b.status);
-    box.append(h('div', { style: 'padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--panel-2)' },
+    const canCancel = ['running', 'paused', 'awaiting-approval', 'integrating', 'failed'].includes(b.status);
+    return h('div', { style: 'padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--panel-2)' },
       h('div', { class: 'row between', style: 'gap:8px;flex-wrap:wrap' },
         h('div', { style: 'display:flex;flex-wrap:wrap;gap:6px;align-items:center' },
           h('b', { class: 'mono' }, b.batchId),
@@ -707,13 +745,27 @@ function renderBatches() {
             BATCHES.set(r.batchId, r); renderBatches(); toast('已记录豁免并触发发布');
           }) }, '人工豁免门禁') : null,
           canPublish ? h('button', { class: 'btn small primary', onclick: guard(async () => { const r = await call('batch:publish', { cwd: b.cwd, batchId: b.batchId }); BATCHES.set(r.batchId, r); renderBatches(); toast(`发布状态：${pubStatusLabel[r.publish?.status] || r.publish?.status}`); }) }, '补发布') : null,
-          canCancel ? h('button', { class: 'btn small danger', onclick: guard(async () => { const r = await call('batch:cancel', { cwd: b.cwd, batchId: b.batchId }); BATCHES.set(r.batchId, r); renderBatches(); toast('已取消批次（已提交成果已保留）'); }) }, '取消') : null)),
+          canCancel ? h('button', { class: 'btn small danger', onclick: guard(() => cancelBatch(b)) }, '取消') : null,
+          !b.archived && !b.archiveBlock ? h('button', { class: 'btn small', onclick: guard(() => archiveBatch(b, true)) }, '归档') : null,
+          b.archived ? h('button', { class: 'btn small', onclick: guard(() => archiveBatch(b, false)) }, '恢复显示') : null,
+          b.archived ? h('button', { class: 'btn small danger', disabled: !!b.deleteBlock, title: b.deleteBlock || '', onclick: guard(() => deleteBatch(b)) }, '删除') : null)),
+      b.archived && b.deleteBlock ? h('div', { style: 'font-size:12px;color:var(--text-3);margin-top:4px' }, `暂不能删除：${b.deleteBlock}`) : null,
       b.pauseReason ? h('div', { style: 'font-size:12px;color:var(--warn);margin-top:4px' }, `⚠ ${b.pauseReason}`) : null,
       b.status === 'done-partial' && b.decisionNote ? h('div', { style: 'font-size:12px;color:var(--warn);margin-top:4px' }, `⚠ ${b.decisionNote}`) : null,
       b.integration?.skipped ? h('div', { style: 'font-size:12px;color:var(--warn);margin-top:4px' }, `⚠ ${b.integration.note || '未做批次回归（未配置测试命令）'}`) : null,
       groupsRow,
       b.pendingDecisions?.length ? renderDecisionList(b) : null,
-      renderFlaggedList(b)));
+      renderFlaggedList(b));
+  };
+  const visible = all.filter((b) => !b.archived);
+  if (!visible.length) box.append(h('div', { style: 'font-size:12.5px;color:var(--text-3)' }, '没有进行中或未归档的批次'));
+  box.append(...visible.map(card));
+  if (archivedList.length) {
+    const fold = h('details', { open: showArchived },
+      h('summary', { style: 'cursor:pointer;font-size:12.5px;color:var(--text-2)' }, `已归档（${archivedList.length}）`),
+      h('div', { style: 'display:flex;flex-direction:column;gap:8px;margin-top:8px' }, archivedList.map(card)));
+    fold.addEventListener('toggle', () => { showArchived = fold.open; });
+    box.append(fold);
   }
 }
 
@@ -1320,7 +1372,7 @@ async function openRun(id) {
     byCli.set(c.tool, (byCli.get(c.tool) || 0) + c.tokens.total);
   }
   const cliPart = [...byCli.entries()].map(([t, n]) => `${t} ${fmtTok(n)}${runCost && !costedCli.has(t) ? '（费用未记录）' : ''}`).join(' · ');
-  const tokSummary = runTok.total ? `${fmtTok(runTok.total)} tok${runCost ? ` · $${runCost.toFixed(2)}` : ''}（${cliPart}）` : null;
+  const tokSummary = runTok.total ? `${fmtTok(runTok.total)} tok${runCost ? ` · $${runCost.toFixed(2)}` : ''}（${tokParts(runTok)}；${cliPart}）` : null;
   const sb = runStatusBadge(run);
   const flaggedItems = (run.flaggedJiraKeys || []).length ? run.flaggedJiraKeys : (run.postResult?.flagged || []);
   // 待拍板信息：无 Jira 单级待确认项时，回退显示工作流层的 flagged 步骤
@@ -1443,9 +1495,9 @@ async function openFollowUpModal(run, { item = null, mode = 'followUp' } = {}) {
   const info = await call('runs:handoffInfo', cwd, run.id, item?.key || '');
   const isFlaggedRerun = mode === 'flaggedRerun' && item?.key;
   const noteArea = h('textarea', {
-    rows: 4,
+    rows: 5,
     placeholder: isFlaggedRerun
-      ? '必填：明确写出你的拍板选择，例如：\n1. 参考顶部汇总出租率统计，不要楼层下房间在租面积封顶\n2. 其他统计逻辑保持不变'
+      ? '必填：明确写出你的拍板选择，写全四项可减少返工，例如：\n方案：采用定位结论的方案 B（后端中转）\n权限/口径：登录可访问，数据权限与列表一致\n范围：只改 4 个下载入口和 1 个新接口\n验证：编译 + 相关单测，不做浏览器探针'
       : '必填：写出你的增量修改要求（将基于前序定位与代码文件直接修改，无需重新定位复现）',
   });
 

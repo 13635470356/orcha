@@ -712,6 +712,18 @@ const testWf = {
   fs.writeFileSync(mFile, '{broken-json');
   const fromBak = BS.loadBatchManifest(dir, stFail.batchId);
   check('6d batch.json 损坏时自动从 .bak 恢复', !!fromBak && fromBak.batchId === stFail.batchId);
+
+  // 失败的批次不能归档，取消后可以归档；已归档的批次恢复执行后重新显示
+  BS.saveBatchManifest({ ...fromBak, status: 'failed' });
+  let errFailed = '';
+  try { mgr.batches.setArchived(dir, stFail.batchId, true); } catch (e) { errFailed = e.message; }
+  mgr.batches.cancelBatch(dir, stFail.batchId);
+  const arch = mgr.batches.setArchived(dir, stFail.batchId, true);
+  const resumed = await mgr.batches.resumeBatch(dir, stFail.batchId, { recoverStale: true });
+  const resumedArchived = resumed.archived;
+  await resumed._promise;
+  check('6e 失败批次取消后可归档；已归档批次恢复执行后清除归档标记',
+    /不能归档/.test(errFailed) && !!arch.archived && !resumedArchived && !BS.loadBatchManifest(dir, stFail.batchId).archived, JSON.stringify({ errFailed, arch: arch.archived, resumedArchived }));
 }
 
 // ════════════════════════════════════════════════════════════════
@@ -1364,6 +1376,63 @@ const testWf = {
     !reqsOf('WUYE-601').some((r) => r.includes('/comment')) && mockState.issues['WUYE-601'].comments.length === comments601b
     && stPub2.publish.flagged['WUYE-601'].status === 'released' && stPub2.publish.status === 'complete' && stPub2.status === 'complete',
     JSON.stringify({ reqs: reqsOf('WUYE-601'), flagged: stPub2.publish.flagged, pub: stPub2.publish.status, status: stPub2.status, reason: stPub2.pauseReason }));
+
+  // 归档与删除：先归档才能删；未了结的批次不能归档；未拍板的需拍板单归档后仍扣留、且不能删除
+  const B = mgr.batches, id = st.batchId;
+  const setM = (fn) => { const m = BS.loadBatchManifest(dir, id); fn(m); BS.saveBatchManifest(m); };
+  const errDelFirst = await attempt(() => B.deleteBatch(dir, id));
+  const errStates = [];
+  for (const status of ['done-partial', 'paused', 'failed', 'awaiting-approval']) { setM((m) => { m.status = status; }); errStates.push(await attempt(() => B.setArchived(dir, id, true))); }
+  setM((m) => { m.status = 'complete'; });
+  B.publishing.add(id); errStates.push(await attempt(() => B.setArchived(dir, id, true))); B.publishing.delete(id);
+  check('AR 未归档不能删除；未结束/待拍板/发布中的批次不能归档', /先归档/.test(errDelFirst) && errStates.every((e) => /不能归档/.test(e)), JSON.stringify([errDelFirst, errStates]));
+
+  setM((m) => { delete m.groups.find((g) => g.keys.includes('WUYE-601')).issueOutcomes['WUYE-601'].decided; });
+  const archivedIds = B.archiveFinished(dir);
+  const planAr = await B.planBatch({ cwd: dir, workflow: wfFile, task: '修复 WUYE-601 WUYE-603', post, groupMode: 'single' });
+  const errDelHeld = await attempt(() => B.deleteBatch(dir, id));
+  check('AR 一键归档已结束批次；归档后未拍板单仍扣留且不能删除，恢复显示后标记清除',
+    archivedIds.includes(id) && !!B.getBatchStatus(dir, id).archived && (planAr.heldForDecision || []).includes('WUYE-601') && /WUYE-601/.test(errDelHeld)
+    && !B.setArchived(dir, id, false).archived, JSON.stringify({ archivedIds, held: planAr.heldForDecision, errDelHeld }));
+
+  B.releaseFlagged(dir, id, 'WUYE-601');
+  // 其它进程正在跑的批次：不能取消（收不到停止信号），清单不变；进程退出后可以取消
+  const alive = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
+  const saved = BS.loadBatchManifest(dir, id);
+  setM((m) => { m.status = 'running'; m.pid = alive.pid; });
+  const errCancel = await attempt(() => B.cancelBatch(dir, id));
+  const keptRunning = BS.loadBatchManifest(dir, id).status === 'running';
+  alive.kill();
+  await new Promise((resolve) => alive.once('exit', resolve));
+  const cancelled = B.cancelBatch(dir, id);
+  check('AR 其它进程正在执行的批次不能取消，进程退出后可以取消', errCancel.includes(String(alive.pid)) && keptRunning && cancelled.status === 'stopped', errCancel);
+  setM((m) => { Object.assign(m, saved); m.cancelled = false; });
+
+  // 已归档的批次再豁免 / 补发布：回到面板
+  B.setArchived(dir, id, true);
+  const stPubAr = await B.publishBatch(dir, id);
+  B.setArchived(dir, id, true);
+  const integ = structuredClone(BS.loadBatchManifest(dir, id).integration);
+  const stWaive = await B.waiveIntegration(dir, id, { reason: '测试' });
+  setM((m) => { m.integration = integ; });
+  check('AR 已归档批次补发布或豁免后清除归档标记', !stPubAr.archived && !stWaive.archived && !BS.loadBatchManifest(dir, id).archived);
+
+  B.setArchived(dir, id, true);
+  const wtLeft = path.join(BS.batchDirOf(dir, id), 'worktrees', 'g1', 'repo'); fs.mkdirSync(wtLeft, { recursive: true });
+  const errWt = await attempt(() => B.deleteBatch(dir, id));
+  fs.rmSync(wtLeft, { recursive: true });
+  const emptyWtBlock = B.getBatchStatus(dir, id).deleteBlock;
+  const parkedRefs = () => execFileSync('git', ['for-each-ref', `refs/orcha/parked/${id}/`], { cwd: dir, encoding: 'utf8' }).trim();
+  const refsBefore = parkedRefs();
+  const headBefore = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' });
+  const runsBefore = fs.readdirSync(path.join(dir, '.orcha', 'runs')).length;
+  B.deleteBatch(dir, id);
+  check('AR 残留独立工作目录时拒绝删除（空目录不算残留）；删除清掉批次目录与搁置引用，保留提交和运行记录',
+    /独立分支工作目录/.test(errWt) && emptyWtBlock === '' && !!refsBefore && !parkedRefs() && !fs.existsSync(BS.batchDirOf(dir, id))
+    && execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }) === headBefore && fs.readdirSync(path.join(dir, '.orcha', 'runs')).length === runsBefore,
+    JSON.stringify({ errWt, refsBefore }));
+  const errPath = [await attempt(() => B.deleteBatch(dir, '')), await attempt(() => B.deleteBatch(dir, '../runs'))];
+  check('AR 空编号或路径穿越编号不会删到其它目录', errPath.every((e) => /找不到批次清单/.test(e)) && fs.existsSync(path.join(dir, '.orcha', 'runs')), JSON.stringify(errPath));
 }
 
 srv.close();

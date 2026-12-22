@@ -418,6 +418,10 @@ export function createApi({ send, platform = {}, scheduler = true, owner = 'desk
     // 释放批次里被审核标为需拍板的单子（不在待拍板清单里的组）：之后的批次不再扣留它
     'batch:release': ({ cwd, batchId, key }) => jobs.batches.releaseFlagged(cwd, batchId, key),
     'batch:cancel': ({ cwd, batchId }) => jobs.batches.cancelBatch(cwd, batchId),
+    // 归档只隐藏显示；先归档才能删除
+    'batch:archive': ({ cwd, batchId, archived = true }) => jobs.batches.setArchived(cwd, batchId, archived),
+    'batch:archiveFinished': ({ cwd }) => jobs.batches.archiveFinished(cwd),
+    'batch:delete': ({ cwd, batchId }) => jobs.batches.deleteBatch(cwd, batchId),
     'batch:status': ({ cwd, batchId }) => jobs.batches.getBatchStatus(cwd, batchId),
     'batch:list': (cwd) => {
       if (!cwd) return [];

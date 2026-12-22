@@ -785,6 +785,11 @@ export function inheritRunPost(run, overridePost = null) {
   return base;
 }
 
+/** 定位结论里有没有选定方案的单（定位未定、拍板意见不可行）：承接时必须重新定位，不能沿用 */
+function isLocateUnresolved(locateText) {
+  return /定位未定|未修复：定位不足|选定方案[*_\s]*[：:][*_\s]*无[*_ ]*(?:[（(。；;]|$)|拍板意见不可行/m.test(String(locateText || ''));
+}
+
 /** 去掉历史增量修改附加段，提取首版原始需求（防止链式承接 Run 1 → Run 2 → Run 3 需求文本无限套娃） */
 export function extractBaseTask(task) {
   const raw = String(task || '').trim();
@@ -889,7 +894,7 @@ function extractTagSection(text, tagRe) {
 function extractNamedBlock(text, names) {
   const lines = String(text || '').split(/\r?\n/);
   const pat = new RegExp(`^(?:[-*+\\d.、\\s]*)(?:#+\\s*)?(?:\\*\\*)?(?:${names.join('|')})(?:（[^）]*）|\\([^)]*\\))?(?:\\*\\*)?\\s*[：:]?\\s*(.*)$`);
-  const nextField = /^(?:[-*+\d.、\s]*)(?:#+\s*)?(?:\*\*)?(?:附件要点|线索分支|复现结果|根因因果链|目标位置|最小修改方案|影响范围|验证方法|未定项|Jira\s*关键验收要求|T1[–—-]T3\s*路径|改动文件列表|自测情况)(?:（[^）]*）|\([^)]*\))?(?:\*\*)?\s*[：:]/;
+  const nextField = /^(?:[-*+\d.、\s]*)(?:#+\s*)?(?:\*\*)?(?:附件要点|线索分支|复现结果|根因因果链|目标位置|选定方案|最小修改方案|影响范围|验证方法|未定项|Jira\s*关键验收要求|T1[–—-]T3\s*路径|改动文件列表|自测情况)(?:（[^）]*）|\([^)]*\))?(?:\*\*)?\s*[：:]/;
   const out = [];
   let inBlock = false;
   let blockLevel = 0;
@@ -934,13 +939,16 @@ function extractFeaturesFromRun(locateText, implText, task) {
   return out;
 }
 
+/** 是否为编排/插件状态目录（任意层级的 .omc/、.orcha/）下的文件：不是业务代码，不写进拍板交接 */
+const isToolStatePath = (file) => /(?:^|\/)\.(?:omc|orcha)(?:\/|$)/i.test(String(file || '').replace(/\\/g, '/'));
+
 /** 从定位文本、已提交记录和 changes*.diff 中提取相关代码文件与行号区间（去重 ≤40 条） */
 function extractCodeFilesFromRun(locateText, commits, runDir) {
   const map = new Map(); // normKey -> { file, lines, source }
   const add = (file, lines, source) => {
     const cleanFile = String(file || '').replace(/^[`'"（(【\[]+|[`'"）)】\],;；。]+$/g, '').replace(/\\/g, '/').replace(/^\.\//, '').trim();
     if (!cleanFile || cleanFile.length < 3 || !/[/.]/.test(cleanFile)) return;
-    if (/^(?:https?:|docs\/orcha\/|\.orcha\/|\.omc\/)/i.test(cleanFile)) return;
+    if (/^(?:https?:|docs\/orcha\/)/i.test(cleanFile) || isToolStatePath(cleanFile)) return;
     if (!/\.[a-z0-9]{1,8}$/i.test(cleanFile)) return;
     const key = cleanFile.toLowerCase();
     const cur = map.get(key);
@@ -1098,7 +1106,7 @@ export function extractDecisionContext(runOrEnv, runDir) {
   for (const m of String(runOrEnv?.task || '').matchAll(/\b([A-Z][A-Z0-9]+-\d+)\b/g)) allKeys.add(m[1]);
   const omcFiles = findOmcFiles(cwd, [...allKeys].slice(0, 5));
 
-  const locateUnresolved = Boolean(locateText) && /(?:定位未定|未修复：定位不足)/.test(locateText);
+  const locateUnresolved = isLocateUnresolved(locateText);
   const canSkipLocate = Boolean(locateText) && !locateUnresolved;
 
   return {
@@ -1179,11 +1187,12 @@ export function buildHandoffPayload(run, runDir, { key = '', note = '', skipLoca
     question: matchedItem?.question || matchedItem?.why || '',
     decision: String(note || '').trim(),
     features: dc.features || [],
-    codeFiles: dc.codeFiles || [],
+    // 旧记录落盘的 decisionContext 可能含插件状态文件与同批其它单子的分析文档，这里统一过滤
+    codeFiles: (dc.codeFiles || []).filter((f) => !isToolStatePath(f.file)),
     commits: dc.commits || [],
-    omcFiles: dc.omcFiles || [],
+    omcFiles: (dc.omcFiles || []).filter((f) => !cleanKey || f.toUpperCase().includes(`/${cleanKey}/`)),
     artifactRefs: dc.artifactRefs || {},
-    skipLocate: Boolean(skipLocate && prevLocate),
+    skipLocate: Boolean(skipLocate && prevLocate && !isLocateUnresolved(prevLocate)),
     implModel: cleanModel,
     prevLocate,
     prevImpl,
