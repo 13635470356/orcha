@@ -4,8 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const FILE = 'related-issues.json';
-// 标记须独占一行，避免把正文里提到标记的句子当成清单
-const BLOCK_RE = /^[ \t>*`]*\[\[RELATED\]\][ \t*`]*$([\s\S]*?)^[ \t>*`]*\[\[\/RELATED\]\][ \t*`]*$/gm;
+// 标记须独占一行，避免把正文里提到标记的句子当成清单；漏写结束标记时到结论行或文末为止
+const BLOCK_RE = /^[ \t>*`]*\[\[RELATED\]\][ \t*`]*$([\s\S]*?)(?:^[ \t>*`]*\[\[\/RELATED\]\][ \t*`]*$|(?=^[ \t>*`#]*(?:VERDICT|ARBITER):)|$(?![\s\S]))/gm;
 const FIELDS = { 级别: 'level', 单号: 'key', 位置: 'location', 影响: 'impact', 依据: 'evidence', 方案: 'plan', 风险: 'risk' };
 const FIELD_RE = new RegExp(`^\\s*(?:[-*•]\\s*)?(?:\\*\\*)?(${Object.keys(FIELDS).join('|')})(?:\\*\\*)?\\s*[：:]\\s*(?:\\*\\*)?\\s*(.*)$`);
 
@@ -25,7 +25,9 @@ export const RELATED_FORMAT = [
 
 // 「一句话标题」是格式示例，模型照抄示例时不算条目
 const isNone = (s) => /^(?:无|暂无|没有|none|-|一句话标题)?[。.]?$/i.test(s);
-const titleKey = (s) => String(s || '').replace(/[\s`*，。、,.：:；;]/g, '').toLowerCase();
+const squash = (s) => String(s || '').replace(/[\s`*，。、,.：:；;]/g, '').toLowerCase();
+/** 同一问题的判断：标题 + 首个文件路径（不含行号），避免不同文件的同名问题被合并 */
+const issueKey = (x) => `${squash(x.title)}|${squash(String(x.location || '').split(/[\s、，,；;]+/)[0].replace(/[:：#]L?\d.*$/, ''))}`;
 
 /** 去掉关联问题清单：提取阻断项、待拍板内容和起草 Jira 时都不应包含它 */
 export function stripRelatedBlock(text) {
@@ -45,8 +47,10 @@ export function parseRelatedIssues(text) {
   const items = [];
   let cur = null;
   let field = '';
+  let inFence = false;   // 方案里的代码块可能带 # 开头的行，不当成新条目
   for (const line of body.split('\n')) {
-    const head = line.match(/^\s*#{2,6}\s+(.*)$/);
+    if (/^\s*(?:```|~~~)/.test(line)) inFence = !inFence;
+    const head = !inFence && line.match(/^\s*#{2,6}\s+(.*)$/);
     if (head) {
       const title = head[1].replace(/\*\*/g, '').replace(/^\d+[.、）)]\s*/, '').trim();
       cur = isNone(title) ? null : { title, level: 'normal', key: '', location: '', impact: '', evidence: '', plan: '', risk: '' };
@@ -55,7 +59,7 @@ export function parseRelatedIssues(text) {
       continue;
     }
     if (!cur) continue;
-    const m = line.match(FIELD_RE);
+    const m = !inFence && line.match(FIELD_RE);
     if (m) {
       field = FIELDS[m[1]];
       const value = m[2].trim();
@@ -80,15 +84,21 @@ function saveRelatedIssues(runDir, list) {
   const sorted = [...list.filter((x) => x.level === 'high'), ...list.filter((x) => x.level !== 'high')];
   const file = path.join(runDir, FILE);
   fs.writeFileSync(`${file}.tmp`, JSON.stringify(sorted, null, 2));
-  fs.renameSync(`${file}.tmp`, file);
+  // Windows 上界面正在读取这个文件时改名会短暂失败，稍等重试
+  for (let i = 0; ; i++) {
+    try { fs.renameSync(`${file}.tmp`, file); break; } catch (e) {
+      if (i >= 4) { fs.rmSync(`${file}.tmp`, { force: true }); throw e; }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    }
+  }
   return sorted;
 }
 
-/** 按标题去重合并：同标题只留一条，已拍板的优先 */
+/** 去重合并：同一问题只留一条，已拍板的优先 */
 export function dedupeRelatedIssues(list) {
   const map = new Map();
   for (const x of list) {
-    const k = titleKey(x.title);
+    const k = issueKey(x);
     const cur = map.get(k);
     if (!cur || (!cur.decided && x.decided)) map.set(k, x);
   }
@@ -106,7 +116,7 @@ export function recordRelatedIssues(runDir, stepId, text, { append = false } = {
   const kept = prev.filter((x) => x.decided || append || x.step !== stepId);
   let seq = Math.max(0, ...prev.map((x) => Number(String(x.id).slice(1)) || 0));
   const added = items.map((x) => {
-    const old = prev.find((p) => !kept.includes(p) && titleKey(p.title) === titleKey(x.title));
+    const old = prev.find((p) => !kept.includes(p) && issueKey(p) === issueKey(x));
     return { id: old?.id || `r${++seq}`, step: stepId, ...x, at: new Date().toISOString() };
   });
   return saveRelatedIssues(runDir, dedupeRelatedIssues([...kept, ...added]));
@@ -126,6 +136,14 @@ export function updateRelatedIssue(runDir, id, patch) {
 export function preserveRelatedRun(runDir, targetRunDir) {
   if (!loadRelatedIssues(runDir).length || path.resolve(runDir) === path.resolve(targetRunDir)) return false;
   fs.mkdirSync(targetRunDir, { recursive: true });
-  for (const f of ['run.json', FILE]) fs.copyFileSync(path.join(runDir, f), path.join(targetRunDir, f));
+  fs.copyFileSync(path.join(runDir, FILE), path.join(targetRunDir, FILE));
+  // 组内临时分支和工作目录之后都会清理，不留在记录里，否则增量修改会默认用已删除的分支
+  const run = JSON.parse(fs.readFileSync(path.join(runDir, 'run.json'), 'utf8'));
+  for (const k of ['targetBranch', 'branchOverride', 'baselines']) delete run[k];
+  if (run.postResult) {
+    run.postResult.branch = '';
+    for (const c of run.postResult.commit || []) c.branch = '';
+  }
+  fs.writeFileSync(path.join(targetRunDir, 'run.json'), JSON.stringify(run, null, 2));
   return true;
 }

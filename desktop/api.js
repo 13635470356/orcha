@@ -360,7 +360,7 @@ export function createApi({ send, platform = {}, scheduler = true, owner = 'desk
       const { post, dirtyRepos } = relatedFixContext(r, dir, loadConfig());
       return { runId: r.id, post, dirtyRepos, autoApprove: !!r.autoApprove };
     },
-    // 对审核记录的一条关联问题拍板：action = fix（新开一次运行）| ignore
+    // 对审核记录的一条关联问题拍板：action = fix（新开一次运行）| ignore | reopen（撤销拍板）
     'run:decideRelated': async ({ cwd, runId, id, action, note = '', autoApprove, post }) => {
       const dir = resolveRunDir(cwd, runId);
       if (jobs.list().some((j) => ['queued', 'running', 'waiting'].includes(j.status) && j.runDir && samePath(j.runDir, dir))) {
@@ -370,7 +370,7 @@ export function createApi({ send, platform = {}, scheduler = true, owner = 'desk
         const job = jobs.start({ cwd, workflow: runWorkflowRef(dir), task, inputs, autoApprove: autoApprove !== undefined ? !!autoApprove : !!run.autoApprove, post: usePost, handoff });
         return { jobId: job.id, job };
       };
-      return decideRelatedIssue(dir, { id, action, note, post: post ? normalizePost(post) : null, cfg: loadConfig(), onFix });
+      return decideRelatedIssue(dir, { id, action, note, post: post ? { branch: '', ...normalizePost(post) } : null, cfg: loadConfig(), onFix });
     },
     // 基于任意已结束记录（普通完成 / 非 Jira 待拍板等）发起带意见增量修改，默认复用前序定位跳过 locate
     'run:followUp': async ({ cwd, runId, note = '', key = '', skipLocate = true, implModel = '', autoApprove, post }) => {

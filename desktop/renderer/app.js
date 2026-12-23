@@ -708,7 +708,7 @@ function renderFlaggedList(b) {
 }
 
 // ───────── 关联问题：审核中发现的历史遗留、非本次引入的问题（记录页与批次面板共用） ─────────
-function renderRelatedPanel(items, { onFix, onIgnore }) {
+function renderRelatedPanel(items, { onFix, onIgnore, onReopen }) {
   if (!items?.length) return null;
   const open = items.filter((x) => !x.decided);
   const high = open.filter((x) => x.level === 'high').length;
@@ -728,7 +728,7 @@ function renderRelatedPanel(items, { onFix, onIgnore }) {
         h('details', { open: !x.decided && x.level === 'high' }, h('summary', { style: 'cursor:pointer;font-size:12.5px;color:var(--text-2);margin-top:4px' }, '影响与建议方案'),
           fields(x).map(([label, v]) => h('div', { class: 'why' }, h('b', {}, `${label}：`), v))),
         x.decisionNote ? h('div', { class: 'note' }, `拍板意见：${x.decisionNote}`) : null),
-      x.decided ? null : h('div', { class: 'wf-actions' },
+      x.decided ? h('button', { class: 'link', onclick: guard(() => onReopen(x)) }, '撤销拍板') : h('div', { class: 'wf-actions' },
         h('button', { class: 'btn small primary', onclick: guard(() => onFix(x)) }, '继续修改'),
         h('button', { class: 'btn small', onclick: guard(() => onIgnore(x)) }, '不处理')))));
 }
@@ -736,7 +736,7 @@ function renderRelatedPanel(items, { onFix, onIgnore }) {
 function renderBatchRelated(b) {
   const onDone = async () => { BATCHES.set(b.batchId, await call('batch:status', { cwd: b.cwd, batchId: b.batchId })); renderBatches(); };
   const args = (x) => ({ cwd: b.cwd, runId: x.runId, issue: x, onDone });
-  const panel = renderRelatedPanel(b.relatedIssues, { onFix: (x) => openRelatedFixModal(args(x)), onIgnore: (x) => ignoreRelatedIssue(args(x)) });
+  const panel = renderRelatedPanel(b.relatedIssues, { onFix: (x) => openRelatedFixModal(args(x)), onIgnore: (x) => ignoreRelatedIssue(args(x)), onReopen: (x) => reopenRelatedIssue(args(x)) });
   return panel ? h('div', { style: 'margin-top:8px' }, panel) : null;
 }
 
@@ -772,6 +772,12 @@ async function openRelatedFixModal({ cwd, runId, issue, onDone }) {
     ].filter(Boolean),
     footer: [h('button', { class: 'btn', onclick: () => m.close() }, '取消'), okBtn],
   });
+}
+
+async function reopenRelatedIssue({ cwd, runId, issue, onDone }) {
+  await call('run:decideRelated', { cwd, runId, id: issue.id, action: 'reopen' });
+  await onDone();
+  toast('已恢复为待拍板（已经启动的修改任务不受影响）');
 }
 
 async function ignoreRelatedIssue({ cwd, runId, issue, onDone }) {
@@ -1538,7 +1544,7 @@ function renderRunRelated(run) {
   const cwd = S.cwd;
   const onDone = async () => { await loadHistory(); await openRun(run.id); };
   const args = (x) => ({ cwd, runId: run.id, issue: x, onDone });
-  return renderRelatedPanel(run.relatedIssues, { onFix: (x) => openRelatedFixModal(args(x)), onIgnore: (x) => ignoreRelatedIssue(args(x)) });
+  return renderRelatedPanel(run.relatedIssues, { onFix: (x) => openRelatedFixModal(args(x)), onIgnore: (x) => ignoreRelatedIssue(args(x)), onReopen: (x) => reopenRelatedIssue(args(x)) });
 }
 
 /** 记录页：非 Jira 待拍板 / awaiting-approval 通用拍板面板 */

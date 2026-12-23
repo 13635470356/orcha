@@ -32,6 +32,14 @@ const block = (...items) => `[[RELATED]]\n${items.join('\n')}\n[[/RELATED]]`;
   check('P5 CRLF 与加粗标签', parseRelatedIssues('**[[RELATED]]**\r\n### 甲\r\n- **级别**：高危\r\n- **方案：** 改\r\n**[[/RELATED]]**\r\n')?.[0]?.plan === '改');
 }
 
+{
+  const open = `【P0/P1 阻断问题】\n无\n[[RELATED]]\n${item('旧的退款金额算错')}\nVERDICT: PASS`;
+  check('P6 漏写结束标记：到结论行为止，条目不丢也不混进阻断项', parseRelatedIssues(open)?.length === 1 && stripRelatedBlock(open).includes('VERDICT: PASS') && !extractBlockers(open).includes('退款')
+    && parseRelatedIssues(`[[RELATED]]\n${item('甲')}`)?.length === 1, JSON.stringify(parseRelatedIssues(open)));
+  const fenced = parseRelatedIssues(block(item('甲', { plan: '改配置\n```yaml\n## 注释\n- 风险：x\n```' })));
+  check('P7 代码块里的 # 行不拆成新条目', fenced.length === 1 && fenced[0].plan.includes('## 注释') && fenced[0].risk === '低', JSON.stringify(fenced));
+}
+
 // ── 不进入阻断项 ──
 {
   const text = `【P0/P1 阻断问题】\n1. P1 排序抖动\n${block(item('P0 退款金额算错', { level: '高危' }))}\nVERDICT: FAIL`;
@@ -48,6 +56,9 @@ const block = (...items) => `[[RELATED]]\n${items.join('\n')}\n[[/RELATED]]`;
   const first = loadRelatedIssues(dir);
   check('S1 高危排在前面', first.map((x) => x.title).join() === '乙,甲' && new Set(first.map((x) => x.id)).size === 2, JSON.stringify(first));
   check('S2 输出里没有清单时保留原有条目', recordRelatedIssues(dir, 'review', 'VERDICT: PASS') === null && loadRelatedIssues(dir).length === 2);
+  const dup = path.join(root, 'dup'); fs.mkdirSync(dup);
+  recordRelatedIssues(dup, 'review', block('### 缺少权限校验\n- 位置：a.js:1', '### 缺少权限校验\n- 位置：b.js:9', '### 缺少权限校验\n- 位置：a.js:20'));
+  check('S5 不同文件的同名问题分别保留，同文件只留一条', loadRelatedIssues(dup).map((x) => x.location).join() === 'a.js:1,b.js:9', JSON.stringify(loadRelatedIssues(dup)));
   const idA = first.find((x) => x.title === '甲').id;
   updateRelatedIssue(dir, idA, { decided: 'ignore' });
   recordRelatedIssues(dir, 'review', block(item('甲'), item('丙')));
@@ -97,6 +108,15 @@ const r1 = await exec();
   check('R3 仲裁转记的历史问题落盘，状态为 done-arbitrated', r.status === 'done-arbitrated' && loadRelatedIssues(r.runDir).length === 2, JSON.stringify({ s: r.status, e: r.error, l: loadRelatedIssues(r.runDir) }));
 }
 
+{
+  // 保存失败（目标位置被占用）只提醒，不让运行失败
+  const ui = mkUi(); const plain = ui.event;
+  ui.event = (t, d) => { plain(t, d); if (t === 'run-start') fs.mkdirSync(path.join(d.runDir, 'related-issues.json')); };
+  await new Promise((r) => setTimeout(r, 1100));
+  const r = await exec({ ui });
+  check('R4 关联问题保存失败时运行照常完成并提醒', r.status === 'done' && ui.ev.some(([t, d]) => t === 'info' && /没有保存成功/.test(d.text)), JSON.stringify({ s: r.status, e: r.error }));
+}
+
 // ── 拍板 ──
 {
   const [high, normal] = loadRelatedIssues(r1.runDir);
@@ -120,6 +140,14 @@ const r1 = await exec();
   await decideRelatedIssue(r1.runDir, { id: normal.id, action: 'ignore', note: '下版本再说' });
   const run = JSON.parse(fs.readFileSync(path.join(r1.runDir, 'run.json'), 'utf8'));
   check('D7 不处理只改条目，原记录状态不变', loadRelatedIssues(r1.runDir).find((x) => x.id === normal.id).decided === 'ignore' && run.status === 'done');
+  await decideRelatedIssue(r1.runDir, { id: normal.id, action: 'reopen' });
+  check('D10 撤销拍板后可以重新决定；未拍板的不能撤销', !loadRelatedIssues(r1.runDir).find((x) => x.id === normal.id).decided
+    && /还没有拍板/.test(await attempt(() => decideRelatedIssue(r1.runDir, { id: normal.id, action: 'reopen' }))));
+  let noNote = null;
+  await decideRelatedIssue(r1.runDir, { id: normal.id, action: 'fix', cfg, onFix: (x) => { noNote = x; } });
+  check('D11 没填意见时不把审核建议当成人工指定的方案', /以本轮定位结论为准/.test(noNote.handoff.decision));
+  const partial = relatedFixContext({ ...run, post: { push: true, jira: true } }, r1.runDir, cfg, { branch: 'feature/z' }).post;
+  check('D12 只覆盖给出的收尾项，其余沿用原记录', partial.push === true && partial.jira === false && partial.branch === 'feature/z', JSON.stringify(partial));
   check('D8 指定收尾设置时以指定的为准', relatedFixContext(run, r1.runDir, cfg, { push: true, jira: true }).post.jira === true);
 
   process.env.BLOCK = '';

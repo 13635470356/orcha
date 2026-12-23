@@ -1493,7 +1493,7 @@ export async function decideFlaggedIssue(runDir, {
 export function relatedFixContext(run, runDir, cfg = {}, overridePost = null) {
   // 批次组内运行只做本地提交，推送设置以批次清单为准
   const manifest = run?.batchId ? loadBatchManifest(path.resolve(runDir, '..', '..', '..'), run.batchId) : null;
-  const post = overridePost || { ...normalizePost(run?.post), ...(manifest ? { push: !!manifest.post?.push } : {}), jira: false };
+  const post = { ...normalizePost(run?.post), ...(manifest ? { push: !!manifest.post?.push } : {}), jira: false, ...(overridePost || {}) };
   if (manifest?.branchMode === 'isolated') {
     // 独立分支批次的临时分支和工作目录已经清理，不能沿用
     return { post, dirs: manifest.inputs?.dirs || [], dirtyRepos: [] };
@@ -1526,16 +1526,21 @@ function writeRelatedDetail(runDir, item) {
  * 对一条关联问题拍板，不改动原记录的完成状态。
  * - fix：通过 onFix 回调启动一次新的运行（重新定位）；回调抛错时保持未处理，可重试
  * - ignore：标记不处理
+ * - reopen：撤销之前的拍板（如启动后没跑起来、点错了），恢复为待拍板
  */
 export async function decideRelatedIssue(runDir, { id, action, note = '', post = null, cfg = {}, onFix = null } = {}) {
-  if (!['fix', 'ignore'].includes(action)) throw new Error(`不支持的动作：${action}（仅支持 fix / ignore）`);
+  if (!['fix', 'ignore', 'reopen'].includes(action)) throw new Error(`不支持的动作：${action}（仅支持 fix / ignore / reopen）`);
   const runFile = path.join(runDir, 'run.json');
   if (!fs.existsSync(runFile)) throw new Error(`运行记录不存在：${runFile}`);
   const run = JSON.parse(fs.readFileSync(runFile, 'utf8'));
   if (run.status === 'running' && pidAlive(run.pid)) throw new Error('该任务正在运行中，请等它结束后再操作');
   const item = loadRelatedIssues(runDir).find((x) => x.id === id);
   if (!item) throw new Error(`记录 ${run.id} 里没有关联问题 ${id}`);
-  if (item.decided) throw new Error(`关联问题 ${id} 已处理（${item.decided === 'fix' ? '继续修改' : '不处理'}），不需要重复操作`);
+  if (action === 'reopen') {
+    if (!item.decided) throw new Error(`关联问题 ${id} 还没有拍板`);
+    return { ok: true, action, item: updateRelatedIssue(runDir, id, { decided: undefined, decidedAt: undefined, decisionNote: undefined, fixJobId: undefined }), started: null };
+  }
+  if (item.decided) throw new Error(`关联问题 ${id} 已处理（${item.decided === 'fix' ? '继续修改' : '不处理'}）；要重新决定请先撤销拍板（reopen）`);
 
   const cleanNote = String(note || '').trim();
   let started = null;
@@ -1545,7 +1550,7 @@ export async function decideRelatedIssue(runDir, { id, action, note = '', post =
     if (context.dirtyRepos.length) {
       throw new Error(`原记录在 ${context.dirtyRepos.map((x) => x.name).join('、')} 还有未提交的代码改动；请先在记录详情点击「建分支 / 提交」完成本地提交，再继续修改`);
     }
-    const base = buildHandoffPayload(run, runDir, { note: cleanNote || '按审核给出的建议方案修改', skipLocate: false });
+    const base = buildHandoffPayload(run, runDir, { note: cleanNote || '已确认要修改这个问题；方案以本轮定位结论为准，审核给出的建议方案仅供参考', skipLocate: false });
     // 只承接提交、分支和审核报告；原单的定位、实现和待拍板内容与这个问题无关
     const handoff = {
       ...base, question: '', features: [], codeFiles: [], omcFiles: [], prevLocate: '', prevImpl: '', prevReview: '', history: [],

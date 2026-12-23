@@ -359,6 +359,7 @@ export function buildPriorOverlapHint(env, ctx) {
     ...lines,
     `前序相关提交 diff 已导出至：${relPath(env.cwd, overlapFile)}`,
     '注意：同文件交集仅作为定向检查线索，不等于已发生回归；请结合代码逻辑核实是否引入功能回归，确认存在错误后按 P0/P1 严重程度判定，不要一律标为 P0。',
+    '如果问题完全由前序组的提交造成、与本组改动无关，不判 FAIL，记入 [[RELATED]] 清单并标「高危」，在依据里写明是哪个前序组引入的。',
   ].join('\n');
 }
 
@@ -1840,6 +1841,12 @@ function mergeJiraHolds(env, ctx, out) {
   saveRun(env);
 }
 
+/** 记录关联问题；保存失败只提醒，不影响本次运行（原文仍在审核输出里） */
+function saveRelated(env, stepId, out, opts) {
+  try { recordRelatedIssues(env.runDir, stepId, out, opts); }
+  catch (e) { env.ui.event('info', { level: 'warn', text: `关联问题没有保存成功（${e.message}），请查看 ${stepId} 的输出` }); }
+}
+
 /** 判断步骤本身（或并行子步骤）是否会修改代码（docsOnly: true 的文档修订步骤不触发需求分支准备） */
 function stepEditsCode(step) {
   if (step.docsOnly) return false;
@@ -1996,7 +2003,7 @@ async function runOne(step, ctx, env, depth, inLane = false, siblings = null) {
     artifactFromOutput(env, step, out);
     if (isReviewTarget(env.wf, step.id)) {
       mergeJiraHolds(env, ctx, out);
-      recordRelatedIssues(env.runDir, step.id, out);
+      saveRelated(env, step.id, out);
     }
     if (step.repoGate && !env.dryRun) {
       // 停下时下一步记为实现步，处理好分支后续跑直接沿用这次定位
@@ -2176,7 +2183,7 @@ async function runOne(step, ctx, env, depth, inLane = false, siblings = null) {
             const extraUsed = !!ctx.loopState?.[loopKey]?.arbiterExtraUsed;
             const arb = await runArbiter(step, ctx, env, { blockers, reviewOut, authorOut, authorTools, rounds: k, extraUsed });
             const at = new Date().toISOString();
-            recordRelatedIssues(env.runDir, `${step.id}-arbiter`, arb.output, { append: true });
+            saveRelated(env, `${step.id}-arbiter`, arb.output, { append: true });
             env.arbiter = { step: step.id, tool: arb.tool, verdict: arb.verdict, rounds: k, blockers, reason: arb.reason || undefined, redlineHits: arb.redlineHits?.length ? arb.redlineHits : undefined, output: arb.output, at };
             env.log.push({ step: step.id, arbiter: arb.verdict, tool: arb.tool, reason: arb.reason || undefined, at });
             saveRun(env);

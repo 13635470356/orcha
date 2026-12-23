@@ -870,6 +870,9 @@ const testWf = {
     && fixArgs?.post.push === true && fixArgs.post.jira === false && !fixArgs.post.branch && stRel.relatedIssues[0].decided === 'fix' && stRel.status === 'complete',
     JSON.stringify({ related, post: fixArgs?.post, jira: mockState.issues['WUYE-303'].status }));
 
+  const relRun = JSON.parse(fs.readFileSync(path.join(relDir, 'run.json'), 'utf8'));
+  check('9a3 另存的记录不带已清理的临时分支，增量修改不会默认用它', !JSON.stringify(PR.inheritRunPost(relRun)).includes('orcha/batch-'), JSON.stringify(PR.inheritRunPost(relRun)));
+
   // 9b. 独立分支集成冲突：保留冲突证据与 worktree，阻止完成与发布
   const { dir: dirC, bare: bareC } = setupRepo('batchIsoConflict', 'test/V20261215');
   const wfFileC = path.join(dirC, '.orcha', 'workflows', 'batch-quick.json');

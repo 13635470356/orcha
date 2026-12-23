@@ -28,8 +28,8 @@ orcha — 本机 AI 编程 CLI 编排器
                                     --dir 可多次：项目目录之外、子 agent 需要读写的代码目录（如前端、后端仓库）
   orcha run decide <runId> <单号> accept|rerun|dismiss [--note "确认意见"] [--relocate] [--impl-model sonnet|opus] [--cwd 路径]
                                     处理单次运行记录里的待拍板 Jira 单（accept 认可并补写 Jira；rerun 默认复用前序定位跳过 locate 增量修改，加 --relocate 可强制重新定位；dismiss 标记已人工处理）
-  orcha run related <runId> [<编号> fix|ignore] [--note "意见"] [--cwd 路径]
-                                    查看审核记录的关联问题（非本次引入，不影响完成）；fix 新开一次运行修改（重新定位，默认不回写 Jira），ignore 不处理
+  orcha run related <runId> [<编号> fix|ignore|reopen] [--note "意见"] [--cwd 路径]
+                                    查看审核记录的关联问题（非本次引入，不影响完成）；fix 新开一次运行修改（重新定位，默认不回写 Jira），ignore 不处理，reopen 撤销拍板
   orcha batch list|status|resume|cancel|publish|waive [batchId] [--cwd 路径] [--reason "依据"] [--scope "未验证范围"]
   orcha batch decide <batchId> <组id> accept|rerun|drop [--note "拍板意见"]   处理无人值守批次搁置的待拍板组
   orcha batch release <batchId> <单号>   释放审核标为需拍板的单子（人工已核对，之后的批次不再扣留它）
@@ -229,20 +229,24 @@ export async function main(argv) {
       if (pos[1] === 'related') {
         const rcwd = path.resolve(opts.cwd || cwd);
         const [, , runId, id, action] = pos;
-        if (!runId || (id && !action)) throw new Error('用法：orcha run related <runId> [<编号> fix|ignore] [--note "意见"] [--cwd 路径]');
+        if (!runId || (id && !action)) throw new Error('用法：orcha run related <runId> [<编号> fix|ignore|reopen] [--note "意见"] [--cwd 路径]');
         const { runDir, run } = readRunRecord(rcwd, runId);
         if (!id) { printRelatedIssues(loadRelatedIssues(runDir)); break; }
         let start = null;
         const res = await decideRelatedIssue(runDir, {
           id, action, cfg, note: typeof opts.note === 'string' ? opts.note : '',
-          post: opts.push || opts.jira || opts.branch || opts['no-branch'] ? postFromOpts(opts) : null,
+          // 只覆盖命令行里明确给出的项，其余沿用原记录
+          post: Object.fromEntries(Object.entries(postFromOpts(opts)).filter(([k, v]) => v || k === 'autoBranch')),
           onFix: (x) => {
             const wf = loadWorkflow(rcwd, run.workflowFile && fs.existsSync(run.workflowFile) ? run.workflowFile : run.workflow);
             start = () => runCli(wf, { task: x.task, inputs: x.inputs, handoff: x.handoff, cfg, cwd: rcwd, autoApprove: opts.yes ? true : !!run.autoApprove, post: x.post });
           },
         });
-        console.log(c.green(`✔ ${id}「${res.item.title}」：${action === 'fix' ? '开始新的运行进行修改' : '已标记不处理'}`));
-        if (start) await start();
+        console.log(c.green(`✔ ${id}「${res.item.title}」：${{ fix: '开始新的运行进行修改', ignore: '已标记不处理', reopen: '已恢复为待拍板' }[action]}`));
+        if (start) {
+          // 没能启动（如工具没配置）时撤销拍板，可以直接重试
+          try { await start(); } catch (e) { await decideRelatedIssue(runDir, { id, action: 'reopen' }); throw e; }
+        }
         break;
       }
       const wf = loadWorkflow(cwd, pos[1] || 'team');
