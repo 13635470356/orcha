@@ -10,6 +10,8 @@ import * as G from './git.js';
 import * as J from './jira.js';
 import { acquireRepoLocks } from './repo-lock.js';
 import { isDeliveryOnlyNote, deliverCommits } from './delivery.js';
+import { loadBatchManifest } from './batch-state.js';
+import { stripRelatedBlock, loadRelatedIssues, updateRelatedIssue } from './related-issues.js';
 
 export { isDeliveryOnlyNote };
 
@@ -399,7 +401,7 @@ export function buildDraftPrompt(env, issue, repos, focused = null) {
   }
 
   const outputs = Object.entries(env.ctx?.steps || {})
-    .map(([id, s]) => `### 步骤 ${id}\n${clip(String(s?.output || ''), 4000)}`).join('\n\n');
+    .map(([id, s]) => `### 步骤 ${id}\n${clip(stripRelatedBlock(s?.output), 4000)}`).join('\n\n');
   const diffs = (repos || []).map((r) => `### 仓库 ${r.name}\n${clip(G.diff(r.dir, r.base, r.after, r.lazy ? r.files : undefined), 15000)}`).join('\n\n');
   return [
     ...header,
@@ -1057,7 +1059,7 @@ export function extractDecisionContext(runOrEnv, runDir) {
   const steps = runOrEnv?.ctx?.steps || {};
   const locateText = String(steps.locate?.output || '').trim();
   const implText = String(steps['fix-opus']?.output || steps.fix?.output || steps.impl?.output || '').trim();
-  const reviewText = String(steps.review?.output || steps.critic?.output || '').trim();
+  const reviewText = stripRelatedBlock(steps.review?.output || steps.critic?.output).trim();
 
   const commits = mergeRunCommits(runOrEnv);
   const features = extractFeaturesFromRun(locateText, implText, runOrEnv?.task || '');
@@ -1080,7 +1082,7 @@ export function extractDecisionContext(runOrEnv, runDir) {
   const reviewPending = extractTagSection(reviewText, /^【需拍板】/);
   const reviewBlockers = extractTagSection(reviewText, /^【(?:P0\/P1[^】]*|必须修复|必须修改)】/);
   const arbiterReason = String(runOrEnv?.arbiter?.reason || '').trim();
-  const arbiterOut = String(runOrEnv?.arbiter?.output || '').trim();
+  const arbiterOut = stripRelatedBlock(runOrEnv?.arbiter?.output).trim();
 
   const flaggedItems = getRunFlaggedItems(runOrEnv);
   const items = [];
@@ -1350,7 +1352,7 @@ export async function decideFlaggedIssue(runDir, {
       }
       summaryParts.push(`【人工确认】\n- 原待确认事项：${item.why || '无'}\n- 人工确认结论：${cleanNote || '认可当前改动，按当前方案交付'}`);
       const verParts = [];
-      if (steps.review?.output) verParts.push(steps.review.output);
+      if (steps.review?.output) verParts.push(stripRelatedBlock(steps.review.output));
       verParts.push(`人工已确认认可当前改动${cleanNote ? `：${cleanNote}` : ''}`);
       const diffText = readRunSavedDiff(runDir, commits);
 
@@ -1480,6 +1482,84 @@ export async function decideFlaggedIssue(runDir, {
     ...(rerunHandoff ? { handoff: rerunHandoff } : {}),
     ...(rerunInfo ? { rerun: rerunInfo } : {}),
   };
+}
+
+// ───────── 关联问题拍板：继续修改（新开一次运行）/ 不处理 ─────────
+
+/**
+ * 关联问题继续修改时的启动条件：默认收尾设置（沿用原记录的分支与推送，不回写原 Jira 单）、代码目录、
+ * 原记录还没提交的改动（有的话要先提交，否则会被当成新运行开始前就有的改动）
+ */
+export function relatedFixContext(run, runDir, cfg = {}, overridePost = null) {
+  // 批次组内运行只做本地提交，推送设置以批次清单为准
+  const manifest = run?.batchId ? loadBatchManifest(path.resolve(runDir, '..', '..', '..'), run.batchId) : null;
+  const post = overridePost || { ...normalizePost(run?.post), ...(manifest ? { push: !!manifest.post?.push } : {}), jira: false };
+  if (manifest?.branchMode === 'isolated') {
+    // 独立分支批次的临时分支和工作目录已经清理，不能沿用
+    return { post, dirs: manifest.inputs?.dirs || [], dirtyRepos: [] };
+  }
+  let dirtyRepos = [];
+  try { dirtyRepos = inspectRunPost(runDir, cfg).repos; } catch { /* 查不到仓库状态时不拦 */ }
+  return { post: inheritRunPost(run, post, getProtectedBranches(cfg)), dirs: run?.dirs || [], dirtyRepos };
+}
+
+/** 关联问题的独立修改需求：不带原需求和原单号，避免重做或回写已完成的单子 */
+export function buildRelatedFixTask(run, item, note = '') {
+  return [
+    `修复关联问题：${item.title}`,
+    '',
+    `该问题由记录 ${run?.id || ''} 的审核发现，不是那次改动引入的，已由人工确认要修改。位置、影响、依据和建议方案见需求素材「关联问题详情」。只处理这一个问题；动手前先核实问题是否存在、建议方案是否合适。`,
+    ...(note ? ['', `人工意见（与建议方案冲突时以此为准）：${note}`] : []),
+  ].join('\n');
+}
+
+/** 问题详情单独写成素材文件：审核依据里常提到分支名，写进需求会被开跑前的分支检查当成目标分支 */
+function writeRelatedDetail(runDir, item) {
+  const lines = [['位置', item.location], ['影响', item.impact], ['审核依据', item.evidence], ['建议方案', item.plan], ['修改风险', item.risk]]
+    .filter(([, value]) => value).map(([label, value]) => `## ${label}\n${value}`);
+  const file = path.join(runDir, `关联问题详情-${item.id}.md`);
+  fs.writeFileSync(file, `# ${item.title}\n\n${lines.join('\n\n')}\n`);
+  return file;
+}
+
+/**
+ * 对一条关联问题拍板，不改动原记录的完成状态。
+ * - fix：通过 onFix 回调启动一次新的运行（重新定位）；回调抛错时保持未处理，可重试
+ * - ignore：标记不处理
+ */
+export async function decideRelatedIssue(runDir, { id, action, note = '', post = null, cfg = {}, onFix = null } = {}) {
+  if (!['fix', 'ignore'].includes(action)) throw new Error(`不支持的动作：${action}（仅支持 fix / ignore）`);
+  const runFile = path.join(runDir, 'run.json');
+  if (!fs.existsSync(runFile)) throw new Error(`运行记录不存在：${runFile}`);
+  const run = JSON.parse(fs.readFileSync(runFile, 'utf8'));
+  if (run.status === 'running' && pidAlive(run.pid)) throw new Error('该任务正在运行中，请等它结束后再操作');
+  const item = loadRelatedIssues(runDir).find((x) => x.id === id);
+  if (!item) throw new Error(`记录 ${run.id} 里没有关联问题 ${id}`);
+  if (item.decided) throw new Error(`关联问题 ${id} 已处理（${item.decided === 'fix' ? '继续修改' : '不处理'}），不需要重复操作`);
+
+  const cleanNote = String(note || '').trim();
+  let started = null;
+  if (action === 'fix') {
+    if (typeof onFix !== 'function') throw new Error('缺少启动函数，无法继续修改');
+    const context = relatedFixContext(run, runDir, cfg, post);
+    if (context.dirtyRepos.length) {
+      throw new Error(`原记录在 ${context.dirtyRepos.map((x) => x.name).join('、')} 还有未提交的代码改动；请先在记录详情点击「建分支 / 提交」完成本地提交，再继续修改`);
+    }
+    const base = buildHandoffPayload(run, runDir, { note: cleanNote || '按审核给出的建议方案修改', skipLocate: false });
+    // 只承接提交、分支和审核报告；原单的定位、实现和待拍板内容与这个问题无关
+    const handoff = {
+      ...base, question: '', features: [], codeFiles: [], omcFiles: [], prevLocate: '', prevImpl: '', prevReview: '', history: [],
+      artifactRefs: { reviewFile: base.artifactRefs?.reviewFile || '' },
+    };
+    started = await onFix({
+      run, handoff, post: context.post, task: buildRelatedFixTask(run, item, cleanNote),
+      inputs: { files: [writeRelatedDetail(runDir, item)], links: [], dirs: context.dirs },
+    });
+  }
+  const updated = updateRelatedIssue(runDir, id, {
+    decided: action, decidedAt: new Date().toISOString(), decisionNote: cleanNote, ...(started?.jobId ? { fixJobId: started.jobId } : {}),
+  });
+  return { ok: true, action, item: updated, started };
 }
 
 // ───────── 批次发布阶段：与组内本地提交分离，支持按项断点补跑与不确定状态幂等核对 ─────────

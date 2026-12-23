@@ -16,7 +16,8 @@ import crypto from 'node:crypto';
 import { JobManager } from '../src/jobs.js';
 import * as S from '../src/schedule.js';
 import { JIRA_DEFAULTS } from '../src/jira.js';
-import { inspectRunPost, executeManualPost, normalizePost, decideFlaggedIssue, effectiveRunStatus, getRunFlaggedItems, extractDecisionContext, buildHandoffPayload, buildFollowUpTask, inheritRunPost, getProtectedBranches } from '../src/postrun.js';
+import { inspectRunPost, executeManualPost, normalizePost, decideFlaggedIssue, effectiveRunStatus, getRunFlaggedItems, extractDecisionContext, buildHandoffPayload, buildFollowUpTask, inheritRunPost, getProtectedBranches, relatedFixContext, decideRelatedIssue } from '../src/postrun.js';
+import { loadRelatedIssues } from '../src/related-issues.js';
 import { extractRemainingKeysFromRun } from '../src/batch.js';
 import { resolveTargetRepos } from '../src/repo-lock.js';
 import { prepareTaskBranches, describeBranchPlan } from '../src/branch-preflight.js';
@@ -247,7 +248,8 @@ export function createApi({ send, platform = {}, scheduler = true, owner = 'desk
             const unresolvedFlagged = getRunFlaggedItems(r).filter((f) => !f.decided).length;
             const hbAge = Date.now() - Date.parse(r.updatedAt || r.startedAt || 0);
             const stale = status === 'running' && !isRunActive(dir) && hbAge > 5 * 60 * 1000;
-            seen.set(id, { id, dir, workflow: r.workflow, task: (r.task || '').slice(0, 200), status, unresolvedFlagged, stale, stopReason: r.stopReason || null, parentRunId: r.parentRunId || null, handoffKey: r.handoff?.key || null, startedAt: r.startedAt, updatedAt: r.updatedAt, endedAt: r.endedAt, error: r.error, artifacts: (r.artifacts || []).length, calls: (r.calls || []).length, inputs: (r.inputs || []).length });
+            const unresolvedRelated = loadRelatedIssues(dir).filter((x) => !x.decided).length;
+            seen.set(id, { id, dir, unresolvedRelated, workflow: r.workflow, task: (r.task || '').slice(0, 200), status, unresolvedFlagged, stale, stopReason: r.stopReason || null, parentRunId: r.parentRunId || null, handoffKey: r.handoff?.key || null, startedAt: r.startedAt, updatedAt: r.updatedAt, endedAt: r.endedAt, error: r.error, artifacts: (r.artifacts || []).length, calls: (r.calls || []).length, inputs: (r.inputs || []).length });
           } catch { /* 忽略损坏记录 */ }
         }
       }
@@ -260,7 +262,7 @@ export function createApi({ send, platform = {}, scheduler = true, owner = 'desk
       const hbAge = Date.now() - Date.parse(r.updatedAt || r.startedAt || 0);
       const stale = r.status === 'running' && !inJobs && hbAge > 5 * 60 * 1000;
       const decisionContext = r.decisionContext?.version === 1 ? r.decisionContext : extractDecisionContext(r, dir);
-      return { ...r, status: effectiveRunStatus(r), dir, stale, decisionContext };
+      return { ...r, status: effectiveRunStatus(r), dir, stale, decisionContext, relatedIssues: loadRelatedIssues(dir) };
     },
     // 拍板后 / 增量修改预览：返回拍板上下文、能否跳过重新定位、默认实现模型、继承分支与未提交改动守卫
     'runs:handoffInfo': (cwd, id, key = '') => {
@@ -350,6 +352,25 @@ export function createApi({ send, platform = {}, scheduler = true, owner = 'desk
       const res = await decideFlaggedIssue(dir, { key, action, note, skipLocate, implModel, cfg, draft, onRerun });
       const decisionContext = res.run.decisionContext?.version === 1 ? res.run.decisionContext : extractDecisionContext(res.run, dir);
       return { ...res, run: { ...res.run, status: effectiveRunStatus(res.run), dir, decisionContext } };
+    },
+    // 关联问题继续修改前的预览：默认收尾设置、拍板方式与未提交改动
+    'runs:relatedInfo': (cwd, id) => {
+      const dir = resolveRunDir(cwd, id);
+      const r = JSON.parse(fs.readFileSync(path.join(dir, 'run.json'), 'utf8'));
+      const { post, dirtyRepos } = relatedFixContext(r, dir, loadConfig());
+      return { runId: r.id, post, dirtyRepos, autoApprove: !!r.autoApprove };
+    },
+    // 对审核记录的一条关联问题拍板：action = fix（新开一次运行）| ignore
+    'run:decideRelated': async ({ cwd, runId, id, action, note = '', autoApprove, post }) => {
+      const dir = resolveRunDir(cwd, runId);
+      if (jobs.list().some((j) => ['queued', 'running', 'waiting'].includes(j.status) && j.runDir && samePath(j.runDir, dir))) {
+        throw new Error('这条记录正在运行中，请等它结束后再操作');
+      }
+      const onFix = ({ run, task, handoff, inputs, post: usePost }) => {
+        const job = jobs.start({ cwd, workflow: runWorkflowRef(dir), task, inputs, autoApprove: autoApprove !== undefined ? !!autoApprove : !!run.autoApprove, post: usePost, handoff });
+        return { jobId: job.id, job };
+      };
+      return decideRelatedIssue(dir, { id, action, note, post: post ? normalizePost(post) : null, cfg: loadConfig(), onFix });
     },
     // 基于任意已结束记录（普通完成 / 非 Jira 待拍板等）发起带意见增量修改，默认复用前序定位跳过 locate
     'run:followUp': async ({ cwd, runId, note = '', key = '', skipLocate = true, implModel = '', autoApprove, post }) => {

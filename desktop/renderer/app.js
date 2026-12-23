@@ -707,6 +707,84 @@ function renderFlaggedList(b) {
               : h('button', { class: 'btn small', onclick: guard(() => releaseFlagged(b, f)) }, '释放'))))));
 }
 
+// ───────── 关联问题：审核中发现的历史遗留、非本次引入的问题（记录页与批次面板共用） ─────────
+function renderRelatedPanel(items, { onFix, onIgnore }) {
+  if (!items?.length) return null;
+  const open = items.filter((x) => !x.decided);
+  const high = open.filter((x) => x.level === 'high').length;
+  const fields = (x) => [['影响', x.impact], ['依据', x.evidence], ['建议方案', x.plan], ['修改风险', x.risk]].filter(([, v]) => v);
+  return h('div', { class: 'flag-panel related' + (open.length ? '' : ' resolved') },
+    h('div', { class: 'row between', style: 'gap:8px;flex-wrap:wrap' },
+      h('div', { class: 'section-t', style: 'margin:0' }, open.length ? `关联问题（${open.length} 条待拍板${high ? `，高危 ${high} 条` : ''}）` : `关联问题（${items.length} 条已处理）`),
+      h('small', { style: 'color:var(--text-3)' }, '非本次引入，不影响本次完成；由你决定是否继续修改')),
+    items.map((x) => h('div', { class: 'flag-item' },
+      h('div', { style: 'flex:1;min-width:240px' },
+        h('div', { class: 'row', style: 'gap:6px;flex-wrap:wrap' },
+          h('span', { class: 'chip ' + (x.level === 'high' ? 'err' : '') }, x.level === 'high' ? '高危' : '一般'),
+          h('b', {}, x.title),
+          x.key ? h('span', { class: 'chip mono' }, x.key) : null,
+          x.decided ? h('span', { class: 'chip ok' }, x.decided === 'fix' ? '已继续修改' : '不处理') : null),
+        x.location ? h('div', { class: 'note mono', style: 'word-break:break-all' }, x.location) : null,
+        h('details', { open: !x.decided && x.level === 'high' }, h('summary', { style: 'cursor:pointer;font-size:12.5px;color:var(--text-2);margin-top:4px' }, '影响与建议方案'),
+          fields(x).map(([label, v]) => h('div', { class: 'why' }, h('b', {}, `${label}：`), v))),
+        x.decisionNote ? h('div', { class: 'note' }, `拍板意见：${x.decisionNote}`) : null),
+      x.decided ? null : h('div', { class: 'wf-actions' },
+        h('button', { class: 'btn small primary', onclick: guard(() => onFix(x)) }, '继续修改'),
+        h('button', { class: 'btn small', onclick: guard(() => onIgnore(x)) }, '不处理')))));
+}
+
+function renderBatchRelated(b) {
+  const onDone = async () => { BATCHES.set(b.batchId, await call('batch:status', { cwd: b.cwd, batchId: b.batchId })); renderBatches(); };
+  const args = (x) => ({ cwd: b.cwd, runId: x.runId, issue: x, onDone });
+  const panel = renderRelatedPanel(b.relatedIssues, { onFix: (x) => openRelatedFixModal(args(x)), onIgnore: (x) => ignoreRelatedIssue(args(x)) });
+  return panel ? h('div', { style: 'margin-top:8px' }, panel) : null;
+}
+
+/** 继续修改一条关联问题：新开一次运行，默认沿用原记录的分支与推送设置，不回写 Jira */
+async function openRelatedFixModal({ cwd, runId, issue, onDone }) {
+  const info = await call('runs:relatedInfo', cwd, runId);
+  const noteArea = h('textarea', { rows: 3, placeholder: '可选：调整方案或限定范围；不填则按建议方案修改' });
+  const auto = h('input', { type: 'checkbox', checked: info.autoApprove });
+  const postBox = makePostBox(info.post);
+  const dirty = info.dirtyRepos.length > 0;
+  const okBtn = h('button', { class: 'btn primary', disabled: dirty, onclick: guard(async () => {
+    okBtn.disabled = true; okBtn.textContent = '启动中…';
+    try {
+      const res = await call('run:decideRelated', { cwd, runId, id: issue.id, action: 'fix', note: noteArea.value.trim(), autoApprove: auto.checked, post: postBox.get() });
+      m.close();
+      await onDone();
+      onJob(res.started.job); go('run'); selectJob(res.started.job.id);
+      toast(`已开始修改：${issue.title}`);
+    } catch (e) {
+      okBtn.disabled = false; okBtn.textContent = '开始修改';
+      throw e;
+    }
+  }) }, '开始修改');
+  const m = openModal({
+    title: '继续修改关联问题', wide: true,
+    body: [
+      dirty ? h('div', { class: 'dc-warn' }, `⚠ 原记录在 ${info.dirtyRepos.map((x) => x.name).join('、')} 还有未提交的代码改动，请先在记录详情点「建分支 / 提交」完成本地提交。`) : null,
+      h('div', { class: 'dc-box' }, h('b', {}, issue.title), issue.plan ? h('div', { class: 'dc-pre' }, `建议方案：${issue.plan}`) : null),
+      h('p', { class: 'hint' }, '会新开一次运行，重新定位后只修改这一个问题；原记录和原 Jira 单不受影响。'),
+      h('label', { class: 'field' }, h('span', {}, '你的意见（可选）'), noteArea),
+      h('label', { class: 'check' }, auto, ' 无人值守（自动通过拍板）'),
+      h('div', { class: 'section-t' }, '完成后'), postBox.box,
+    ].filter(Boolean),
+    footer: [h('button', { class: 'btn', onclick: () => m.close() }, '取消'), okBtn],
+  });
+}
+
+async function ignoreRelatedIssue({ cwd, runId, issue, onDone }) {
+  const ans = await dialog({
+    title: '不处理这条关联问题', text: `${issue.title}。只做标记，不修改代码，也不写入 Jira。`, input: '原因（可选）',
+    buttons: [{ label: '取消', value: null }, { label: '不处理', value: 'ok', cls: 'primary' }],
+  });
+  if (!ans) return;
+  await call('run:decideRelated', { cwd, runId, id: issue.id, action: 'ignore', note: ans.text });
+  await onDone();
+  toast('已标记不处理');
+}
+
 function renderBatches() {
   const panel = $('#batch-panel'), box = $('#batch-list');
   if (!panel || !box) return;
@@ -760,7 +838,8 @@ function renderBatches() {
       b.integration?.skipped ? h('div', { style: 'font-size:12px;color:var(--warn);margin-top:4px' }, `⚠ ${b.integration.note || '未做批次回归（未配置测试命令）'}`) : null,
       groupsRow,
       b.pendingDecisions?.length ? renderDecisionList(b) : null,
-      renderFlaggedList(b));
+      renderFlaggedList(b),
+      renderBatchRelated(b));
   };
   const visible = all.filter((b) => !b.archived);
   if (!visible.length) box.append(h('div', { style: 'font-size:12.5px;color:var(--text-3)' }, '没有进行中或未归档的批次'));
@@ -1355,7 +1434,8 @@ async function loadHistory() {
     box.append(h('div', { class: 'wf-item' + (HS.cur === r.id ? ' active' : ''), onclick: (e) => { box.querySelectorAll('.wf-item').forEach((x) => x.classList.remove('active')); e.currentTarget.classList.add('active'); openRun(r.id); } },
       h('div', { class: 'n' }, new Date(r.startedAt || r.id.replace(/T(\d+)-(\d+)-(\d+)/, 'T$1:$2:$3Z')).toLocaleString(),
         h('span', { class: `st-badge ${sb.cls}` }, sb.text),
-        r.parentRunId ? h('span', { class: 'chip acc' }, r.handoffKey ? `↳ 拍板 ${r.handoffKey}` : '↳ 增量承接') : null),
+        r.parentRunId ? h('span', { class: 'chip acc' }, r.handoffKey ? `↳ 拍板 ${r.handoffKey}` : '↳ 增量承接') : null,
+        r.unresolvedRelated ? h('span', { class: 'chip' }, `关联问题 ${r.unresolvedRelated}`) : null),
       h('div', { class: 'd' }, `${r.workflow || ''} · ${r.task}`)));
   }
 }
@@ -1399,7 +1479,8 @@ async function openRun(id) {
         ['failed', 'stopped', 'running', 'awaiting-approval'].includes(run.status) ? h('button', { class: 'btn primary', onclick: guard(() => openResume(run)) }, '继续执行') : null,
         canFollowUp ? h('button', { class: 'btn primary', onclick: guard(() => openFollowUpModal(run)) }, '带意见增量修改') : null,
         h('button', { class: 'btn', onclick: () => { $('#run-task').value = run.task; lsSet('task', run.task); $('#run-cwd').value = S.cwd; go('run'); } }, '用这个需求再跑一次'))),
-    flaggedItems.length ? renderRunFlaggedPanel(run, flaggedItems) : (hasGenericFlag ? renderGenericDecisionPanel(run) : null),
+    flaggedItems.length ? renderRunFlaggedPanel(run, flaggedItems) : (hasGenericFlag ? renderGenericDecisionPanel(run) : ''),
+    renderRunRelated(run) || '',
     h('div', { class: 'kv' }, h('div', {}, '工作流'), h('div', {}, run.workflow), h('div', {}, '开始'), h('div', {}, run.startedAt ? new Date(run.startedAt).toLocaleString() : '-'),
       h('div', {}, '结束'), h('div', {}, run.endedAt ? new Date(run.endedAt).toLocaleString() : '-'),
       run.parentRunId ? h('div', {}, '承接自') : null,
@@ -1450,6 +1531,14 @@ function renderDecisionContextBox(dc, item = null, { showQuestion = true } = {})
       h('div', { class: 'dc-files' }, commits.map((c) => h('code', {}, `${c.repo}@${c.branch || '-'} ${String(c.commit || '').slice(0, 8)}${c.pushed ? ' (已推)' : ''}`)))));
   }
   return h('div', { class: 'dc-box' }, parts);
+}
+
+/** 记录页：本次审核记录的关联问题 */
+function renderRunRelated(run) {
+  const cwd = S.cwd;
+  const onDone = async () => { await loadHistory(); await openRun(run.id); };
+  const args = (x) => ({ cwd, runId: run.id, issue: x, onDone });
+  return renderRelatedPanel(run.relatedIssues, { onFix: (x) => openRelatedFixModal(args(x)), onIgnore: (x) => ignoreRelatedIssue(args(x)) });
 }
 
 /** 记录页：非 Jira 待拍板 / awaiting-approval 通用拍板面板 */

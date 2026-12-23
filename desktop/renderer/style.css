@@ -289,7 +289,7 @@ textarea { resize: vertical; line-height: 1.5; }
 .st-badge.running { background: var(--accent-soft); color: var(--accent); }
 .kv { display: grid; grid-template-columns: 90px 1fr; gap: 6px 12px; font-size: 13px; }
 .flag-panel { border: 1px solid var(--warn); background: var(--panel-2); border-radius: 10px; padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
-.flag-panel.resolved { border-color: var(--line); }
+.flag-panel.resolved, .flag-panel.related { border-color: var(--line); }
 .flag-item { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; padding-top: 8px; border-top: 1px solid var(--line); }
 .flag-item:first-of-type { padding-top: 0; border-top: none; }
 .flag-item .why { font-size: 13px; color: var(--text); margin-top: 4px; white-space: pre-wrap; }

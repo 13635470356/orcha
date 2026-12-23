@@ -32,7 +32,8 @@
 // 工作流字段：autoAfter（顶层步骤 id，通过后进入自动执行阶段）, models（角色/工具默认模型映射）, expectModel, budget, branch, lean, maxToolOutput（lean 的 claude 步骤单次命令输出上限，字符）
 // 运行状态：running | done | done-arbitrated（AI 拍板通过，照常执行完整收尾）| done-flagged（无人值守非批次审核仲裁升级未触红线，或审核产出 [[JIRA]] 需拍板单，照常收尾并标记待拍板）| done-unmet | awaiting-approval（升级人工拍板，可续跑）| failed | stopped
 // 收尾 post：{ push, jira, autoBranch?, branch? }（postrun.normalizePost，旧 commit → push）；完成类状态一律本地提交，push 时再拉取推送；done-unmet 只本地提交
-// 审核类步骤（被 reviewedBy 指向）输出的 [[JIRA]]「KEY 需拍板/未修复」累积到 ctx.jiraHolds，收尾时只降级不升级
+// 审核类步骤（被 reviewedBy 指向）输出的 [[JIRA]]「KEY 需拍板/未修复」累积到 ctx.jiraHolds，收尾时只降级不升级；
+// 输出的 [[RELATED]] 关联问题（非本次引入）存到 related-issues.json，不影响状态，见 related-issues.js
 // 续跑：起点前缺少输出且无跳过记录的顶层 agent 步骤先补跑（log 记 backfill）
 // stopReason：user-stop | app-exit | crash | timeout | provider-drift | budget | quota（限额重置时间超过 quotaMaxWaitMin，默认 60 分钟）
 // 额外代码目录 = 工作流 dirs + 运行时 inputs.dirs + 步骤 dirs：通过工具的 dirArgs 授权访问，并写进提示词
@@ -48,6 +49,7 @@ import { resolveTargetRepos } from './repo-lock.js';
 import { refreshTaskBranches, describeBranchPlan, findRepoState, findBlockedNeeds } from './branch-preflight.js';
 import { checkPostOptions, runPostActions, resolveBranchPlan, prepareBranchesForBaselines, collectJiraKeys, parseJiraHolds, normalizePost, extractDecisionContext, writeDecisionHandoffDoc } from './postrun.js';
 import * as J from './jira.js';
+import { stripRelatedBlock, recordRelatedIssues, loadRelatedIssues, RELATED_FORMAT } from './related-issues.js';
 import { createStreamHandler, hasStreamParser, isNoisyStreamEvent, makeTokens } from './stream.js';
 
 export { isNoisyStreamEvent };
@@ -141,7 +143,7 @@ export function extractSection(text, heading) {
  * 标题下没有内容的段忽略；一段都没有时返回空串（调用方回退注入全文）
  */
 export function extractMustFix(text) {
-  const lines = String(text || '').split(/\r?\n/);
+  const lines = stripRelatedBlock(text).split(/\r?\n/);
   // 去掉行首的缩进、markdown #、加粗 ** 和“一、”这类中文章节序号，便于识别段标签
   const strip = (l) => l.replace(/^\s*(?:#+\s*)?(?:\*\*)?(?:[一二三四五六七八九十]+[、.．]\s*)?/, '');
   const headLevel = (l) => (l.match(/^\s*(#+)\s/) || [null, ''])[1].length;
@@ -1519,7 +1521,7 @@ export const DEFAULT_REDLINE_KEYWORDS = ['退款', '扣款', '支付', '金额',
 
 /** 从审查输出里提取【必须修改】/【必须修复】/【P0/P1】条目作为 blockers */
 export function extractBlockers(text) {
-  const s = String(text || '').trim();
+  const s = stripRelatedBlock(text).trim();
   if (!s) return '';
   const m = s.match(/【(?:必须修改|必须修复|P0\/P1[^】]*)】([\s\S]*?)(?=\n\s*【|\n\s*VERDICT:|$)/);
   if (m && m[1].trim()) return m[1].trim().slice(0, 3000);
@@ -1606,6 +1608,7 @@ async function runArbiter(step, ctx, env, { blockers, reviewOut, authorOut, auth
     `【裁决规则】`,
     `- 审核意见并非天然正确：若产出方给出了带代码/需求依据的「未采纳/不认同」反驳，请客观评判双方分歧——审核误判的条目单条判 ACCEPT（无须修复），若全部剩余阻断项均为误判或可接受风险，最终结论行必须输出 ARBITER: APPROVE_WITH_RISKS；属业务口径分歧则判 ESCALATE 并输出 ARBITER: ESCALATE；`,
     `- 对每条剩余阻断项逐条给出：ACCEPT（可接受风险并写明缓解措施）、FIX（必须再修一轮，仅限局部可闭环问题；注意额外修一轮最多只能用一次${extraUsed ? '，且本次已用过，不可再选 ONE_MORE_ROUND' : ''}）或 ESCALATE（触及红线或无法把握，升级给人）；`,
+    `- 剩余阻断项如果是历史遗留、非本次改动引入，且不影响本次任务完成，单条判 ACCEPT，不要求修复；并在结论行之前按下面格式逐条列出，交给人另行拍板（没有就不输出）：\n${RELATED_FORMAT}`,
     `- 最后一行必须独占一行输出以下三种之一：`,
     `  ARBITER: APPROVE_WITH_RISKS`,
     `  ARBITER: ONE_MORE_ROUND`,
@@ -1991,7 +1994,10 @@ async function runOne(step, ctx, env, depth, inLane = false, siblings = null) {
     if (guard?.note) out = `${out}\n\n${guard.note}`;
     ctx.steps[step.id] = { output: out, outputs: { [id]: out } };
     artifactFromOutput(env, step, out);
-    if (isReviewTarget(env.wf, step.id)) mergeJiraHolds(env, ctx, out);
+    if (isReviewTarget(env.wf, step.id)) {
+      mergeJiraHolds(env, ctx, out);
+      recordRelatedIssues(env.runDir, step.id, out);
+    }
     if (step.repoGate && !env.dryRun) {
       // 停下时下一步记为实现步，处理好分支后续跑直接沿用这次定位
       const next = siblings?.[siblings.indexOf(step) + 1]?.id;
@@ -2170,6 +2176,7 @@ async function runOne(step, ctx, env, depth, inLane = false, siblings = null) {
             const extraUsed = !!ctx.loopState?.[loopKey]?.arbiterExtraUsed;
             const arb = await runArbiter(step, ctx, env, { blockers, reviewOut, authorOut, authorTools, rounds: k, extraUsed });
             const at = new Date().toISOString();
+            recordRelatedIssues(env.runDir, `${step.id}-arbiter`, arb.output, { append: true });
             env.arbiter = { step: step.id, tool: arb.tool, verdict: arb.verdict, rounds: k, blockers, reason: arb.reason || undefined, redlineHits: arb.redlineHits?.length ? arb.redlineHits : undefined, output: arb.output, at };
             env.log.push({ step: step.id, arbiter: arb.verdict, tool: arb.tool, reason: arb.reason || undefined, at });
             saveRun(env);
@@ -2690,6 +2697,11 @@ export async function runWorkflow(wf, { task, inputs, cfg, cwd, ui, dryRun = fal
     }
     const flaggedKeys = env.postResult?.flagged?.map((f) => f.key) || env.flaggedJiraKeys.map((f) => f.key);
     const reviewFailed = !!env.flagged?.length;
+    const related = loadRelatedIssues(runDir).filter((x) => !x.decided);
+    if (related.length) {
+      const high = related.filter((x) => x.level === 'high').length;
+      ui.event('info', { level: 'warn', text: `审核记录了 ${related.length} 条关联问题${high ? `（高危 ${high} 条）` : ''}，非本次引入，不影响本次完成；可在记录页或用 orcha run related ${path.basename(runDir)} 逐条决定是否修改` });
+    }
     ui.event('done', { runDir, status: env.status, unmet: hardUnmet.length > 0, arbitrated: env.status === 'done-arbitrated', flagged: env.status === 'done-flagged', flaggedKeys, reviewFailed });
     return {
       ok: true, status: env.status, runDir, unmet: hardUnmet.length > 0, arbitrated: env.status === 'done-arbitrated',

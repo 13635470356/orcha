@@ -9,6 +9,7 @@ import { acquireRepoLocks, pidAlive } from './repo-lock.js';
 import { prepareTaskBranches } from './branch-preflight.js';
 import { batchDirOf, loadBatchManifest, saveBatchManifest } from './batch-state.js';
 import { getProtectedBranches, pushBatchRepos, publishBatchJira } from './postrun.js';
+import { stripRelatedBlock } from './related-issues.js';
 
 const NEGATIVE = /不要|不用|不需要|不必|别|勿|暂不|除了|除外|不推|不回写|不流转/;
 const WANTS_JIRA = /回写|流转|jira/i;
@@ -66,7 +67,7 @@ function collectCommits({ run, runDir, key, note, manifest }) {
   };
   const describe = (steps) => ({
     summary: String(steps['fix-opus']?.output || steps.fix?.output || steps.impl?.output || '').slice(0, 4000),
-    verification: String(steps.review?.output || '').slice(0, 2000),
+    verification: stripRelatedBlock(steps.review?.output).slice(0, 2000),
   });
   const pick = (c) => ({ repo: c.repo, commit: c.commit, branch: c.branch || '', files: c.files || [] });
   if (manifest) {

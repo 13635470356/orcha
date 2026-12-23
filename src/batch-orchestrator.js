@@ -16,6 +16,7 @@ import { killTree } from './proc.js';
 import { runLightDraftCall } from './runner.js';
 import { getProtectedBranches, pushBatchRepos, publishBatchJira, normalizePost, buildHandoffPayload } from './postrun.js';
 import { computeBatchStats } from './stats.js';
+import { stripRelatedBlock, loadRelatedIssues, dedupeRelatedIssues, preserveRelatedRun } from './related-issues.js';
 import {
   resolveTargetRepos, acquireRepoLocks, persistBlockedRecoveryLocks, inspectRepoLock,
   recoverRepoLock, findUndeclaredRepos, pidAlive,
@@ -622,8 +623,11 @@ export class BatchOrchestrator {
     const flaggedIssues = manifest.groups.flatMap((g) => g.keys
       .filter((k) => g.issueOutcomes?.[k]?.status === 'flagged')
       .map((k) => ({ key: k, groupId: g.id, reason: g.issueOutcomes[k].reason || '', decided: g.issueOutcomes[k].decided || '' })));
+    // 各组审核记录的关联问题（非本次引入，不影响批次完成）：供批次面板逐条拍板
+    const relatedIssues = manifest.groups.flatMap((g) => dedupeRelatedIssues(g.runIds
+      .flatMap((runId) => loadRelatedIssues(path.join(manifest.cwd, '.orcha', 'runs', runId)).map((x) => ({ ...x, runId, groupId: g.id })))));
     return {
-      ...manifest, usage, pendingDecisions: pendingDecisionGroups(manifest).map((g) => g.id), flaggedIssues,
+      ...manifest, usage, relatedIssues, pendingDecisions: pendingDecisionGroups(manifest).map((g) => g.id), flaggedIssues,
       archiveBlock: this._archiveBlock(manifest), deleteBlock: this._deleteBlock(manifest), // 不能归档/删除的原因，空串表示可以
     };
   }
@@ -1296,6 +1300,9 @@ export class BatchOrchestrator {
       const rid = path.basename(jobResult.runDir);
       if (!group.runIds.includes(rid)) group.runIds.push(rid);
       this._collectFacts(manifest, jobResult.runDir);
+      // 独立分支模式的运行目录会随 worktree 清理，有关联问题的记录另存到项目目录，之后才能查看和拍板
+      try { preserveRelatedRun(jobResult.runDir, path.join(manifest.cwd, '.orcha', 'runs', rid)); }
+      catch (e) { manifest.publish.notes.push(`[关联问题] ${group.id} 的记录没有保存成功：${e.message}`); }
     }
     group.postResult = jobResult.postResult || null;
 
@@ -1657,7 +1664,7 @@ export class BatchOrchestrator {
               try {
                 const run = JSON.parse(fs.readFileSync(rf, 'utf8'));
                 groupSummary = String(run.ctx?.steps?.impl?.output || Object.values(run.ctx?.steps || {})[0]?.output || '').slice(0, 4000);
-                verification = String(run.ctx?.steps?.review?.output || '').slice(0, 2000);
+                verification = stripRelatedBlock(run.ctx?.steps?.review?.output).slice(0, 2000);
               } catch { /* ignore */ }
             }
           }

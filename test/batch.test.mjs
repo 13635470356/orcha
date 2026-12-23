@@ -256,7 +256,7 @@ process.stdin.on('end', () => {
       '【备注】', '已修复 ' + k,
     ].join('\\n');
   } else if (isReview) {
-    out = '【P0/P1 阻断问题】\\n无\\n【建议】\\n无\\n【无法验证的风险】\\n无\\nVERDICT: PASS';
+    out = '【P0/P1 阻断问题】\\n无\\n【建议】\\n无\\n【无法验证的风险】\\n无\\n' + (process.env.RELATED_BLOCK || '') + 'VERDICT: PASS';
   } else {
     const m = prompt.match(/## 本组待处理 Jira 单子[\\s\\S]*?(?=\\n## )/);
     const groupKeys = m ? [...new Set((m[0].match(/WUYE-\\d+/g) || []))] : keys.slice(0, 1);
@@ -844,6 +844,7 @@ const testWf = {
   };
 
   const mgr = new JobManager({ makeUi: () => ({ event: () => {}, approve: async () => ({ decision: 'y' }), answer: async () => 'auto', confirm: async () => true, choose: async ({ options }) => options[0].key, pickFile: async () => null, interactive: async () => 0, defer: async () => {} }) });
+  process.env.RELATED_BLOCK = '[[RELATED]]\n### 旧的导出越权\n- 级别：高危\n- 位置：old.js:1\n- 依据：diff 未改到\n- 方案：补鉴权\n[[/RELATED]]\n';
   const plan = await mgr.batches.planBatch({ cwd: dir, workflow: wfFile, task: '修复 WUYE-301 WUYE-302 WUYE-303', post: { push: true, jira: true }, branchMode: 'isolated' });
   const started = await mgr.batches.startBatch({
     cwd: dir, planId: plan.planId, planVersion: plan.version, workflow: wfFile,
@@ -851,11 +852,23 @@ const testWf = {
     integrationTestCmd: `node -e "const fs=require('fs'); if(!fs.existsSync('WUYE-301.txt')||!fs.existsSync('WUYE-302.txt')||!fs.existsSync('WUYE-303.txt')) process.exit(1);"`,
   });
   const stIso = await started._promise;
+  delete process.env.RELATED_BLOCK;
   check('9a 独立分支按依赖传播并在临时集成 worktree 验证全部产物后合入并发布',
     stIso.status === 'complete' && stIso.integration.status === 'passed' && stIso.publish.status === 'complete'
     && fs.existsSync(path.join(dir, 'WUYE-301.txt')) && fs.existsSync(path.join(dir, 'WUYE-302.txt')) && fs.existsSync(path.join(dir, 'WUYE-303.txt'))
     && sh(bare, 'rev-parse', 'test/V20261215') === sh(dir, 'rev-parse', 'HEAD'),
     `status=${stIso.status} integ=${stIso.integration.status} pub=${stIso.publish.status} ev=${JSON.stringify(stIso.integration.evidence)}`);
+
+  // 9a2. 关联问题不影响批次完成与 Jira 流转；组运行目录随 worktree 清理后仍能查看和拍板
+  const related = stIso.relatedIssues;
+  const relDir = path.join(dir, '.orcha', 'runs', related[0]?.runId || '-');
+  let fixArgs = null;
+  await PR.decideRelatedIssue(relDir, { id: related[0]?.id, action: 'fix', cfg: CFG.loadConfig(), onFix: (x) => { fixArgs = x; return { jobId: 'j' }; } });
+  const stRel = mgr.batches.getBatchStatus(dir, stIso.batchId);
+  check('9a2 关联问题：批次照常完成并流转，记录另存到项目目录，拍板后状态视图同步',
+    related.length === stIso.groups.length && related.every((x) => x.level === 'high' && x.groupId) && mockState.issues['WUYE-303'].status === '开发联测'
+    && fixArgs?.post.push === true && fixArgs.post.jira === false && !fixArgs.post.branch && stRel.relatedIssues[0].decided === 'fix' && stRel.status === 'complete',
+    JSON.stringify({ related, post: fixArgs?.post, jira: mockState.issues['WUYE-303'].status }));
 
   // 9b. 独立分支集成冲突：保留冲突证据与 worktree，阻止完成与发布
   const { dir: dirC, bare: bareC } = setupRepo('batchIsoConflict', 'test/V20261215');

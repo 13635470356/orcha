@@ -4,6 +4,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import * as J from './jira.js';
 import { computeConfigFingerprint, loadBatchManifest } from './batch-state.js';
+import { stripRelatedBlock } from './related-issues.js';
 
 // ───────── 1. 筛选条件归一化与零 JQL 发现 ─────────
 
@@ -1336,7 +1337,7 @@ export async function extractRemainingKeysFromRun(runDir, cfg = {}, { signal = n
   // 读取各步骤输出文本
   const stepTexts = [];
   for (const s of Object.values(run.ctx?.steps || {})) {
-    if (s?.output) stepTexts.push(String(s.output));
+    if (s?.output) stepTexts.push(stripRelatedBlock(s.output));
   }
   if (!stepTexts.length) {
     for (const c of run.calls || []) {

@@ -6,7 +6,8 @@ import { runWorkflow, resolveTool, runLightDraftCall } from './runner.js';
 import { createCliUi, c } from './ui-cli.js';
 import { computeStats, fmtTokens } from './stats.js';
 import { inspectSkills } from './skills.js';
-import { normalizePost, decideFlaggedIssue, inheritRunPost, getProtectedBranches } from './postrun.js';
+import { normalizePost, decideFlaggedIssue, decideRelatedIssue, inheritRunPost, getProtectedBranches } from './postrun.js';
+import { loadRelatedIssues } from './related-issues.js';
 
 const HELP = `
 orcha — 本机 AI 编程 CLI 编排器
@@ -27,6 +28,8 @@ orcha — 本机 AI 编程 CLI 编排器
                                     --dir 可多次：项目目录之外、子 agent 需要读写的代码目录（如前端、后端仓库）
   orcha run decide <runId> <单号> accept|rerun|dismiss [--note "确认意见"] [--relocate] [--impl-model sonnet|opus] [--cwd 路径]
                                     处理单次运行记录里的待拍板 Jira 单（accept 认可并补写 Jira；rerun 默认复用前序定位跳过 locate 增量修改，加 --relocate 可强制重新定位；dismiss 标记已人工处理）
+  orcha run related <runId> [<编号> fix|ignore] [--note "意见"] [--cwd 路径]
+                                    查看审核记录的关联问题（非本次引入，不影响完成）；fix 新开一次运行修改（重新定位，默认不回写 Jira），ignore 不处理
   orcha batch list|status|resume|cancel|publish|waive [batchId] [--cwd 路径] [--reason "依据"] [--scope "未验证范围"]
   orcha batch decide <batchId> <组id> accept|rerun|drop [--note "拍板意见"]   处理无人值守批次搁置的待拍板组
   orcha batch release <batchId> <单号>   释放审核标为需拍板的单子（人工已核对，之后的批次不再扣留它）
@@ -76,6 +79,26 @@ function postFromOpts(opts) {
   else if (typeof opts.branch === 'string' && opts.branch.trim()) { post.autoBranch = true; post.branch = opts.branch.trim(); }
   else if (opts.branch) post.autoBranch = true;
   return normalizePost(post);
+}
+
+/** 读取项目里的一条运行记录（兼容旧版 .aiflow 目录） */
+function readRunRecord(cwd, runId) {
+  const dirs = ['.orcha', '.aiflow'].map((d) => path.join(cwd, d, 'runs', path.basename(runId)));
+  const runDir = dirs.find((d) => fs.existsSync(d)) || dirs[0];
+  const runFile = path.join(runDir, 'run.json');
+  if (!fs.existsSync(runFile)) throw new Error(`找不到运行记录：${runFile}`);
+  return { runDir, run: JSON.parse(fs.readFileSync(runFile, 'utf8')) };
+}
+
+function printRelatedIssues(list) {
+  if (!list.length) { console.log('这条记录没有关联问题'); return; }
+  for (const x of list) {
+    const state = x.decided === 'fix' ? '已继续修改' : x.decided === 'ignore' ? '不处理' : '待拍板';
+    console.log(`${c.bold(x.id)} ${x.level === 'high' ? c.red('[高危]') : '[一般]'} ${x.title}${x.key ? ` (${x.key})` : ''} · ${state}`);
+    for (const [label, value] of [['位置', x.location], ['影响', x.impact], ['依据', x.evidence], ['方案', x.plan], ['风险', x.risk]]) {
+      if (value) console.log(c.dim(`   ${label}：${value.replace(/\n/g, '\n         ')}`));
+    }
+  }
 }
 
 async function runCli(wf, opts) {
@@ -170,13 +193,7 @@ export async function main(argv) {
           implModel = m;
         }
         const skipLocate = !opts.relocate;
-        const cleanId = path.basename(runId);
-        const curDir = path.join(rcwd, '.orcha', 'runs', cleanId);
-        const legacyDir = path.join(rcwd, '.aiflow', 'runs', cleanId);
-        const runDir = fs.existsSync(curDir) ? curDir : (fs.existsSync(legacyDir) ? legacyDir : curDir);
-        const runFile = path.join(runDir, 'run.json');
-        if (!fs.existsSync(runFile)) throw new Error(`找不到运行记录：${runFile}`);
-        const rawRun = JSON.parse(fs.readFileSync(runFile, 'utf8'));
+        const { runDir, run: rawRun } = readRunRecord(rcwd, runId);
         const wfRef = rawRun.workflowFile && fs.existsSync(rawRun.workflowFile) ? rawRun.workflowFile : (rawRun.workflow || 'quick');
         const wf = action === 'rerun' ? loadWorkflow(rcwd, wfRef) : (() => { try { return loadWorkflow(rcwd, wfRef); } catch { return null; } })();
         const ui = createCliUi();
@@ -207,6 +224,25 @@ export async function main(argv) {
             cfg, cwd: rcwd, dryRun: !!opts['dry-run'], autoApprove: useAuto, post: usePost,
           });
         }
+        break;
+      }
+      if (pos[1] === 'related') {
+        const rcwd = path.resolve(opts.cwd || cwd);
+        const [, , runId, id, action] = pos;
+        if (!runId || (id && !action)) throw new Error('用法：orcha run related <runId> [<编号> fix|ignore] [--note "意见"] [--cwd 路径]');
+        const { runDir, run } = readRunRecord(rcwd, runId);
+        if (!id) { printRelatedIssues(loadRelatedIssues(runDir)); break; }
+        let start = null;
+        const res = await decideRelatedIssue(runDir, {
+          id, action, cfg, note: typeof opts.note === 'string' ? opts.note : '',
+          post: opts.push || opts.jira || opts.branch || opts['no-branch'] ? postFromOpts(opts) : null,
+          onFix: (x) => {
+            const wf = loadWorkflow(rcwd, run.workflowFile && fs.existsSync(run.workflowFile) ? run.workflowFile : run.workflow);
+            start = () => runCli(wf, { task: x.task, inputs: x.inputs, handoff: x.handoff, cfg, cwd: rcwd, autoApprove: opts.yes ? true : !!run.autoApprove, post: x.post });
+          },
+        });
+        console.log(c.green(`✔ ${id}「${res.item.title}」：${action === 'fix' ? '开始新的运行进行修改' : '已标记不处理'}`));
+        if (start) await start();
         break;
       }
       const wf = loadWorkflow(cwd, pos[1] || 'team');
@@ -245,6 +281,11 @@ export async function main(argv) {
           if (finalState.decisionNote) console.log(c.yellow(`待拍板：${finalState.decisionNote}（用 orcha batch decide ${finalState.batchId} <组id> accept|rerun|drop 处理）`));
           const flagged = (finalState.flaggedIssues || []).filter((f) => !f.decided && !(finalState.pendingDecisions || []).includes(f.groupId));
           if (flagged.length) console.log(c.yellow(`需拍板单（只评论、未回写流转）：${flagged.map((f) => f.key).join('、')}（人工核对后用 orcha batch release ${finalState.batchId} <单号> 释放，否则后续批次会扣留它）`));
+          const related = (finalState.relatedIssues || []).filter((x) => !x.decided);
+          if (related.length) {
+            console.log(c.yellow(`审核记录了 ${related.length} 条关联问题（非本次引入，不影响完成；用 orcha run related <runId> 查看和拍板）：`));
+            for (const x of related) console.log(`  ${x.level === 'high' ? c.red('[高危]') : '[一般]'} ${x.title}（${x.runId} ${x.id}）`);
+          }
           if (!['complete', 'done-partial'].includes(finalState.status)) process.exitCode = 1;
         } else {
           console.log(c.dim(r.reason));
