@@ -108,7 +108,7 @@ check('extractJiraKeys 无前缀', J.extractJiraKeys('WUYE-1', []).length === 0)
   check('A post.md 与备份', fs.existsSync(path.join(env.runDir, 'post.md')) && fs.existsSync(path.join(env.runDir, 'jira', 'WUYE-1.cause-backup.txt')));
 }
 
-// 场景 B：master 保护分支：只本地提交，不推送；Jira 停在已解决
+// 场景 B：master 保护分支：只本地提交，不推送；要求推送却没推上去，Jira 只回写内容、不流转状态
 {
   const { dir, bare } = setupRepo('B', 'master');
   addIssue('WUYE-2');
@@ -118,7 +118,8 @@ check('extractJiraKeys 无前缀', J.extractJiraKeys('WUYE-1', []).length === 0)
   const c = r.commit[0];
   check('B 本地提交', !!c.commit && !c.pushed && /保护分支/.test(c.pushSkipped || ''), c.pushSkipped || c.error);
   check('B 远端未变', sh(bare, 'rev-parse', 'master') !== c.commit);
-  check('B Jira 停在已解决', issues['WUYE-2'].status === '已解决', issues['WUYE-2'].status);
+  check('B 没推上去时 Jira 不流转状态', issues['WUYE-2'].status === '处理中', issues['WUYE-2'].status);
+  check('B Jira 仍回写了内容', !!issues['WUYE-2'].comments.length, issues['WUYE-2'].comments);
 }
 
 // 场景 C：拉取冲突 → merge --abort，不推送，仓库无残留合并状态
@@ -704,6 +705,20 @@ process.stdin.on('end', () => {
     await decideFlaggedIssue(r.runDir, { key: 'WUYE-61', action: 'accept', cfg: cfg(), draft: goodDraft });
   } catch (e) { dupErr = e.message; }
   check('DF1 已处理单子拒绝重复拍板', /已处理/.test(dupErr), dupErr);
+
+  // DF1b：意见只要求回写、原任务没勾推送：不推送；已回写过的其它单不受影响
+  addIssue('WUYE-63'); addIssue('WUYE-64');
+  Object.assign(issues['WUYE-63'], { status: '开发联测', cause: '人工写的原因' });
+  const dfb = setupRepo('DFb', 'feature/h4');
+  sh(dfb.dir, 'commit', '-q', '--allow-empty', '-m', 'WUYE-64 修复');
+  const dfbDir = path.join(root, 'dfb', '.orcha', 'runs', 'r');
+  fs.mkdirSync(dfbDir, { recursive: true });
+  fs.writeFileSync(path.join(dfbDir, 'run.json'), JSON.stringify({
+    id: 'r', task: 'WUYE-63 WUYE-64', status: 'done-flagged', post: { push: false, jira: true }, ctx: { steps: {} }, flaggedJiraKeys: [{ key: 'WUYE-64', why: 'x' }],
+    postResult: { commit: [{ repo: 'DFb', dir: dfb.dir, files: ['a.txt'], branch: 'feature/h4', commit: sh(dfb.dir, 'rev-parse', 'HEAD'), pushed: false }], jira: [{ key: 'WUYE-63', written: true, status: '开发联测' }], jiraSummary: { keys: ['WUYE-63'] } },
+  }));
+  const only = await decideFlaggedIssue(dfbDir, { key: 'WUYE-64', action: 'rerun', note: '回写 jira 即可', cfg: cfg(), draft: goodDraft });
+  check('DF1b 只要求回写：不推送、停在已解决、不覆盖已写过的单', only.action === 'deliver' && issues['WUYE-64'].status === '已解决' && issues['WUYE-63'].cause === '人工写的原因' && sh(dfb.dir, 'log', '--format=%s', '@{u}..HEAD') === 'WUYE-64 修复', JSON.stringify([only.action, issues['WUYE-64'].status, issues['WUYE-63'].cause, sh(dfb.dir, 'log', '--format=%s', '@{u}..HEAD')]));
 
   // DF2：仅本地提交（未推送）时 accept 补写停留在「已解决」，不流转到「开发联测」
   addIssue('WUYE-62', { summary: '本地提交待确认单' });

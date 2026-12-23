@@ -163,6 +163,7 @@ export function createBatchManifest({
   scheduleName = null,
   branchMode = 'same',
   continueIndependentOnFailure = false,
+  branchPlan = null,
 }) {
   const now = new Date().toISOString();
   const id = batchId || `batch-${now.replace(/[:.]/g, '-').slice(0, 19)}-${crypto.randomBytes(3).toString('hex')}`;
@@ -225,6 +226,8 @@ export function createBatchManifest({
       baseHead: r.baseHead || '',
       preDirty: r.preDirty || [],
     })),
+    branchPlan, // 开跑前的分支检查结果（见 branch-preflight.js）；需求没写分支时为 null
+    facts: [],  // 前面的组查明、供后续组直接使用的短事实
     groups,
     touchedFiles: [], // [{ repoId, repoName, path, from?, status, groupId, commit }]
     paused: false,

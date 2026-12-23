@@ -143,7 +143,7 @@ export function upsertSchedule(s) {
  * 先经 BatchOrchestrator.autoStart 判定——
  * - single：通过 JobManager 正常提交单次运行（结果由 JobManager 回写本计划）
  * - batch：自动拆单批次已启动，批次结束后回写本计划
- * - none：未启动；blocked（需人工处理）记 paused 并停用该计划（处理后在定时任务页重新启用），否则记正常结束「未发现待处理单」
+ * - none：未启动；skipOnly（分支确定不了）只跳过本次记 skipped，计划保持启用；其余 blocked（需人工处理）记 paused 并停用该计划（处理后在定时任务页重新启用），否则记正常结束「未发现待处理单」
  */
 export async function runScheduleWithManager(x, mgr, { onLog = () => {}, forceUnattended = false } = {}) {
   const autoApprove = forceUnattended || x.approval !== 'wait';
@@ -156,7 +156,10 @@ export async function runScheduleWithManager(x, mgr, { onLog = () => {}, forceUn
 
   if (r.kind === 'none') {
     const at = new Date().toISOString();
-    if (r.blocked) {
+    if (r.skipOnly) {
+      onLog('warn', `计划"${x.name}"本次已跳过（计划保持启用，下次照常触发）：${r.reason}`);
+      recordResult(x.id, { status: 'skipped', error: r.reason, at });
+    } else if (r.blocked) {
       onLog('warn', `计划"${x.name}"已暂停并停用（处理后在定时任务页重新启用）：${r.reason}`);
       recordResult(x.id, { status: 'paused', error: r.reason, at, disable: true });
     } else {

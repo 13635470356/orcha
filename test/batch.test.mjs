@@ -238,7 +238,15 @@ process.stdin.on('end', () => {
   const isDraft = prompt.includes('起草修复说明');
   const isReview = prompt.includes('VERDICT:');
   let out = '';
-  if (isDraft) {
+  const stepId = (prompt.match(/步骤:(\\w+)/) || [])[1];
+  const groupKey = (prompt.match(/## 本组待处理 Jira 单子[\\s\\S]*?(WUYE-\\d+)/) || [])[1];
+  const stepRepos = JSON.parse(process.env.STEP_REPOS || '{}')[groupKey] || [];
+  if (!isDraft && stepId === 'locate') {
+    out = '定位完成\\n[[REPOS]]\\n' + groupKey + ': ' + stepRepos.join('、') + '\\n[[/REPOS]]\\n[[FACTS]]\\n- ' + groupKey + ' 查明的事实\\n[[/FACTS]]';
+  } else if (!isDraft && stepId === 'impl') {
+    for (const r of stepRepos) fs.writeFileSync(path.join(process.env.CODE_DIR, r, groupKey + '.txt'), 'fixed');
+    out = '[[JIRA]]\\n' + groupKey + ' 已修复\\n[[/JIRA]]';
+  } else if (isDraft) {
     const k = keys[0] || 'WUYE-1';
     out = [
       '【问题原因】', k + ' 参数边界错误（回归）',
@@ -1227,6 +1235,14 @@ const testWf = {
   check('AS 定时任务零结果不启动 → 记 done，计划保持启用',
     rScZero.kind === 'none' && rScZero.blocked === false && afterZero.enabled === true && afterZero.lastStatus === 'done',
     JSON.stringify({ kind: rScZero.kind, enabled: afterZero.enabled, last: afterZero.lastStatus, err: afterZero.lastError }));
+  // 定时任务：分支确定不了 → 只跳过本次，计划保持启用
+  mockState.issues['WUYE-501'].fixVersions = [{ id: '20261', name: 'V20261215（宿舍收费）' }];
+  const scBranch = addSchedule('分支写错', '修复 WUYE-501 WUYE-502，分支：test/typo');
+  const rScBranch = await S.runScheduleWithManager(scBranch, mgr, {});
+  const afterBranch = S.loadSchedules().find((x) => x.id === scBranch.id);
+  check('AS 定时任务的分支确定不了 → 记 skipped 并写明原因，计划保持启用',
+    rScBranch.kind === 'none' && afterBranch.enabled === true && afterBranch.lastStatus === 'skipped' && /test\/typo/.test(afterBranch.lastError || ''),
+    JSON.stringify({ r: rScBranch, last: afterBranch.lastStatus, enabled: afterBranch.enabled }));
 }
 
 // ════════════════════════════════════════════════════════════════
@@ -1433,6 +1449,202 @@ const testWf = {
     JSON.stringify({ errWt, refsBefore }));
   const errPath = [await attempt(() => B.deleteBatch(dir, '')), await attempt(() => B.deleteBatch(dir, '../runs'))];
   check('AR 空编号或路径穿越编号不会删到其它目录', errPath.every((e) => /找不到批次清单/.test(e)) && fs.existsSync(path.join(dir, '.orcha', 'runs')), JSON.stringify(errPath));
+}
+
+// ════════════════════════════════════════════════════════════════
+// 16. 分支预检接入批次：部分仓库不可用只停受影响的单子、指定分支后沿用定位、整批拦截、版本不一致
+// ════════════════════════════════════════════════════════════════
+{
+  makeBaseConfig();
+  const code = path.join(root, 'bpCode');
+  const cwd = path.join(root, 'bpWork');
+  fs.mkdirSync(code, { recursive: true });
+  const pms = setupRepo('nova-pms', 'test/V20261215', code);
+  const app = setupRepo('3-nova-app', 'test/V2', code);
+  for (const r of [pms, app]) sh(r.dir, 'checkout', '-q', 'master');
+  const wfFile = path.join(cwd, '.orcha', 'workflows', 'bp.json');
+  fs.mkdirSync(path.dirname(wfFile), { recursive: true });
+  fs.writeFileSync(wfFile, JSON.stringify({
+    name: 'bp', roles: { dev: '@main' },
+    steps: [
+      { id: 'locate', type: 'agent', role: 'dev', mode: 'edit', docsOnly: true, repoGate: true, when: '!handoff || !handoff.skipLocate', prompt: '步骤:locate\n{{task}}' },
+      { id: 'impl', type: 'agent', role: 'dev', mode: 'edit', prompt: '步骤:impl\n{{handoff}}\n{{steps.locate.output}}\n{{task}}' },
+    ],
+  }));
+  const mgr = new JobManager({ makeUi: () => ({ event: () => {}, approve: async () => ({ decision: 'y' }), answer: async () => 'auto', confirm: async () => true, choose: async ({ options }) => options[0].key, pickFile: async () => null, interactive: async () => 0, defer: async () => {} }) });
+  const post = { push: true, jira: true, autoBranch: false };
+  const inputs = { files: [], links: [], dirs: [code] };
+  const start = async (task, opts = {}) => {
+    const plan = await mgr.batches.planBatch({ cwd, workflow: wfFile, task, post, inputs, groupMode: 'auto' });
+    const s = await mgr.batches.startBatch({ cwd, planId: plan.planId, planVersion: plan.version, workflow: wfFile, post, inputs, autoApprove: true, ...opts });
+    return s._promise;
+  };
+  const calls = () => (fs.existsSync(fakeLogPath) ? fs.readFileSync(fakeLogPath, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [])
+    .map((c) => ({ id: (c.prompt.match(/步骤:(\w+)/) || [])[1], key: (c.prompt.match(/## 本组待处理 Jira 单子[\s\S]*?(WUYE-\d+)/) || [])[1], prompt: c.prompt })).filter((c) => c.id);
+  const tag = (m) => calls().filter((c) => c.id === m).map((c) => c.key).join();
+  const byKey = (m, k) => m.groups.find((g) => g.keys.includes(k));
+  mockState.issues = Object.fromEntries(['WUYE-701', 'WUYE-702', 'WUYE-703'].map((k) => [k, makeIssue(k)]));
+  process.env.STEP_REPOS = JSON.stringify({ 'WUYE-701': ['nova-pms'], 'WUYE-702': ['3-nova-app'], 'WUYE-703': ['nova-pms'] });
+  process.env.CODE_DIR = code;
+  fs.rmSync(fakeLogPath, { force: true });
+  const task = '修复 WUYE-701 WUYE-702 WUYE-703，分支：test/V20261215';
+  const st = await start(task);
+  const g702 = byKey(st, 'WUYE-702');
+  const brief = JSON.stringify({ s: st.status, why: st.pauseReason, g: st.groups.map((g) => [g.keys.join(), g.status, g.error]), locate: tag('locate'), impl: tag('impl') });
+  check('16a 部分仓库没有该分支：只搁置受影响的单子，其余自动切换后提交推送',
+    st.status === 'done-partial' && g702.status === 'deferred' && g702.deferred.kind === 'branch' && /3-nova-app/.test(g702.error || g702.deferred.reason)
+    && ['WUYE-701', 'WUYE-703'].every((k) => byKey(st, k).commits[0]?.branch === 'test/V20261215') && mockState.issues['WUYE-701'].status === '开发联测'
+    && tag('locate') === 'WUYE-701,WUYE-702,WUYE-703' && tag('impl') === 'WUYE-701,WUYE-703', brief);
+  const loc = calls().filter((c) => c.id === 'locate');
+  check('16a 每组提示词写明各仓库分支状态，前面组查明的事实带给后面的组',
+    /## 目标分支[\s\S]*nova-pms：test\/V20261215[\s\S]*3-nova-app：不可用/.test(loc[0].prompt) === true || /3-nova-app：不可用[\s\S]*nova-pms：test\/V20261215/.test(loc[0].prompt));
+  check('16a 事实清单传给后续组', !/WUYE-701 查明的事实/.test(loc[0].prompt) && /WUYE-701 查明的事实/.test(loc[2].prompt));
+
+  fs.rmSync(fakeLogPath, { force: true });
+  const same = await (await mgr.batches.decideGroup(cwd, st.batchId, g702.id, { action: 'rerun', note: '再试一次' }))._promise;
+  check('16b 分支问题没解决就重跑：不调用模型，退回待拍板', same.status === 'done-partial' && byKey(same, 'WUYE-702').status === 'deferred' && !calls().length, JSON.stringify([same.status, byKey(same, 'WUYE-702').error, calls().length]));
+  const fixed = await (await mgr.batches.decideGroup(cwd, st.batchId, g702.id, { action: 'rerun', note: '3-nova-app: test/V2' }))._promise;
+  check('16b 意见里指定分支后重跑：沿用定位直接实现，提交到指定分支',
+    fixed.status === 'complete' && tag('locate') === '' && tag('impl') === 'WUYE-702' && byKey(fixed, 'WUYE-702').commits[0]?.branch === 'test/V2' && mockState.issues['WUYE-702'].status === '开发联测',
+    JSON.stringify([fixed.status, fixed.pauseReason, byKey(fixed, 'WUYE-702').error, byKey(fixed, 'WUYE-702').commits, calls().map((c) => c.id)]));
+
+  // 整批拦截
+  const attempt = async (fn) => { try { await fn(); return null; } catch (e) { return e; } };
+  mockState.issues = Object.fromEntries(['WUYE-711', 'WUYE-712'].map((k) => [k, makeIssue(k)]));
+  fs.rmSync(fakeLogPath, { force: true });
+  const e1 = await attempt(() => start('修复 WUYE-711 WUYE-712，分支：test/nope'));
+  const auto = await mgr.batches.autoStart({ cwd, workflow: wfFile, task: '修复 WUYE-711 WUYE-712，分支：test/nope', inputs, post, autoApprove: true });
+  check('16c 所有仓库都没有该分支：整批不启动、不调用模型、锁已释放',
+    !!e1?.branchBlocked && /test\/nope/.test(e1.message) && auto.kind === 'none' && auto.blocked && auto.skipOnly === true && /test\/nope/.test(auto.reason) && !calls().length, JSON.stringify([e1?.message, auto]));
+  const v2 = [{ id: '20262', name: 'V20261220（物业费）' }];
+  for (const k of ['WUYE-711', 'WUYE-712']) mockState.issues[k].fixVersions = v2;
+  const e2 = await attempt(() => start('修复 WUYE-711 WUYE-712，分支：test/V20261215'));
+  check('16d 单子修复版本与分支都对不上：整批不启动', !!e2?.branchBlocked && /V20261220/.test(e2.message), e2?.message);
+  mockState.issues['WUYE-711'].fixVersions = [{ id: '20261', name: 'V20261215（宿舍收费）' }];
+  process.env.STEP_REPOS = JSON.stringify({ 'WUYE-711': ['nova-pms'], 'WUYE-712': ['nova-pms'] });
+  const part = await start('修复 WUYE-711 WUYE-712，分支：test/V20261215');
+  check('16d 只有部分单子版本对不上：这些单子不调用模型直接待拍板，其余照常',
+    part.status === 'done-partial' && byKey(part, 'WUYE-711').status === 'committed' && byKey(part, 'WUYE-712').status === 'deferred' && /V20261220/.test(byKey(part, 'WUYE-712').deferred.reason) && tag('locate') === 'WUYE-711',
+    JSON.stringify([part.status, part.pauseReason, part.groups.map((g) => [g.keys, g.status, g.error]), tag('locate')]));
+  // 版本对不上的组：留空重跑仍要核对；意见里写明分支即按意见执行
+  const gid = byKey(part, 'WUYE-712').id;
+  fs.rmSync(fakeLogPath, { force: true });
+  const blank = await (await mgr.batches.decideGroup(cwd, part.batchId, gid, { action: 'rerun', note: '' }))._promise;
+  check('16e 版本对不上的组留空重跑：仍停下，不调用模型', byKey(blank, 'WUYE-712').status === 'deferred' && /V20261220/.test(byKey(blank, 'WUYE-712').error) && !calls().length, JSON.stringify([byKey(blank, 'WUYE-712').status, byKey(blank, 'WUYE-712').error]));
+  const vague = await (await mgr.batches.decideGroup(cwd, part.batchId, gid, { action: 'rerun', note: '再试一次' }))._promise;
+  check('16e 意见里没写分支时同样重新核对版本', byKey(vague, 'WUYE-712').status === 'deferred' && !calls().length, JSON.stringify([byKey(vague, 'WUYE-712').status, calls().length]));
+  sh(app.dir, 'push', '-q', 'origin', 'master:refs/heads/test/V20261220');
+  sh(pms.dir, 'push', '-q', 'origin', 'master:refs/heads/test/V20261220');
+  const moved = await (await mgr.batches.decideGroup(cwd, part.batchId, gid, { action: 'rerun', note: '分支：test/V20261220' }))._promise;
+  check('16e 已就绪的仓库按意见换到新分支后再改代码', byKey(moved, 'WUYE-712').status === 'committed' && byKey(moved, 'WUYE-712').commits[0].branch === 'test/V20261220', JSON.stringify([moved.status, moved.pauseReason, byKey(moved, 'WUYE-712').error, byKey(moved, 'WUYE-712').commits]));
+  // 恢复批次时分支检查没通过：之前阻断的仓库继续阻断
+  const mf = path.join(cwd, '.orcha', 'batches', part.batchId, 'batch.json');
+  const m = JSON.parse(fs.readFileSync(mf, 'utf8'));
+  Object.assign(m, { status: 'paused', paused: true, pauseReason: '待核对', branchPlan: { blocked: 'x', repos: {} }, task: '修复 WUYE-711 WUYE-712，分支：test/none' });
+  m.groups[0].status = 'paused';
+  fs.writeFileSync(mf, JSON.stringify(m));
+  const RL = await import(new URL('../src/repo-lock.js', import.meta.url).href);
+  const { repos: lockRepos } = RL.resolveTargetRepos({ cwd, dirs: inputs.dirs, workflow: null });
+  const held = RL.acquireRepoLocks(lockRepos, { owner: 'batch', kind: 'batch', batchId: part.batchId });
+  RL.persistBlockedRecoveryLocks(held.lockToken, { reason: '待核对', batchId: part.batchId });
+  const e3 = await attempt(() => mgr.batches.resumeBatch(cwd, part.batchId));
+  check('16f 恢复时分支检查没通过：仓库继续阻断，不放给其它任务', /test\/none/.test(e3?.message || '') && lockRepos.every((r) => RL.inspectRepoLock(r.id).blocked) && !mgr.batches.activeBatches.has(part.batchId), JSON.stringify([e3?.message, lockRepos.map((r) => RL.inspectRepoLock(r.id).blocked)]));
+  for (const r of lockRepos) RL.recoverRepoLock(r.id, { allowBlocked: true, expectedBatchId: part.batchId });
+  delete process.env.STEP_REPOS;
+  delete process.env.CODE_DIR;
+}
+
+// ════════════════════════════════════════════════════════════════
+// 17. 代码没推上去：Jira 只回写内容不流转；补推后再流转
+// ════════════════════════════════════════════════════════════════
+{
+  makeBaseConfig();
+  const { dir } = setupRepo('noPushJira', 'master');
+  const wfFile = path.join(dir, '.orcha', 'workflows', 'batch-quick.json');
+  fs.mkdirSync(path.dirname(wfFile), { recursive: true });
+  fs.writeFileSync(wfFile, JSON.stringify(testWf, null, 2));
+  mockState.issues = { 'WUYE-721': makeIssue('WUYE-721'), 'WUYE-722': makeIssue('WUYE-722') };
+  const mgr = new JobManager({ makeUi: () => ({ event: () => {}, approve: async () => ({ decision: 'y' }), answer: async () => 'auto', confirm: async () => true, choose: async ({ options }) => options[0].key, pickFile: async () => null, interactive: async () => 0, defer: async () => {} }) });
+  const post = { push: true, jira: true, autoBranch: false };
+  const plan = await mgr.batches.planBatch({ cwd: dir, workflow: wfFile, task: '修复 WUYE-721 WUYE-722', post });
+  const st = await (await mgr.batches.startBatch({ cwd: dir, planId: plan.planId, planVersion: plan.version, workflow: wfFile, post, autoApprove: true }))._promise;
+  const is = mockState.issues['WUYE-721'];
+  check('17a 停在保护分支没有推送：回写内容但状态不变，并注明原因', st.status === 'complete' && !!is.cause && is.status === '处理中' && st.publish.notes.some((n) => /WUYE-721/.test(n) && /未推送/.test(n)), JSON.stringify([st.status, is.status, st.publish.notes]));
+  sh(dir, 'push', '-q', 'origin', 'master');
+  const comments = is.comments.length;
+  const again = await mgr.batches.publishBatch(dir, st.batchId);
+  check('17b 人工推送后补发布：只补流转，不重复评论', is.status === '开发联测' && is.comments.length === comments && !again.publish.notes.some((n) => n.startsWith('[未推送]')), JSON.stringify([is.status, comments, is.comments.length, again.publish.notes]));
+}
+
+// ════════════════════════════════════════════════════════════════
+// 18. 同父单 + 同端 + 同页面合并定位
+// ════════════════════════════════════════════════════════════════
+{
+  const p = { parent: { key: 'WUYE-900' } };
+  const list = [
+    makeIssue('WUYE-731', { ...p, summary: '【app】分户仪表抄表页面：表具编号没有加上' }),
+    makeIssue('WUYE-732', { ...p, summary: '【app】抄表页面的搜索需要支持按表具编号搜索' }),
+    makeIssue('WUYE-733', { ...p, summary: '【抄表记录】分户仪表抄表记录页面需要支持表具编号搜索' }),
+    makeIssue('WUYE-734', { summary: '【app】抄表页面样式错位' }),
+    makeIssue('WUYE-735', { ...p, summary: '【app】抄表页面打不开', fixVersions: [{ id: '20262', name: 'V20261220（物业费）' }] }),
+  ];
+  const separate = (a, b) => B.findSamePageClusters([makeIssue('WUYE-1', { ...p, summary: a }), makeIssue('WUYE-2', { ...p, summary: b })], 4).length === 0;
+  check('18 名字相近但不是同一页面的不合并', separate('【pc】账单详情金额错误', '【pc】历史账单列表排序错误') && separate('【pc】管理页面打不开', '【pc】用户管理页面打不开'));
+  const groupsOf = (r) => r.groups.map((g) => g.keys.join('+')).join();
+  const g = await B.groupJiraIssues(list, { projects: ['WUYE'] });
+  check('18a 只合并同父单、同端、同页面、同版本的单子', groupsOf(g) === 'WUYE-731+WUYE-732,WUYE-733,WUYE-734,WUYE-735' && g.groups[0].softMerged && g.validation.ok, groupsOf(g));
+  check('18b 单单模式不合并', groupsOf(await B.groupJiraIssues(list, { projects: ['WUYE'], mode: 'single' })).split(',').length === 5);
+  const many = Array.from({ length: 6 }, (_, i) => makeIssue(`WUYE-74${i}`, { ...p, summary: '【app】抄表页面问题' }));
+  const gm = await B.groupJiraIssues(many, { projects: ['WUYE'], targetGroupSize: 4 });
+  check('18c 超过单组上限时拆开', gm.groups.map((x) => x.keys.length).join() === '4,2', groupsOf(gm));
+  const cyc = [
+    makeIssue('WUYE-751', { ...p, summary: '【app】抄表页面甲', issuelinks: [{ type: 'Blocks', outward: 'blocks', outwardKey: 'WUYE-752' }] }),
+    makeIssue('WUYE-752', { summary: '中间单', issuelinks: [{ type: 'Blocks', outward: 'blocks', outwardKey: 'WUYE-753' }] }),
+    makeIssue('WUYE-753', { ...p, summary: '【app】抄表页面乙' }),
+  ];
+  const gc = await B.groupJiraIssues(cyc, { projects: ['WUYE'] });
+  check('18d 合并会造成循环依赖时不合并', gc.groups.length === 3 && gc.validation.ok, groupsOf(gc));
+}
+
+{
+  // 19. 拍板意见只要求合并 / 推送 / 回写：程序直接执行，不调用模型
+  for (const [note, want] of [
+    ['确认测试分支 test/V20261224\n同时前面的前置提交页提交到 test/V20261224   并回写前面三个单子的jira', true],
+    ['把已有提交合并到 test/V20261224 并推送', true], ['推送并回写 jira', true],
+    ['修改代码并提交到 test/V20261224', false], ['测试通过后推送', false], ['不要推送，只回写 jira', false],
+    ['按页面协议判断走后端中转', false], ['提交按钮改成蓝色并推送到 test/V20261224', false], ['确认', false],
+  ]) check(`19 交付类意见识别「${note.slice(0, 16)}」→ ${want}`, PR.isDeliveryOnlyNote(note) === want);
+  check('19 重跑不继承保护分支', !PR.inheritRunPost({ post: { push: true, jira: true }, postResult: { commit: [{ branch: 'master', commit: 'a' }] } }, null, ['master']).branch
+    && PR.inheritRunPost({ postResult: { commit: [{ branch: 'test/V1', commit: 'a' }] } }, null, ['master']).branch === 'test/V1');
+
+  makeBaseConfig();
+  const { dir, bare } = setupRepo('deliver', 'master');
+  sh(dir, 'push', '-q', 'origin', 'master:refs/heads/test/V20261224');
+  const wfFile = path.join(dir, '.orcha', 'workflows', 'batch-quick.json');
+  fs.mkdirSync(path.dirname(wfFile), { recursive: true });
+  fs.writeFileSync(wfFile, JSON.stringify(testWf, null, 2));
+  mockState.issues = { 'WUYE-741': makeIssue('WUYE-741'), 'WUYE-742': makeIssue('WUYE-742') };
+  const mgr = new JobManager({ makeUi: () => ({ event: () => {}, approve: async () => ({ decision: 'y' }), answer: async () => 'auto', confirm: async () => true, choose: async ({ options }) => options[0].key, pickFile: async () => null, interactive: async () => 0, defer: async () => {} }) });
+  const post = { push: true, jira: true, autoBranch: false };
+  const plan = await mgr.batches.planBatch({ cwd: dir, workflow: wfFile, task: '修复 WUYE-741 WUYE-742', post });
+  process.env.FLAG_KEYS = 'WUYE-742';
+  const st = await (await mgr.batches.startBatch({ cwd: dir, planId: plan.planId, planVersion: plan.version, workflow: wfFile, post, autoApprove: true }))._promise;
+  delete process.env.FLAG_KEYS;
+  const g = st.groups.find((x) => x.keys.includes('WUYE-742'));
+  const runDir = path.join(dir, '.orcha', 'runs', g.runIds.at(-1));
+  const draft = async (prompt, key) => ['【问题原因】', `${key} 边界错误（回归）`, '【解决方案】', '修复逻辑', '【影响范围】', '仅影响本模块', '【预防措施】', '补测试', '【备注】', '已修复'].join('\n');
+  let reran = false;
+  const opts = { key: 'WUYE-742', action: 'rerun', cfg: CFG.loadConfig(), draft, onRerun: async () => { reran = true; return {}; } };
+  let err = '';
+  try { await PR.decideFlaggedIssue(runDir, { ...opts, note: '把前置提交合并到 test/none 并推送' }); } catch (e) { err = e.message; }
+  check('19 目标分支不存在：报出原因，不动仓库，仍可重新拍板', /test\/none/.test(err) && G.getCurrentBranch(dir) === 'master' && !JSON.parse(fs.readFileSync(path.join(runDir, 'run.json'), 'utf8')).flaggedJiraKeys[0].decided, err);
+  const res = await PR.decideFlaggedIssue(runDir, { ...opts, note: '确认测试分支 test/V20261224\n同时前面的前置提交也提交到 test/V20261224 并回写前面的单子的jira' });
+  const remoteFiles = sh(bare, 'ls-tree', '--name-only', 'test/V20261224');
+  check('19 前面的提交一起搬到目标分支并推送，按单回写流转，不启动新任务',
+    !reran && res.action === 'deliver' && /WUYE-741.txt/.test(remoteFiles) && /WUYE-742.txt/.test(remoteFiles)
+    && ['WUYE-741', 'WUYE-742'].every((k) => mockState.issues[k].status === '开发联测') && mockState.issues['WUYE-742'].cause.includes('边界错误'),
+    JSON.stringify([res.action, remoteFiles, mockState.issues['WUYE-741'].status, mockState.issues['WUYE-742'].status, res.delivery]));
+  check('19 本地 master 上的原提交保留', sh(dir, 'log', '--format=%s', 'master').includes('WUYE-741'));
 }
 
 srv.close();

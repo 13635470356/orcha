@@ -23,12 +23,13 @@
 //     同一步多次调用累计计数；scope:'main' 请求数只计主会话；wrapUp:true 超限后续接同一会话强制交卷一次（5 次主会话请求，失败不开新会话））,
 //   lean（精简启动，仅 claude：true 关闭全部插件与 MCP 并只留常用内置工具；{plugins:["playwright"]} 保留指定插件；false 切回完整环境；工作流顶层 lean 为各步默认值）,
 //   skillGate:false（不做技能确认门两段式重派）, guardNoCodeChange（步骤结束/失败时把基线仓库里 .orcha/.omc 以外的改动还原到步骤开始快照）,
+//   repoGate（解析 [[REPOS]] 清单，要改的仓库分支不可用时在下一步前停下或只标受影响的单子）, skipWhenNoDiff（没有代码改动时不调用审核工具）,
 //   timeoutMin, ask, maxAsks, use, args, dirs（额外代码目录）, artifact（产出物名称）, session（跨步会话组名）
 //   expect: { includes, minChars } 后台步骤的输出校验，不合格自动重跑一次（防止把进度说明当成交付物）
 //   session: 同名会话组内，工具和工作目录一致的后续步骤自动续接前序会话；未填时仅步内（追问/重做/不合格重试）复用，跨阶段默认隔离
 // 模板变量：{{task}}, {{feedback}}, {{iter}}, {{runDir}}, {{outFile}}, {{diff}}（相对运行前快照 diff 文件路径）, {{docDiff}}（相对上一轮 docs/orcha 快照的文本差异）, {{steps.<id>.output}}, {{steps.<id>.blockers}}（只取【必须修改】段 + 全文路径，找不到时为全文）
 // when/until 辅助函数：task, iter, redo, output(id), has(id, text), ran(id), changed(prefix), fileHas(path, text), fileExists(path)
-// 工作流字段：autoAfter（顶层步骤 id，通过后进入自动执行阶段）, models（角色/工具默认模型映射）, expectModel, budget, branch, lean
+// 工作流字段：autoAfter（顶层步骤 id，通过后进入自动执行阶段）, models（角色/工具默认模型映射）, expectModel, budget, branch, lean, maxToolOutput（lean 的 claude 步骤单次命令输出上限，字符）
 // 运行状态：running | done | done-arbitrated（AI 拍板通过，照常执行完整收尾）| done-flagged（无人值守非批次审核仲裁升级未触红线，或审核产出 [[JIRA]] 需拍板单，照常收尾并标记待拍板）| done-unmet | awaiting-approval（升级人工拍板，可续跑）| failed | stopped
 // 收尾 post：{ push, jira, autoBranch?, branch? }（postrun.normalizePost，旧 commit → push）；完成类状态一律本地提交，push 时再拉取推送；done-unmet 只本地提交
 // 审核类步骤（被 reviewedBy 指向）输出的 [[JIRA]]「KEY 需拍板/未修复」累积到 ctx.jiraHolds，收尾时只降级不升级
@@ -43,6 +44,8 @@ import { toolDef, HOME_DIR } from './config.js';
 import { runStreaming, gitChanged } from './proc.js';
 import * as G from './git.js';
 import { prepareInputs, hasAutoLinks } from './inputs.js';
+import { resolveTargetRepos } from './repo-lock.js';
+import { refreshTaskBranches, describeBranchPlan, findRepoState, findBlockedNeeds } from './branch-preflight.js';
 import { checkPostOptions, runPostActions, resolveBranchPlan, prepareBranchesForBaselines, collectJiraKeys, parseJiraHolds, normalizePost, extractDecisionContext, writeDecisionHandoffDoc } from './postrun.js';
 import * as J from './jira.js';
 import { createStreamHandler, hasStreamParser, isNoisyStreamEvent, makeTokens } from './stream.js';
@@ -618,6 +621,7 @@ function saveRun(env) {
       // 以下供"继续执行"恢复现场：下一个要跑的顶层步骤、步骤结果、运行前快照、运行前已有的改动
       autoApprove: env.autoApprove, post: env.post, postResult: env.postResult,
       targetBranch: env.targetBranch || undefined, branchOverride: env.branchOverride || undefined, branchPrepared: env.branchPrepared || undefined,
+      branchPlan: env.branchPlan || undefined,
       next: env.next, ctx: env.ctx, baselines: env.baselines, pid: process.pid,
       sessions: env.sessions && Object.keys(env.sessions).length ? env.sessions : undefined,
       preDirty: env.preDirty.size ? Object.fromEntries(env.preDirty) : undefined,
@@ -769,22 +773,22 @@ function keepEnabledPlugins(def, lean, cwd, stepId, warn) {
   return { plugins: lean.plugins.filter((p) => !missing.includes(p)) };
 }
 
-/** 生成精简启动用的设置文件：把已配置的插件逐个关闭，保留名单里的插件不写入（沿用用户原设置），返回绝对路径 */
-function writeLeanSettings(def, lean, cwd, runDir) {
+/** 生成精简启动用的设置文件：把已配置的插件逐个关闭，保留名单里的插件不写入（沿用用户原设置）；maxToolOutput 限制单次命令输出进入上下文的字符数。返回绝对路径 */
+function writeLeanSettings(def, lean, cwd, runDir, maxToolOutput) {
   const enabledPlugins = {};
   for (const id of Object.keys(readEnabledPlugins(def, cwd))) {
     if (!lean.plugins.includes(id) && !lean.plugins.includes(id.split('@')[0])) enabledPlugins[id] = false;
   }
   const file = path.resolve(runDir, `lean-settings${lean.plugins.map((p) => `.${p.replace(/[^\w-]+/g, '_')}`).join('')}.json`);
-  fs.writeFileSync(file, JSON.stringify({ enabledPlugins }, null, 2));
+  fs.writeFileSync(file, JSON.stringify({ enabledPlugins, ...(maxToolOutput ? { bashOutputMaxChars: maxToolOutput } : {}) }, null, 2));
   return file;
 }
 
 /** 精简启动参数；工具没有定义 leanArgs（非 claude）或步骤未启用时返回空数组 */
-function leanArgsFor(def, info, cwd, runDir) {
+function leanArgsFor(def, info, cwd, runDir, maxToolOutput) {
   if (!info.lean || info.disableTools || !Array.isArray(def.leanArgs)) return [];
   const tpl = info.lean.plugins.length && Array.isArray(def.leanPluginArgs) ? def.leanPluginArgs : def.leanArgs;
-  return tpl.map((a) => (a === '{{EMPTY_MCP}}' ? getEmptyMcpConfigFile() : a === '{{LEAN_SETTINGS}}' ? writeLeanSettings(def, info.lean, cwd, runDir) : a));
+  return tpl.map((a) => (a === '{{EMPTY_MCP}}' ? getEmptyMcpConfigFile() : a === '{{LEAN_SETTINGS}}' ? writeLeanSettings(def, info.lean, cwd, runDir, maxToolOutput) : a));
 }
 
 async function callOnce(toolId, prompt, env, info) {
@@ -813,7 +817,7 @@ async function callOnce(toolId, prompt, env, info) {
   const resumeSess = info.resumeSession?.id ? info.resumeSession : null;
   const model = resolveModel(info, env.wf, def, toolId, cfg);
   const disableToolsArgs = (info.disableTools && Array.isArray(def.noToolsArgs)) ? def.noToolsArgs.map((a) => (a === '{{EMPTY_MCP}}' ? getEmptyMcpConfigFile() : a)) : [];
-  const args = [...fillArgs(def.args, def, info.mode, def.promptVia === 'arg' ? prompt : instr, dirs, resumeSess?.id || null, null, model), ...disableToolsArgs, ...leanArgsFor(def, info, cwd, runDir), ...(info.extraArgs || [])];
+  const args = [...fillArgs(def.args, def, info.mode, def.promptVia === 'arg' ? prompt : instr, dirs, resumeSess?.id || null, null, model), ...disableToolsArgs, ...leanArgsFor(def, info, cwd, runDir, env.wf.maxToolOutput), ...(info.extraArgs || [])];
   const stdin = def.promptVia === 'stdin' ? prompt : null;
 
   const callId = crypto.randomUUID();
@@ -1863,6 +1867,97 @@ function ensureBranchesBeforeEdit(env) {
   saveRun(env);
 }
 
+const hasCodeEdit = (steps) => (steps || []).some((s) => stepEditsCode(s) || hasCodeEdit(s.steps));
+
+/** 分支无法确定：按待人工处理结束本次运行（不调用后续模型，改好后可从记录页继续） */
+function stopForBranch(reason) {
+  return Object.assign(new Error(reason), { awaitingApproval: true, branchBlocked: reason });
+}
+
+/**
+ * 开跑前的分支预检（不调用模型）：需求或选项里写了分支时逐仓库切换到位；整体无法确定时直接停下。
+ * 批次模式由编排器统一预检，这里只沿用结果。
+ */
+async function prepareBranchPlan(env, prevPlan) {
+  if (env.batch) { env.branchPlan = env.batch.branchPlan || null; return; }
+  if (!hasCodeEdit(env.wf.steps)) return;
+  const { repos } = resolveTargetRepos({ cwd: env.cwd, dirs: env.dirs, workflow: env.wf });
+  env.branchPlan = await refreshTaskBranches(prevPlan, {
+    repos, task: env.task, post: env.post, extraText: env.handoff?.decision || '', inherited: env.handoff?.branches || null, signal: env.signal, readOnly: env.dryRun,
+  });
+  if (!env.branchPlan) return;
+  if (env.branchPlan.blocked) {
+    if (!env.dryRun) throw stopForBranch(`目标分支无法确定，未开始执行：${env.branchPlan.blocked}`);
+    env.ui.event('info', { level: 'warn', text: `[dry-run] 正式执行时会停下：${env.branchPlan.blocked}` });
+    return;
+  }
+  const down = Object.values(env.branchPlan.repos).some((s) => s.status === 'unavailable');
+  env.ui.event('info', { level: down ? 'warn' : 'ok', text: `[分支] 已按需求检查代码仓库：\n${describeBranchPlan(env.branchPlan)}` });
+}
+
+/** 把分支计划写到各仓库基线上，收尾提交时据此核对（只有已就绪和不可用两种状态需要约束） */
+function markBaselines(env) {
+  for (const b of env.baselines) {
+    const root = G.getRepoRoot(b.dir);
+    // 独立分支模式在 worktree 里执行，按仓库名认出原仓库不可用的情况
+    const s = findRepoState(env.branchPlan, root)
+      || Object.values(env.batch ? env.branchPlan?.repos || {} : {}).find((x) => x.status === 'unavailable' && x.name === path.basename(root));
+    delete b.targetBranch;
+    delete b.branchBlocked;
+    if (s?.status === 'ready') b.targetBranch = s.branch;
+    else if (s?.status === 'unavailable') b.branchBlocked = s.reason;
+  }
+}
+
+/** 定位结论指明要改的仓库不可用时：全部单子受影响就在实现前停下；只有部分受影响就把这些单子标需拍板，其余照常。返回附加说明 */
+function applyRepoGate(env, ctx, stepId) {
+  const needs = findBlockedNeeds(env.branchPlan, ctx.steps[stepId]?.output);
+  if (!needs) return '';
+  const { affected } = needs;
+  const total = Math.max(needs.total, env.batch?.whitelistKeys?.length || 0);
+  if (!needs.total) env.ui.event('info', { level: 'warn', text: '有代码仓库不可用，但定位结论没有给出可识别的 [[REPOS]] 清单，无法提前判断哪些单子受影响；改动落到不可用仓库时所有仓库都不会提交' });
+  if (!affected.length) return '';
+  const lines = affected.map((a) => `${a.key || '本次需求'} ${a.why}`);
+  env.log.push({ step: stepId, repoGate: lines, at: new Date().toISOString() });
+  if (affected.length >= total) throw stopForBranch(`改动涉及的仓库不可用，已在实现前停下：${lines.join('；')}`);
+  const block = `[[JIRA]]\n${affected.map((a) => `${a.key} 需拍板：${a.why}`).join('\n')}\n[[/JIRA]]`;
+  mergeJiraHolds(env, ctx, block);
+  env.ui.event('info', { level: 'warn', text: `以下单子本次不处理，其余照常：\n${lines.map((l) => `- ${l}`).join('\n')}` });
+  return `【orcha 分支检查】以下单子要改的仓库不可用，本次不要修改这些单子的任何代码，[[JIRA]] 清单照抄下面的状态：\n${block}`;
+}
+
+/** 本次运行到目前为止有没有代码改动；无法确定时按有改动处理 */
+function hasCodeChanges(env) {
+  // 不受 git 管理的代码目录看不出有没有改动，按有改动处理
+  if (!env.baselines.length || env.dirs.some((d) => !G.isRepo(d) && !G.findRepos(d).length)) return true;
+  const own = (f) => !f.split('/').some((seg) => seg === '.orcha' || seg === '.omc');
+  try {
+    return env.baselines.some((b) => {
+      if (!b.lazy) return G.listChangedFiles(b.dir, b.base, G.snapshot(b.dir, 'orcha: 核对改动')).some(own);
+      if (G.head(b.dir) !== b.head) return true;
+      const pre = new Set(b.preFiles || []);
+      const now = (G.statusFiles(b.dir) || []).filter(own);
+      return now.some((f) => !pre.has(f)) || [...pre].some((f) => own(f) && fileStamp(b.dir, f) !== b.preStat?.[f]);
+    });
+  } catch { return true; }
+}
+
+/** 审核步骤 skipWhenNoDiff：没有任何代码改动时不调用模型，直接按实现方的说明给出每单状态。返回 null 表示照常审核 */
+function reviewWithoutDiff(env) {
+  if (env.dryRun || hasCodeChanges(env)) return null;
+  const { projects } = J.getJiraConfig(env.cfg).conf;
+  const r = collectJiraKeys(env, projects, { whitelistKeys: env.batch?.whitelistKeys || null, scopeKeys: env.handoff?.targetKeys?.length ? env.handoff.targetKeys : null });
+  const lines = [
+    ...r.keys.map((k) => `${k} 需拍板：标为已修复，但没有任何代码改动`),
+    ...r.unreported.map((k) => `${k} 需拍板：没有代码改动，也没有说明处理结果`),
+    ...r.flagged.map((x) => `${x.key} 需拍板：${x.why}`),
+    ...r.unfixed.map((x) => `${x.key} 未修复：${x.why}`),
+    ...r.pending.map((x) => `${x.key} 未处理：${x.why}`),
+  ];
+  if (!lines.length) return null;
+  return `本次没有代码改动，未调用审核工具，以下状态按实现方的说明整理。\n[[JIRA]]\n${lines.join('\n')}\n[[/JIRA]]\nVERDICT: PASS`;
+}
+
 /** 执行单个步骤。返回 { jump } 表示跳回到同层某一步（拍板时选择重做） */
 async function runOne(step, ctx, env, depth, inLane = false, siblings = null) {
   const { ui } = env;
@@ -1880,7 +1975,14 @@ async function runOne(step, ctx, env, depth, inLane = false, siblings = null) {
     sessionGroup: step.session || null, isRedo, redoFeedback: isRedo ? ctx.feedback : '',
     iter: ctx.iter, iterTag: iterTag(ctx), dirs: uniqDirs([...env.dirs, ...resolveDirs(step.dirs, env.rootCwd, ctx)]) };
 
-  if (type === 'agent') {
+  const noDiffOut = type === 'agent' && step.skipWhenNoDiff ? reviewWithoutDiff(env) : null;
+  if (noDiffOut) {
+    ctx.steps[step.id] = { output: noDiffOut, outputs: { orcha: noDiffOut } };
+    artifactFromOutput(env, step, noDiffOut);
+    mergeJiraHolds(env, ctx, noDiffOut);
+    env.log.push({ step: step.id, noDiffSkip: true, iter: ctx.iter, at: new Date().toISOString() });
+    ui.event('info', { level: 'warn', text: `${step.title || step.id}：没有代码改动，跳过审核` });
+  } else if (type === 'agent') {
     const id = resolveTool(step.tool || step.role, env.wf, env.cfg, warn);
     const guardSnaps = step.guardNoCodeChange && !env.dryRun ? takeGuardSnapshots(env) : null;
     let out, guard = null;
@@ -1890,6 +1992,13 @@ async function runOne(step, ctx, env, depth, inLane = false, siblings = null) {
     ctx.steps[step.id] = { output: out, outputs: { [id]: out } };
     artifactFromOutput(env, step, out);
     if (isReviewTarget(env.wf, step.id)) mergeJiraHolds(env, ctx, out);
+    if (step.repoGate && !env.dryRun) {
+      // 停下时下一步记为实现步，处理好分支后续跑直接沿用这次定位
+      const next = siblings?.[siblings.indexOf(step) + 1]?.id;
+      if (depth === 0 && next) env.next = next;
+      const gateNote = applyRepoGate(env, ctx, step.id);
+      if (gateNote) ctx.steps[step.id].output = `${out}\n\n${gateNote}`;
+    }
   } else if (type === 'parallel' && step.steps) {
     await runIsolatedGroup(step, ctx, env, depth);
   } else if (type === 'parallel') {
@@ -1973,6 +2082,8 @@ async function runOne(step, ctx, env, depth, inLane = false, siblings = null) {
         env.branchOverride = chosen;
         env.post.branch = chosen;
         env.targetBranch = chosen;
+        env.branchPlan = null;   // 拍板时改了分支：不再受开跑前检查结果约束
+        markBaselines(env);
         ui.event('info', { level: 'info', text: `需求分支已确认为：${chosen}` });
       }
     }
@@ -2240,6 +2351,12 @@ export async function runLightDraftCall({
   return { out, call: env.calls.at(-1) || null };
 }
 
+/** 文件的大小与修改时间，用来判断运行前就有改动的文件有没有再被改过；文件不存在时为空串 */
+function fileStamp(dir, file) {
+  const st = fs.statSync(path.join(dir, file), { throwIfNoEntry: false });
+  return st ? `${st.size}:${st.mtimeMs}` : '';
+}
+
 /** 运行前快照：项目目录 + 每个是 git 仓库的额外代码目录，结束时各生成一份本次运行的改动 */
 function takeBaselines(env, wf, ctx, { recordDirty = true, partial = false } = {}) {
   const { cwd } = env;
@@ -2264,7 +2381,8 @@ function takeBaselines(env, wf, ctx, { recordDirty = true, partial = false } = {
         if (!r || seen.has(dirKey(r))) continue;
         seen.add(dirKey(r));
         const preFiles = G.statusFiles(r) || [];
-        baselines.push({ dir: r, name: uniqName(r), lazy: true, parent: d, head: G.git(r, ['rev-parse', '--verify', '-q', 'HEAD']).out.trim(), branch: G.getCurrentBranch(r), preFiles, partial });
+        const preStat = Object.fromEntries(preFiles.map((f) => [f, fileStamp(r, f)]));
+        baselines.push({ dir: r, name: uniqName(r), lazy: true, parent: d, head: G.git(r, ['rev-parse', '--verify', '-q', 'HEAD']).out.trim(), branch: G.getCurrentBranch(r), preFiles, preStat, partial });
       }
       continue;
     }
@@ -2342,7 +2460,7 @@ export async function runWorkflow(wf, { task, inputs, cfg, cwd, ui, dryRun = fal
   const wfName = wf.name || path.basename(wf.__file || 'wf', '.json');
   const env = { wf, wfName, cfg, cwd, rootCwd: cwd, runDir, dryRun, autoApprove, signal, cli, ui, task, post: normalizePost(post), batch: batch || null, inputs: [], log: [], calls: [], artifacts: [], askQ: { p: Promise.resolve() }, startedAt: new Date().toISOString(), status: 'running',
     dirs: [], preDirty: new Map(), dirWarned: new Set(), unmet: [], fileTag: '', baselines: [], sessions: {}, targetBranch: '', branchOverride: '', branchPrepared: false,
-    parentRunId: '', handoff: null, modelOverrides: null, decisionContext: null,
+    parentRunId: '', handoff: null, modelOverrides: null, decisionContext: null, branchPlan: null,
     pendingJiraKeys: [], unfixedJiraKeys: [], unreportedJiraKeys: [], flaggedJiraKeys: [] };
   const ctx = plan ? plan.ctx : { task, feedback: '', handoff: '', handoffMeta: null, runDir: relPath(cwd, runDir), steps: {} };
   env.ctx = ctx;
@@ -2389,9 +2507,12 @@ export async function runWorkflow(wf, { task, inputs, cfg, cwd, ui, dryRun = fal
   try {
     if (plan) {
       // 沿用最初的运行前快照，代码变更覆盖整个过程；快照已不存在（旧记录或被 git gc 清掉）的仓库只能从现在开始记，另存一份
+      await prepareBranchPlan(env, plan.run.branchPlan || null);
       const old = plan.run.baselines || [];
       const alive = (b) => (b.lazy && !b.base) || G.git(b.dir, ['cat-file', '-e', `${b.base}^{commit}`]).code === 0;
-      if (!old.length) {
+      if (!old.length && !env.calls.length) {
+        env.baselines = takeBaselines(env, wf, ctx);   // 上次在分支检查就停下了，还没动过代码
+      } else if (!old.length) {
         env.baselines = takeBaselines(env, wf, ctx, { recordDirty: false, partial: true });
         ui.event('info', { level: 'warn', text: '这条记录没有保存运行前快照，代码变更只记录继续执行这部分，另存为 changes*.resumed.diff' });
       } else {
@@ -2400,6 +2521,18 @@ export async function runWorkflow(wf, { task, inputs, cfg, cwd, ui, dryRun = fal
           if (item.lazy && !item.base) delete item.unchanged;
           return item;
         });
+        // 刚切了分支的仓库之前没有被改动过，按切换后的状态重新记
+        const moved = env.baselines.filter((b) => findRepoState(env.branchPlan, b.dir)?.switched && !b.base);
+        if (moved.length) {
+          const fresh = takeBaselines(env, wf, ctx, { recordDirty: false });
+          env.baselines = env.baselines.map((b) => {
+            const now = moved.includes(b) && fresh.find((x) => dirKey(x.dir) === dirKey(b.dir));
+            if (!now) return b;
+            // 上次运行留在工作区的改动仍算本次运行的，不能当成运行前就有
+            const before = new Set(b.preFiles || []);
+            return { ...now, preFiles: now.preFiles.filter((f) => before.has(f)), preStat: b.preStat };
+          });
+        }
         for (const b of env.baselines.filter((x) => x.partial)) ui.event('info', { level: 'warn', text: `${b.dir} 的运行前快照已不存在，代码变更只记录继续执行这部分` });
       }
       const lr = plan.loopResume;
@@ -2408,7 +2541,7 @@ export async function runWorkflow(wf, { task, inputs, cfg, cwd, ui, dryRun = fal
         : `从第 ${plan.index + 1} 步"${plan.step.title}"继续执行（共 ${wf.steps.length} 步）` });
     } else {
       env.dirs = uniqDirs(resolveDirs([...(wf.dirs || []), ...(inputs?.dirs || [])], cwd, ctx)).filter((d) => dirKey(d) !== dirKey(cwd));
-      env.baselines = takeBaselines(env, wf, ctx);
+      env.next = wf.steps[0]?.id;
     }
     if (!plan && handoff) {
       env.parentRunId = handoff.parentRunId || '';
@@ -2430,6 +2563,7 @@ export async function runWorkflow(wf, { task, inputs, cfg, cwd, ui, dryRun = fal
         commits: effectiveHandoff.commits || [],
         artifactRefs: effectiveHandoff.artifactRefs || {},
         history: effectiveHandoff.history || [],
+        branches: effectiveHandoff.branches || null,
         handoffFile,
       };
       ctx.handoff = handoffMd;
@@ -2455,9 +2589,6 @@ export async function runWorkflow(wf, { task, inputs, cfg, cwd, ui, dryRun = fal
       }
       saveRun(env);
     }
-    if (env.dirs.length) ui.event('info', { level: 'info', text: `额外代码目录：${env.dirs.join('、')}` });
-    if (!dryRun) checkPostOptions(env);
-    saveRun(env);
     // 需求文字或其中引用的本地文档里有 Figma / Confluence 链接时，也自动整理素材
     if (!plan && (inputs?.files?.length || inputs?.links?.length || hasAutoLinks(task, cfg))) {
       const r = await prepareInputs({ runDir, cwd, task, files: inputs?.files || [], links: inputs?.links || [], cfg, ui });
@@ -2465,6 +2596,15 @@ export async function runWorkflow(wf, { task, inputs, cfg, cwd, ui, dryRun = fal
       ctx.task = `${task}\n\n${r.section}`;
       addArtifact(env, { title: '需求素材', file: r.indexFile, stepId: '_inputs' });
     }
+    // 放在交接上下文和素材落盘之后：分支检查没通过而停下时，续跑还能拿到拍板范围和素材
+    if (!plan) {
+      await prepareBranchPlan(env, null);
+      env.baselines = takeBaselines(env, wf, ctx);
+    }
+    if (env.branchPlan) markBaselines(env);
+    if (env.dirs.length) ui.event('info', { level: 'info', text: `额外代码目录：${env.dirs.join('、')}` });
+    if (!dryRun) checkPostOptions(env);
+    saveRun(env);
     let start = plan?.index ?? 0;
     if (plan && resume.adopt) {
       if (!plan.adopt) throw new Error(`步骤"${plan.step.title}"没有可采用的输出`);
@@ -2502,6 +2642,12 @@ export async function runWorkflow(wf, { task, inputs, cfg, cwd, ui, dryRun = fal
         saveRun(env);
         await runOne(s, ctx, env, 0, false, wf.steps);
       }
+    }
+    // 沿用已有定位（续跑或承接前序记录）时不会再执行定位步，这里补查一次改动涉及的仓库是否可用
+    const gated = dryRun ? null : wf.steps.find((s, i) => s.repoGate && ctx.steps[s.id]?.output && (i < start || ctx.steps[s.id].inheritedFrom));
+    if (gated) {
+      const gateNote = applyRepoGate(env, ctx, gated.id);
+      if (gateNote && !ctx.steps[gated.id].output.includes(gateNote)) ctx.steps[gated.id].output += `\n\n${gateNote}`;
     }
     await runSteps(wf.steps, ctx, env, 0, start);
     // 解析并持久化三态 [[JIRA]] 清单结果（含明确未处理的 pendingJiraKeys）
@@ -2556,7 +2702,7 @@ export async function runWorkflow(wf, { task, inputs, cfg, cwd, ui, dryRun = fal
       env.status = 'awaiting-approval';
       env.error = e.message;
       ui.event('info', { level: 'warn', text: `⏸ ${e.message}（本次运行已暂停释放并发名额，处理后可从记录页“继续执行”）` });
-      return { ok: false, status: 'awaiting-approval', awaitingApproval: true, runDir, error: e.message };
+      return { ok: false, status: 'awaiting-approval', awaitingApproval: true, runDir, error: e.message, ...(e.branchBlocked ? { branchBlocked: e.branchBlocked } : {}) };
     }
     if (env.signal?.aborted) {
       env.status = 'stopped';

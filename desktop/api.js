@@ -16,8 +16,10 @@ import crypto from 'node:crypto';
 import { JobManager } from '../src/jobs.js';
 import * as S from '../src/schedule.js';
 import { JIRA_DEFAULTS } from '../src/jira.js';
-import { inspectRunPost, executeManualPost, normalizePost, decideFlaggedIssue, effectiveRunStatus, getRunFlaggedItems, extractDecisionContext, buildHandoffPayload, buildFollowUpTask, inheritRunPost } from '../src/postrun.js';
+import { inspectRunPost, executeManualPost, normalizePost, decideFlaggedIssue, effectiveRunStatus, getRunFlaggedItems, extractDecisionContext, buildHandoffPayload, buildFollowUpTask, inheritRunPost, getProtectedBranches } from '../src/postrun.js';
 import { extractRemainingKeysFromRun } from '../src/batch.js';
+import { resolveTargetRepos } from '../src/repo-lock.js';
+import { prepareTaskBranches, describeBranchPlan } from '../src/branch-preflight.js';
 
 export function createApi({ send, platform = {}, scheduler = true, owner = 'desktop' }) {
   const pending = new Map(); // 请求 id → { resolve, reject, jobId }
@@ -101,7 +103,10 @@ export function createApi({ send, platform = {}, scheduler = true, owner = 'desk
     },
     onBatchEvent: (type, data) => {
       // 复用现有 preload 白名单通道（run:event / sched:log），不破坏 preload 契约
-      if (type === 'batch-log') send('sched:log', { level: data.level || 'info', text: data.text });
+      if (type === 'batch-log') {
+        send('sched:log', { level: data.level || 'info', text: data.text });
+        if (data.notify) platform.notifyText?.(data.text);
+      }
       else send('run:event', { jobId: '__batch__', type, data, at: Date.now() });
     },
   });
@@ -118,7 +123,7 @@ export function createApi({ send, platform = {}, scheduler = true, owner = 'desk
     const r = await S.runScheduleWithManager(x, jobs, { cfg: loadConfig(), onLog: pushSchedLog });
     if (r.kind === 'batch') return { kind: 'batch', batch: r.batch, jobs: [] };
     // 不启动：blocked=true 为需人工处理（已记 paused 并停用该计划，界面需刷新开关状态），false 为未发现待处理单
-    if (r.kind === 'none') { send('sched:changed', {}); return { kind: 'none', reason: r.reason, blocked: !!r.blocked, jobs: [], batch: null }; }
+    if (r.kind === 'none') { send('sched:changed', {}); if (r.blocked) platform.notifyText?.(`定时任务"${x.name}"未启动：${r.reason}`); return { kind: 'none', reason: r.reason, blocked: !!r.blocked, jobs: [], batch: null }; }
     return { kind: 'jobs', jobs: r.jobs || [], batch: null };
   };
   if (scheduler) {
@@ -268,7 +273,7 @@ export function createApi({ send, platform = {}, scheduler = true, owner = 'desk
       const defaultImplModel = implStep?.model || (implStep && wf?.models?.[implStep.id]) || (implStep?.role && wf?.models?.[implStep.role]) || '';
       let dirtyRepos = [];
       try { dirtyRepos = inspectRunPost(dir, cfg).repos || []; } catch { dirtyRepos = []; }
-      const post = inheritRunPost(r);
+      const post = inheritRunPost(r, null, getProtectedBranches(loadConfig()));
       const cleanKey = String(key || '').trim().toUpperCase();
       const matchedItem = cleanKey
         ? (decisionContext.items || []).find((x) => String(x.key || '').toUpperCase() === cleanKey) || null
@@ -330,7 +335,7 @@ export function createApi({ send, platform = {}, scheduler = true, owner = 'desk
       });
       const onRerun = ({ rerunTask, handoff, run }) => {
         const useAuto = autoApprove !== undefined ? !!autoApprove : !!run.autoApprove;
-        const usePost = inheritRunPost(run, post || null);
+        const usePost = inheritRunPost(run, post || null, getProtectedBranches(cfg));
         const job = jobs.start({
           cwd,
           workflow: runWorkflowRef(dir),
@@ -373,7 +378,7 @@ export function createApi({ send, platform = {}, scheduler = true, owner = 'desk
       const task = buildFollowUpTask(r, cleanNote, { key: cleanKey });
       const handoff = buildHandoffPayload(r, dir, { key: cleanKey, note: cleanNote, skipLocate, implModel });
       const useAuto = autoApprove !== undefined ? !!autoApprove : !!r.autoApprove;
-      const usePost = inheritRunPost(r, post || null);
+      const usePost = inheritRunPost(r, post || null, getProtectedBranches(cfg));
       const job = jobs.start({
         cwd,
         workflow: runWorkflowRef(dir),
@@ -486,6 +491,16 @@ export function createApi({ send, platform = {}, scheduler = true, owner = 'desk
     // ───── 定时任务 ─────
     'sched:list': () => S.loadSchedules().map((x) => ({ ...x, whenText: S.describeWhen(x.when), project: path.basename(x.cwd) })),
     'sched:save': (x) => { const r = S.upsertSchedule(x); sched?.tick(); send('sched:changed', {}); return r; },
+    // 保存后只读检查一次需求里写的分支（不切换、不改文件），有问题提前提示；没写分支时返回 null
+    'sched:checkBranch': async (id) => {
+      const x = S.loadSchedules().find((y) => y.id === id);
+      if (!x) throw new Error('计划不存在');
+      const { repos } = resolveTargetRepos({ cwd: x.cwd, dirs: x.inputs?.dirs || [], workflow: loadWorkflow(x.cwd, x.workflow) });
+      const plan = await prepareTaskBranches({ repos, task: x.task, post: normalizePost(x.post), readOnly: true });
+      if (!plan) return null;
+      const bad = !!plan.blocked || Object.values(plan.repos).some((s) => s.status === 'unavailable');
+      return { bad, blocked: plan.blocked, text: plan.blocked || describeBranchPlan(plan) };
+    },
     'sched:delete': (id) => { S.deleteSchedule(id); send('sched:changed', {}); return true; },
     'sched:enable': (id, on) => { const r = S.setEnabled(id, on); send('sched:changed', {}); return r; },
     'sched:runNow': async (id) => {

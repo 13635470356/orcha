@@ -64,8 +64,9 @@ const api = createApi({
           : job.status === 'done-flagged' ? `已完成并收尾，但有单子需人工拍板${job.flaggedKeys?.length ? `：${job.flaggedKeys.join('、')}` : ''}`
           : job.status === 'awaiting-approval' ? '需要人工拍板（已暂停等待）'
             : `失败：${job.error || ''}`;
-      notify(`[${job.project}] ${job.scheduleName ? `定时任务"${job.scheduleName}"` : '任务'}${st}`);
+      notify(`[${job.project}] ${job.scheduleName ? `定时任务"${job.scheduleName}"` : '任务'}${st}${job.status === 'awaiting-approval' && job.error ? `：${job.error}` : ''}`);
     },
+    notifyText: notify,
     setOpenAtLogin(on) { app.setLoginItemSettings({ openAtLogin: on, args: ['--hidden'] }); },
     openPath: (p) => shell.openPath(p),
     showItem: (p) => shell.showItemInFolder(p),

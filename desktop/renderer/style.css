@@ -283,7 +283,7 @@ textarea { resize: vertical; line-height: 1.5; }
 .diff .h { color: var(--accent); font-weight: 600; display: block; margin-top: 8px; }
 .st-badge { font-size: 11.5px; padding: 1px 8px; border-radius: 999px; }
 .st-badge.done { background: var(--ok-soft); color: var(--ok); }
-.st-badge.done-unmet, .st-badge.done-arbitrated, .st-badge.done-flagged, .st-badge.paused { background: var(--warn-soft); color: var(--warn); }
+.st-badge.done-unmet, .st-badge.done-arbitrated, .st-badge.done-flagged, .st-badge.paused, .st-badge.skipped { background: var(--warn-soft); color: var(--warn); }
 .st-badge.awaiting-approval { background: var(--you-soft); color: var(--you); }
 .st-badge.failed, .st-badge.stopped { background: var(--err-soft); color: var(--err); }
 .st-badge.running { background: var(--accent-soft); color: var(--accent); }

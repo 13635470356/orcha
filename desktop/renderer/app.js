@@ -639,7 +639,7 @@ async function decideGroup(b, g, action) {
   const label = decideActionLabel[action];
   const ans = await dialog({
     title: `${label}：${g.id}`,
-    text: action === 'drop' ? '放弃后该组不再执行，其单子标为未修复且不回写 Jira。可选填放弃原因。' : action === 'rerun' ? '将以人工值守方式重跑该组（拍板请求会正常弹出）。可填写给 agent 的补充意见。' : '接受搁置的改动并继续。可选填备注。',
+    text: action === 'drop' ? '放弃后该组不再执行，其单子标为未修复且不回写 Jira。可选填放弃原因。' : action === 'rerun' ? (g.deferred?.kind === 'branch' ? '该组因分支问题没有执行。请填写要用的分支，例如「仓库名: test/V20261224」；如果分支已建好，可以留空直接重跑。' : '将以人工值守方式重跑该组（拍板请求会正常弹出），沿用已有的定位结论。可填写给 agent 的补充意见；需要重新定位时请写明「重新定位」。') : '接受搁置的改动并继续。可选填备注。',
     input: '备注/意见（可选）',
     buttons: [{ label: '取消', value: null }, { label, value: 'ok', cls: action === 'drop' ? 'danger' : 'primary' }],
   });
@@ -657,7 +657,7 @@ function renderDecisionList(b) {
       h('div', { class: 'row between', style: 'gap:8px;flex-wrap:wrap' },
         h('div', {}, h('b', { class: 'mono' }, g.id), ` [${g.keys.join(',')}] `, h('span', { class: 'chip edit' }, groupStatusLabel[g.status] || g.status)),
         h('div', { class: 'wf-actions' },
-          g.status === 'deferred' ? h('button', { class: 'btn small primary', onclick: guard(() => decideGroup(b, g, 'accept')) }, '接受') : null,
+          g.status === 'deferred' && (d?.kind !== 'branch' || d.parked?.length) ? h('button', { class: 'btn small primary', onclick: guard(() => decideGroup(b, g, 'accept')) }, '接受') : null,
           h('button', { class: 'btn small', onclick: guard(() => decideGroup(b, g, 'rerun')) }, '带意见重跑'),
           h('button', { class: 'btn small danger', onclick: guard(() => decideGroup(b, g, 'drop')) }, '放弃'))),
       h('div', { style: 'font-size:12.5px;color:var(--text-2);margin-top:4px' }, reason),
@@ -725,7 +725,9 @@ function renderBatches() {
     const tokStr = b.usage?.tokens?.total ? `${fmtTok(b.usage.tokens.total)} tok（${tokParts(b.usage.tokens)}）· ${costStr}` : '';
     const canResume = ['paused', 'failed', 'awaiting-approval'].includes(b.status) && b.integration?.status !== 'awaiting-approval';
     const canWaive = ['awaiting-approval', 'failed'].includes(b.integration?.status);
-    const canPublish = ['passed', 'waived'].includes(b.integration?.status) && b.publish?.status !== 'complete';
+    // 有单子在等推送时也能补发布：人工推送后点一次，核对远端并补流转
+    const awaitingPush = Object.values(b.publish?.jira || {}).some((x) => x.awaitingPush);
+    const canPublish = ['passed', 'waived'].includes(b.integration?.status) && (b.publish?.status !== 'complete' || awaitingPush);
     const canCancel = ['running', 'paused', 'awaiting-approval', 'integrating', 'failed'].includes(b.status);
     return h('div', { style: 'padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--panel-2)' },
       h('div', { class: 'row between', style: 'gap:8px;flex-wrap:wrap' },
@@ -751,6 +753,9 @@ function renderBatches() {
           b.archived ? h('button', { class: 'btn small danger', disabled: !!b.deleteBlock, title: b.deleteBlock || '', onclick: guard(() => deleteBatch(b)) }, '删除') : null)),
       b.archived && b.deleteBlock ? h('div', { style: 'font-size:12px;color:var(--text-3);margin-top:4px' }, `暂不能删除：${b.deleteBlock}`) : null,
       b.pauseReason ? h('div', { style: 'font-size:12px;color:var(--warn);margin-top:4px' }, `⚠ ${b.pauseReason}`) : null,
+      Object.keys(b.branchPlan?.repos || {}).length ? h('div', { style: 'font-size:12px;color:var(--text-3);margin-top:4px' },
+        `分支：${Object.values(b.branchPlan.repos).map((s) => (s.status === 'unavailable' ? `${s.name} 不可用（${s.reason}）` : `${s.name} ${s.branch}`)).join('；')}`) : null,
+      (b.publish?.notes || []).filter((n) => /^\[(?:未推送|分支)\]/.test(n)).map((n) => h('div', { style: 'font-size:12px;color:var(--warn);margin-top:4px' }, `⚠ ${n}`)),
       b.status === 'done-partial' && b.decisionNote ? h('div', { style: 'font-size:12px;color:var(--warn);margin-top:4px' }, `⚠ ${b.decisionNote}`) : null,
       b.integration?.skipped ? h('div', { style: 'font-size:12px;color:var(--warn);margin-top:4px' }, `⚠ ${b.integration.note || '未做批次回归（未配置测试命令）'}`) : null,
       groupsRow,
@@ -1070,7 +1075,7 @@ A.on('run:event', ({ jobId, type, data }) => {
 
 // ───────── 定时任务页 ─────────
 const fmtTime = (iso) => (iso ? new Date(iso).toLocaleString() : '-');
-const schedStatus = { done: '完成', 'done-unmet': '完成（未达标）', 'done-arbitrated': '完成（AI拍板）', 'done-flagged': '完成（待拍板）', 'awaiting-approval': '待拍板', failed: '失败', stopped: '已停止', missed: '错过', paused: '已暂停（需处理）' };
+const schedStatus = { done: '完成', 'done-unmet': '完成（未达标）', 'done-arbitrated': '完成（AI拍板）', 'done-flagged': '完成（待拍板）', 'awaiting-approval': '待拍板', failed: '失败', stopped: '已停止', missed: '错过', skipped: '本次跳过', paused: '已暂停（需处理）' };
 async function loadSchedules() {
   const [list, log] = await Promise.all([call('sched:list'), call('sched:log')]);
   const box = $('#sched-list'); box.innerHTML = '';
@@ -1088,9 +1093,10 @@ async function loadSchedules() {
         h('div', { class: 'nm' }, x.name, h('span', { class: 'chip acc' }, x.whenText), h('span', { class: 'chip' + (x.approval === 'wait' ? ' you' : '') }, x.approval === 'wait' ? '等我拍板' : '无人值守'),
           (x.post?.branch || x.post?.autoBranch) ? h('span', { class: 'chip' }, `🌿 ${x.post.branch || '需求分支'}`) : null,
           x.post?.push ? h('span', { class: 'chip' }, '推送') : null, x.post?.jira ? h('span', { class: 'chip' }, '回写Jira') : null,
-          x.lastStatus ? h('span', { class: `st-badge ${x.lastStatus === 'missed' ? 'stopped' : x.lastStatus}` }, `上次：${schedStatus[x.lastStatus] || x.lastStatus}`) : null),
+          x.lastStatus ? h('span', { class: `st-badge ${x.lastStatus === 'missed' ? 'stopped' : x.lastStatus}`, title: x.lastError || '' }, `上次：${schedStatus[x.lastStatus] || x.lastStatus}`) : null),
         h('div', { class: 'ds' }, h('span', {}, `📁 ${x.project}`), h('span', {}, `⇄ ${baseName(x.workflow).replace(/\.json$/, '')}`), h('span', {}, `下次：${x.enabled ? fmtTime(x.nextRun) : pausedOff ? '已暂停（处理后重新启用）' : '已停用'}`)),
-        h('div', { class: 'ds', title: x.task }, h('span', { style: 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap' }, x.task))),
+        h('div', { class: 'ds', title: x.task }, h('span', { style: 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap' }, x.task)),
+        ['skipped', 'paused'].includes(x.lastStatus) && x.lastError ? h('div', { style: 'font-size:12px;color:var(--warn);margin-top:4px' }, `⚠ ${x.lastError}`) : null),
       h('div', { class: 'wf-actions' },
         h('button', { class: 'btn small', onclick: guard(async () => {
           const j = await call('sched:runNow', x.id);
@@ -1260,6 +1266,9 @@ async function openScheduleEditor(x = {}) {
       m.close();
       toast(`已保存，下次执行：${fmtTime(saved.nextRun)}`);
       go('schedules');
+      // 查远端要几秒，不挡住保存；检查本身失败不影响计划
+      const chk = await call('sched:checkBranch', saved.id).catch(() => null);
+      if (chk?.bad) toast(`计划已保存，但分支检查有问题：${chk.text}`, true);
     }) }, '保存')],
   });
 }
@@ -1567,11 +1576,13 @@ async function openFollowUpModal(run, { item = null, mode = 'followUp' } = {}) {
       okBtn.disabled = true; okBtn.textContent = '启动中…';
       try {
         let job = null;
+        let delivered = false;
         if (isFlaggedRerun) {
           const res = await call('run:decideFlagged', {
             cwd, runId: run.id, key: item.key, action: 'rerun', note,
             skipLocate: st.skipLocate, implModel: st.implModel, autoApprove: st.auto, post: postBox.get(),
           });
+          delivered = res.action === 'deliver';
           job = res.rerun?.job || null;
         } else {
           const res = await call('run:followUp', {
@@ -1587,7 +1598,9 @@ async function openFollowUpModal(run, { item = null, mode = 'followUp' } = {}) {
           go('run');
           selectJob(job.id);
         }
-        toast(`${item?.key ? `${item.key} ` : ''}已发起增量修改${st.skipLocate ? '（跳过重复定位）' : ''}`);
+        toast(delivered
+          ? `${item.key} 的意见只涉及合并、推送、回写，已直接执行，结果见「提交与 Jira 回写」`
+          : `${item?.key ? `${item.key} ` : ''}已发起增量修改${st.skipLocate ? '（跳过重复定位）' : ''}`);
       } catch (e) {
         okBtn.disabled = false; okBtn.textContent = '带意见开始修改';
         throw e;

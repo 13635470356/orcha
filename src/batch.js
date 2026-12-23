@@ -663,11 +663,39 @@ export function validateBatchPlan(plan, expectedKeys, { strongGroups = [], repai
   };
 }
 
+// 单独出现时分不清是哪个页面的通用词，不能只凭后缀相同就合并
+const GENERIC_PAGE = /^(?:管理|查询|统计|记录|设置|账单|订单|明细|报表|信息|数据|首页)$/;
+
+/** 单子标题里的端/模块标签、页面名和页面类型：「【app】分户仪表抄表页面：…」→ { tag: 'app', page: '分户仪表抄表', kind: '页面' }；缺一项返回 null */
+function parsePageRef(summary) {
+  const m = String(summary || '').match(/^\s*(?:CLONE\s*-\s*)?【([^】]+)】(.*)$/);
+  const x = m?.[2].match(/([\u4e00-\u9fa5]{2,16}?)的?(页面|列表|弹窗|详情|界面)/);
+  return x ? { tag: m[1].trim().toLowerCase(), page: x[1], kind: x[2].replace('界面', '页面') } : null;
+}
+
+/**
+ * 同父单、同端、同页面、同修复版本的单子共用一次定位：这类单子改动点高度重合，分开定位是重复开销。
+ * 页面名互为后缀算同一页面（「分户仪表抄表」与「抄表」），页面类型不同或后缀是通用词（管理、账单等）的不算。返回 [[单号…]]，每组不超过 maxSize。
+ */
+export function findSamePageClusters(issues, maxSize) {
+  const clusters = [];
+  for (const it of issues) {
+    const ref = parsePageRef(it.summary);
+    if (!it.parent?.key || !ref) continue;
+    const scope = [it.parent.key, ref.tag, ref.kind, (it.fixVersions || []).map((v) => v.name || v).sort().join('|')].join('\n');
+    const hit = clusters.find((c) => c.scope === scope && c.keys.length < maxSize
+      && c.pages.every((p) => p === ref.page || (p.endsWith(ref.page) && !GENERIC_PAGE.test(ref.page)) || (ref.page.endsWith(p) && !GENERIC_PAGE.test(p))));
+    if (hit) { hit.keys.push(it.key); hit.pages.push(ref.page); } else clusters.push({ scope, keys: [it.key], pages: [ref.page] });
+  }
+  return clusters.filter((c) => c.keys.length > 1).map((c) => ({ keys: c.keys, page: c.pages.at(-1) }));
+}
+
 /**
  * 确定性分组 + 独立依赖图 + 可选第二阶段受控语义辅助。
  * - 已确认强关联约束（strongGroups）：必须合组，超 targetGroupSize 保留完整组并标 oversized
  * - blocks/is blocked by：转为组间有向依赖边
- * - 同 parent / relates / 描述互引 / 同模块：仅记为候选，首版默认一单一组
+ * - 同父单 + 同端 + 同页面 + 同修复版本：合并为一组共用定位（findSamePageClusters），合并后成环则放弃合并
+ * - 其余同 parent / relates / 描述互引 / 同模块：仅记为候选，默认一单一组
  * - mode='single' 只拆软关联建议，不能绕过已确认强关联约束，依赖图保留
  */
 export async function groupJiraIssues(issues, {
@@ -756,13 +784,21 @@ export async function groupJiraIssues(issues, {
       deterministicClusters.push({ keys: ks, strong: true, reason: sg.reason, evidence: sg.evidence });
     }
   }
-  for (const it of list) {
-    if (placed.has(it.key)) continue;
-    placed.add(it.key);
-    deterministicClusters.push({ keys: [it.key], strong: false, reason: '确定性独立组（无已确认共同修复证据）', evidence: [] });
-  }
-
+  const singles = list.filter((it) => !placed.has(it.key));
+  const toCluster = (it) => ({ keys: [it.key], strong: false, reason: '确定性独立组（无已确认共同修复证据）', evidence: [] });
+  const strongClusters = [...deterministicClusters];
+  deterministicClusters.push(...singles.map(toCluster));
   let plan = buildGroupsFromClusters(deterministicClusters);
+  const samePage = mode === 'single' ? [] : findSamePageClusters(singles, targetGroupSize);
+  if (samePage.length) {
+    const merged = singles.flatMap((it) => {
+      const c = samePage.find((x) => x.keys.includes(it.key));
+      if (!c) return [toCluster(it)];
+      return c.keys[0] === it.key ? [{ keys: c.keys, strong: false, softMerged: true, reason: `同父单、同页面（${c.page}），共用一次定位`, evidence: [] }] : [];
+    });
+    const mergedPlan = buildGroupsFromClusters([...strongClusters, ...merged]);
+    if (topologicalSortGroups(mergedPlan.groups).ok) plan = mergedPlan;
+  }
   let semanticFallback = null;
   let semanticSuggestions = [];
 
@@ -1152,11 +1188,33 @@ export function formatAttachmentLine(attachments) {
   return `  - 附件 ${list.length} 个（须逐个下载查看）：${shown.join('、')}${more}`;
 }
 
+const MAX_FACT_LINE = 200;
+const MAX_FACTS_TOTAL = 1500;
+
+/** 提取定位步输出的 [[FACTS]] 清单（分支、环境、公共代码位置等可供后续组直接使用的事实），逐行截断 */
+export function extractFacts(text) {
+  return [...String(text || '').matchAll(/\[\[FACTS\]\]([\s\S]*?)\[\[\/FACTS\]\]/g)]
+    .flatMap((m) => m[1].split('\n'))
+    .map((l) => l.replace(/^[\s\-*]+/, '').trim().slice(0, MAX_FACT_LINE))
+    .filter(Boolean);
+}
+
+/** 追加事实并去重，总字数超出上限时不再追加 */
+export function mergeFacts(facts, added) {
+  const out = [...(facts || [])];
+  for (const f of added) {
+    if (out.includes(f)) continue;
+    if (out.join('').length + f.length > MAX_FACTS_TOTAL) break;
+    out.push(f);
+  }
+  return out;
+}
+
 /**
  * 构造单组初始任务指令：
  * - 完整保留通用要求（分支、租户、代码目录职责映射、测试要求），不靠盲目删编号来清洗
  * - 显式指定本组单号列表、运行目录与本组分析目录
- * - 不注入任何前组输出、摘要或 diff
+ * - 不注入任何前组输出、摘要或 diff；只带前面组明确列出的短事实（facts）和开跑前检查过的各仓库分支（branchText）
  */
 export function buildGroupTask(commonRequirements, groupIssues, {
   groupId = '',
@@ -1164,6 +1222,8 @@ export function buildGroupTask(commonRequirements, groupIssues, {
   runDir = '',
   analysisDir = '',
   unpreservedNotes = [],
+  branchText = '',
+  facts = [],
 } = {}) {
   const issues = (groupIssues || []).map((it) => (typeof it === 'string' ? { key: it, summary: '' } : it));
   const keyLines = issues.flatMap((it) => {
@@ -1181,6 +1241,12 @@ export function buildGroupTask(commonRequirements, groupIssues, {
   ];
   if (unpreservedNotes.length) {
     sections.push('', '## 条件提示', ...unpreservedNotes.map((n) => `- ${n}`));
+  }
+  if (branchText) {
+    sections.push('', '## 目标分支（orcha 已检查并切换到位，无需再核对或切换）', branchText, '标为「不可用」的仓库不要修改；某个单子必须改这些仓库时，照常完成定位并写清要改的仓库。');
+  }
+  if (facts.length) {
+    sections.push('', '## 本批已查明的事实（来自前面的组，直接使用；与你看到的代码不符时以代码为准）', ...facts.map((f) => `- ${f}`));
   }
   sections.push(
     '',

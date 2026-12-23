@@ -6,7 +6,7 @@ import { runWorkflow, resolveTool, runLightDraftCall } from './runner.js';
 import { createCliUi, c } from './ui-cli.js';
 import { computeStats, fmtTokens } from './stats.js';
 import { inspectSkills } from './skills.js';
-import { normalizePost, decideFlaggedIssue, inheritRunPost } from './postrun.js';
+import { normalizePost, decideFlaggedIssue, inheritRunPost, getProtectedBranches } from './postrun.js';
 
 const HELP = `
 orcha — 本机 AI 编程 CLI 编排器
@@ -192,10 +192,13 @@ export async function main(argv) {
           console.log(c.green(`✔ ${res.key} 已认可并补写 Jira，当前状态：${res.jira?.status || '-'}；记录状态：${res.status}`));
         } else if (action === 'dismiss') {
           console.log(c.green(`✔ ${res.key} 已标记为人工处理完成；记录状态：${res.status}`));
+        } else if (res.action === 'deliver') {
+          console.log(c.green(`✔ ${res.key} 的意见只涉及合并、推送、回写，已直接执行（没有调用模型改代码）`));
+          for (const n of res.delivery.notes) console.log(`  ${n}`);
         } else if (action === 'rerun') {
           console.log(c.cyan(`▶ ${res.key} 已记录确认意见，开始基于原记录增量修改${res.handoff?.skipLocate ? '（跳过重复定位）' : ''}…`));
           const hasPostFlag = opts.push || opts.jira || opts.branch || opts['no-branch'];
-          const usePost = inheritRunPost(res.run, hasPostFlag ? postFromOpts(opts) : null);
+          const usePost = inheritRunPost(res.run, hasPostFlag ? postFromOpts(opts) : null, getProtectedBranches(cfg));
           const useAuto = opts.yes ? true : !!res.run.autoApprove;
           await runCli(wf, {
             task: res.rerunTask,

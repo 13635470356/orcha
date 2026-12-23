@@ -171,6 +171,7 @@ export function resolveLazy(b) {
 // 提交（可能跑 hook）和网络操作走异步子进程：不阻塞界面进程，可超时、可被"停止"打断
 const COMMIT_TIMEOUT_MS = 10 * 60000;
 const NET_TIMEOUT_MS = 5 * 60000;
+const LS_REMOTE_TIMEOUT_MS = 60000;
 // 文件名按字面匹配，避免 pages/[id].vue 之类被当成通配符多匹配
 const LITERAL = { GIT_LITERAL_PATHSPECS: '1' };
 const splitZ = (s) => s.split('\0').filter(Boolean);
@@ -185,7 +186,7 @@ function noPromptEnv(dir) {
 async function gitAsync(dir, args, { env, input, timeoutMs, signal } = {}) {
   const r = await runStreaming('git', ['-c', 'core.quotepath=false', ...args], { cwd: dir, stdin: input ?? null, timeoutMs, signal, env });
   const err = r.timedOut ? `超时（${Math.round(timeoutMs / 60000)} 分钟）` : signal?.aborted ? '已停止' : (r.stderr || r.stdout).trim().slice(0, 600);
-  return { ok: r.code === 0 && !r.timedOut, err };
+  return { ok: r.code === 0 && !r.timedOut, err, out: r.stdout || '' };
 }
 
 export function getRepoRoot(dir) { return must(git(dir, ['rev-parse', '--show-toplevel']), '读取仓库根目录'); }
@@ -245,9 +246,31 @@ export function isAncestor(dir, ancestor, ref = 'HEAD') {
   return git(dir, ['merge-base', '--is-ancestor', ancestor, ref]).code === 0;
 }
 
-/** 在指定 worktree 中 cherry-pick 单个提交，返回 { ok, conflicts, commit, err } */
-export function cherryPickCommit(dir, commitHash) {
-  const r = git(dir, ['cherry-pick', commitHash], { env: IDENTITY });
+/** 提交是否已在任一远端分支上（按本地的远端跟踪记录判断） */
+export function isOnRemote(dir, commit) {
+  return !!git(dir, ['for-each-ref', '--contains', commit, '--count=1', '--format=%(refname)', 'refs/remotes']).out.trim();
+}
+
+/** 仓库里有没有没完成的合并 / cherry-pick / revert / rebase 或未解决的冲突；有则返回说明，没有返回空串 */
+export function getPendingOperation(dir) {
+  const refs = { MERGE_HEAD: '合并', CHERRY_PICK_HEAD: 'cherry-pick', REVERT_HEAD: 'revert' };
+  const hit = Object.keys(refs).find((r) => git(dir, ['rev-parse', '-q', '--verify', r]).code === 0);
+  if (hit) return `有没有完成的${refs[hit]}，请先处理完`;
+  const rebasing = ['rebase-merge', 'rebase-apply'].some((d) => fs.existsSync(path.resolve(dir, git(dir, ['rev-parse', '--git-path', d]).out.trim())));
+  if (rebasing) return '有没有完成的 rebase，请先处理完';
+  return conflictedFiles(dir).length ? '有没有解决完的冲突文件，请先处理完' : '';
+}
+
+/** 当前分支上与指定提交内容相同的提交（含它自己）；没有时返回空串 */
+export function findEquivalentCommit(dir, commit) {
+  if (isAncestor(dir, commit)) return commit;
+  const r = git(dir, ['rev-list', '--cherry-mark', '--left-right', `HEAD...${commit}`, `^${commit}^`]);
+  return r.out.split('\n').map((l) => l.trim()).filter((l) => l.startsWith('=')).map((l) => l.slice(1)).find((c) => c !== commit) || '';
+}
+
+/** cherry-pick 单个提交，返回 { ok, conflicts, commit, err }。asUser：用户自己的仓库里用用户的 git 身份提交 */
+export function cherryPickCommit(dir, commitHash, { asUser = false } = {}) {
+  const r = git(dir, ['cherry-pick', commitHash], { env: asUser ? {} : IDENTITY });
   if (r.code === 0) return { ok: true, conflicts: [], commit: head(dir) };
   const conflicts = conflictedFiles(dir);
   if (conflicts.length) {
@@ -317,6 +340,23 @@ export function getUpstream(dir, branch) {
 export function hasRemote(dir, name) { return git(dir, ['remote']).out.split('\n').map((s) => s.trim()).includes(name); }
 /** 还没推送到该远端任何分支的提交 */
 export function listUnpushed(dir, remote) { return git(dir, ['log', '--format=%H', 'HEAD', '--not', `--remotes=${remote}`]).out.split('\n').map((s) => s.trim()).filter(Boolean); }
+
+/** 向远端查询全部分支（不改本地记录）。返回 { ok, heads: Map<分支名, 提交>, err } */
+export async function listRemoteHeads(dir, remote, { signal } = {}) {
+  const r = await gitAsync(dir, ['ls-remote', '--heads', remote], { env: noPromptEnv(dir), timeoutMs: LS_REMOTE_TIMEOUT_MS, signal });
+  const heads = new Map();
+  if (r.ok) {
+    for (const line of r.out.split('\n')) {
+      const m = line.trim().match(/^([0-9a-f]+)\s+refs\/heads\/(.+)$/);
+      if (m) heads.set(m[2], m[1]);
+    }
+  }
+  return { ok: r.ok, heads, err: r.err };
+}
+/** 只获取远端的一个分支，更新对应的远端跟踪记录 */
+export async function fetchBranch(dir, remote, branch, { signal } = {}) {
+  return gitAsync(dir, ['fetch', '-q', '--no-tags', remote, `+refs/heads/${branch}:refs/remotes/${remote}/${branch}`], { env: noPromptEnv(dir), timeoutMs: NET_TIMEOUT_MS, signal });
+}
 
 /** git pull（合并方式）。失败时只要还处于合并中就 merge --abort 恢复原状，返回 { ok, err, conflicts, stillMerging } */
 export async function pullMerge(dir, { signal } = {}) {

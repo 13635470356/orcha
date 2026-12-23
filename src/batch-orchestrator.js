@@ -14,10 +14,10 @@ import * as G from './git.js';
 import * as J from './jira.js';
 import { killTree } from './proc.js';
 import { runLightDraftCall } from './runner.js';
-import { getProtectedBranches, pushBatchRepos, publishBatchJira, normalizePost } from './postrun.js';
+import { getProtectedBranches, pushBatchRepos, publishBatchJira, normalizePost, buildHandoffPayload } from './postrun.js';
 import { computeBatchStats } from './stats.js';
 import {
-  resolveTargetRepos, acquireRepoLocks, persistBlockedRecoveryLocks,
+  resolveTargetRepos, acquireRepoLocks, persistBlockedRecoveryLocks, inspectRepoLock,
   recoverRepoLock, findUndeclaredRepos, pidAlive,
 } from './repo-lock.js';
 import {
@@ -28,9 +28,10 @@ import {
   reconcileInterruptedBatches, checkGroupDependencies,
 } from './batch-state.js';
 import {
-  buildBatchPlan, applyPlanEdits, buildGroupTask,
+  buildBatchPlan, applyPlanEdits, buildGroupTask, extractFacts, mergeFacts,
   classifyExplicitKeys, parseNaturalFilters, hasNarrowingFilters,
 } from './batch.js';
+import { parseTaskBranches, prepareTaskBranches, refreshTaskBranches, recheckReadyRepos, describeBranchPlan, versionMismatch } from './branch-preflight.js';
 
 function workflowEditsCode(wf) {
   let edits = false;
@@ -54,6 +55,13 @@ function parseJsonOutput(text) {
   if (start < 0 || end < start) throw new Error('模型输出不包含 JSON 对象');
   return JSON.parse(body.slice(start, end + 1));
 }
+
+/** 分支无法确定而不启动/不继续：调用方据此区分「需要改需求或分支」与真正的故障 */
+function branchError(reason) {
+  return Object.assign(new Error(`目标分支无法确定，未启动：${reason}`), { branchBlocked: true });
+}
+
+const fixVersionNames = (issue) => (issue?.fixVersions || []).map((v) => v?.name || String(v));
 
 export class BatchOrchestrator {
   /**
@@ -237,10 +245,17 @@ export class BatchOrchestrator {
     }
 
     // 9) 启动批次
-    const batch = await this.startBatch({
-      cwd, planId: plan.planId, planVersion: plan.version, workflow, inputs, post: normPost,
-      autoApprove, dryRun, source, scheduleId, scheduleName, skipLiveRecheck: true,
-    });
+    let batch;
+    try {
+      batch = await this.startBatch({
+        cwd, planId: plan.planId, planVersion: plan.version, workflow, inputs, post: normPost,
+        autoApprove, dryRun, source, scheduleId, scheduleName, skipLiveRecheck: true,
+      });
+    } catch (e) {
+      // 分支问题只跳过这一次（分支建好后下次照常跑），定时任务不停用
+      if (e.branchBlocked) return { kind: 'none', reason: e.message, blocked: true, skipOnly: true, warnings };
+      throw e;
+    }
     return { kind: 'batch', batch, keys, warnings };
   }
 
@@ -330,6 +345,21 @@ export class BatchOrchestrator {
       throw new Error(`无法获取批次所需的全部仓库锁：${reasons}`);
     }
 
+    // 开跑前检查分支（不调用模型）：能确定的自动切换，整体确定不了就不启动
+    let branchPlan = null;
+    let mismatched = new Map();
+    try {
+      branchPlan = await prepareTaskBranches({ repos: targetRepos, task: effectivePlan.task, post: normPost, readOnly: dryRun });
+      if (branchPlan?.blocked) throw branchError(branchPlan.blocked);
+      mismatched = this._findVersionMismatch(effectivePlan, branchPlan);
+      if (mismatched.size && effectivePlan.groups.every((g) => mismatched.has(g.id))) {
+        throw branchError([...mismatched.values()].join('；'));
+      }
+    } catch (e) {
+      lock.release();
+      throw e;
+    }
+
     const repoSnapshots = targetRepos.map((r) => {
       const st = G.inspectRepoState(r.dir);
       return { ...r, baseBranch: st.branch, baseHead: st.head, preDirty: st.dirty };
@@ -338,8 +368,9 @@ export class BatchOrchestrator {
     const manifest = createBatchManifest({
       batchId, plan: effectivePlan, cwd, workflow: wf.__file, repos: repoSnapshots,
       post: normPost, autoApprove, dryRun, inputs, source, scheduleId, scheduleName,
-      branchMode: effectiveBranchMode, continueIndependentOnFailure,
+      branchMode: effectiveBranchMode, continueIndependentOnFailure, branchPlan,
     });
+    for (const [gid, reason] of mismatched) this._holdForBranch(manifest, manifest.groups.find((g) => g.id === gid), reason);
     manifest.integration.command = String(integrationTestCmd || wf.batchTestCmd || cfg.batchTestCmd || '').trim();
     manifest.status = 'running';
 
@@ -349,6 +380,13 @@ export class BatchOrchestrator {
     } catch (e) {
       lock.release();
       throw new Error(`批次清单持久化失败，已中止启动：${e.message}`);
+    }
+
+    if (branchPlan) {
+      const held = [...mismatched.values()].map((r) => `\n- 本次不处理：${r}`).join('');
+      const bad = held || Object.values(branchPlan.repos).some((s) => s.status === 'unavailable');
+      // notify：有仓库或单子处理不了时，由界面层弹系统通知
+      this.emit('batch-log', { level: bad ? 'warn' : 'info', notify: !!bad, text: `批次 ${batchId} 代码仓库分支：\n${describeBranchPlan(branchPlan)}${held}` });
     }
 
     const controller = new AbortController();
@@ -362,6 +400,51 @@ export class BatchOrchestrator {
     });
     ctx.promise = promise;
     return { ...this.statusView(manifest), _promise: promise };
+  }
+
+  /** 修复版本与通用分支对不上的组：Map<组号, 原因> */
+  _findVersionMismatch(plan, branchPlan) {
+    const out = new Map();
+    if (!branchPlan?.branch) return out;
+    for (const g of plan.groups) {
+      const bad = g.keys.filter((k) => versionMismatch(branchPlan.branch, fixVersionNames(plan.issuesMeta?.[k])));
+      if (bad.length) out.set(g.id, bad.map((k) => `${k} 的修复版本是 ${fixVersionNames(plan.issuesMeta[k]).join('、')}，与分支 ${branchPlan.branch} 对不上`).join('；'));
+    }
+    return out;
+  }
+
+  /** 拍板意见里有没有写明要用的分支 */
+  _notesBranch(manifest, note) {
+    const r = parseTaskBranches(note, manifest.repos.map((x) => x.name));
+    return !!r.branch || Object.keys(r.perRepo).length > 0;
+  }
+
+  /** 因分支问题直接进入待拍板清单（不调用模型），依赖它的组一并等待 */
+  _holdForBranch(manifest, group, reason) {
+    group.status = GROUP_STATUS.DEFERRED;
+    group.error = reason;
+    group.deferred = { at: new Date().toISOString(), kind: 'branch', fromStatus: GROUP_STATUS.QUEUED, reason, runId: null, runDir: null, arbiter: null, parked: [] };
+    this._blockWaiting(manifest, group);
+  }
+
+  /** 依赖待拍板组的下游组标为等待拍板 */
+  _blockWaiting(manifest, group) {
+    const reason = `前置组 ${group.id} 待人工拍板`;
+    this._blockDownstreamGroups(manifest, group.id, reason);
+    for (const g of manifest.groups) if (g.status === GROUP_STATUS.BLOCKED && g.error === reason) g.waitingDecision = group.id;
+  }
+
+  /** 续跑/拍板重跑前刷新分支检查结果；新切换的仓库同步更新批次起点。返回无法继续的原因，正常为空串 */
+  async _refreshBranches(manifest, targetRepos, { extraText = '', signal } = {}) {
+    const next = await refreshTaskBranches(manifest.branchPlan, { repos: targetRepos, task: manifest.task, post: manifest.post, extraText, signal, readOnly: manifest.dryRun });
+    if (next?.blocked) return next.blocked;
+    manifest.branchPlan = next;
+    for (const r of manifest.repos) {
+      if (!next?.repos[r.id]?.switched) continue;
+      const st = G.inspectRepoState(r.dir);
+      Object.assign(r, { baseBranch: st.branch, baseHead: st.head, preDirty: st.dirty });
+    }
+    return '';
   }
 
   /** 恢复暂停/中断的批次：核对锁、仓库 HEAD 与已发生副作用，从断点继续 */
@@ -386,6 +469,7 @@ export class BatchOrchestrator {
 
     // 重新解析仓库集合并核实/恢复锁
     const { repos: targetRepos } = resolveTargetRepos({ cwd, dirs: manifest.inputs?.dirs || [], workflow: wf });
+    const wasBlocked = targetRepos.some((r) => inspectRepoLock(r.id).blocked);
     for (const r of targetRepos) {
       recoverRepoLock(r.id, { allowBlocked: true, expectedBatchId: batchId });
       if (recoverStale) recoverRepoLock(r.id, { allowBlocked: false });
@@ -394,6 +478,22 @@ export class BatchOrchestrator {
     if (!lock.ok) {
       const reasons = [...(lock.conflicts || []), ...(lock.staleLocks || [])].map((x) => x.reason).join('；');
       throw new Error(`恢复前无法获取仓库锁：${reasons}`);
+    }
+
+    // 分支检查要访问远端，先登记为活动批次，期间的取消、拍板、归档才能看到它
+    const controller = new AbortController();
+    const ctx = { manifest, lock, controller, activeJobId: null };
+    this.activeBatches.set(batchId, ctx);
+    try {
+      const blocked = await this._refreshBranches(manifest, targetRepos, { signal: controller.signal });
+      if (controller.signal.aborted) throw new Error('已停止');
+      if (blocked) throw branchError(blocked);
+    } catch (e) {
+      this.activeBatches.delete(batchId);
+      // 恢复前就被阻断的仓库可能留有未提交改动，检查没通过时继续阻断，不能放给其它任务
+      if (wasBlocked && !manifest.cancelled) persistBlockedRecoveryLocks(lock.lockToken, { reason: manifest.pauseReason || e.message, batchId });
+      else lock.release();
+      throw e;
     }
 
     // 核对仓库分支与运行中异常：将被中断/暂停/失败的组重新置为可恢复状态
@@ -413,11 +513,13 @@ export class BatchOrchestrator {
         g.error = null;
       }
     }
-    saveBatchManifest(manifest);
-
-    const controller = new AbortController();
-    const ctx = { manifest, lock, controller, activeJobId: null };
-    this.activeBatches.set(batchId, ctx);
+    try {
+      saveBatchManifest(manifest);
+    } catch (e) {
+      this.activeBatches.delete(batchId);
+      lock.release();
+      throw e;
+    }
     this.emit('batch-update', this.statusView(manifest));
 
     const promise = this._runBatchLoop(ctx).finally(() => {
@@ -721,10 +823,14 @@ export class BatchOrchestrator {
         const groupIssues = group.keys.map((k) => manifest.issuesMeta?.[k] || { key: k, summary: '' });
         const analysisDir = path.join(batchDirOf(manifest.cwd, manifest.batchId), 'groups', group.id, 'analysis');
         fs.mkdirSync(analysisDir, { recursive: true });
+        const branchNotes = manifest.dryRun ? [] : recheckReadyRepos(manifest.branchPlan);
+        manifest.publish.notes.push(...branchNotes.map((n) => `[分支] ${group.id} 执行前：${n}`));
         const groupTask = buildGroupTask(manifest.commonRequirements, groupIssues, {
           groupId: group.id,
           batchId: manifest.batchId,
           analysisDir,
+          branchText: describeBranchPlan(manifest.branchPlan),
+          facts: manifest.facts,
         });
 
         group.status = GROUP_STATUS.RUNNING;
@@ -760,6 +866,8 @@ export class BatchOrchestrator {
             whitelistKeys: group.keys,
             priorTouchedFiles: manifest.branchMode === 'same' ? manifest.touchedFiles : [],
             commitOnly: !manifest.dryRun,
+            branchPlan: manifest.branchPlan,
+            isolated: !!isolatedMap,
             attemptId: `${group.id}-${group.runIds.length + 1}`,
           },
           batchLockToken: lock.lockToken,
@@ -770,7 +878,8 @@ export class BatchOrchestrator {
         // 8a) 无人值守：待拍板/失败的组改为搁置（改动另存补丁并还原工作区），下游依赖组进入待拍板清单，继续执行后续独立组
         // 组内已有部分仓库提交成功（多仓库提交失败一半等）时不搁置：已提交的改动没法另存补丁，按原规则暂停整批交人核对
         const strayCommits = (jobResult.postResult?.commit || []).some((c) => c.commit);
-        if (manifest.autoApprove && !manifest.dryRun && !manifest.cancelled && !controller.signal.aborted && !strayCommits
+        // 因分支问题停下的组有人值守时也只搁置这一组
+        if ((manifest.autoApprove || jobResult.branchBlocked) && !manifest.dryRun && !manifest.cancelled && !controller.signal.aborted && !strayCommits
           && [GROUP_STATUS.AWAITING_APPROVAL, GROUP_STATUS.FAILED].includes(group.status)) {
           const parked = this._deferGroup(manifest, group, jobResult);
           if (parked.ok) {
@@ -917,13 +1026,11 @@ export class BatchOrchestrator {
       if (run.arbiter) arbiter = { verdict: run.arbiter.verdict, tool: run.arbiter.tool, reason: run.arbiter.reason || '', blockers: String(run.arbiter.blockers || '').slice(0, 3000) };
     } catch { /* 没有运行记录或解析失败时只记录原因 */ }
     group.deferred = {
-      at: new Date().toISOString(), fromStatus: group.status, reason: group.error || '',
+      at: new Date().toISOString(), ...(jobResult.branchBlocked ? { kind: 'branch' } : {}), fromStatus: group.status, reason: group.error || '',
       runId: group.runIds.at(-1) || null, runDir: jobResult.runDir || null, arbiter, parked,
     };
     group.status = GROUP_STATUS.DEFERRED;
-    const reason = `前置组 ${group.id} 待人工拍板`;
-    this._blockDownstreamGroups(manifest, group.id, reason);
-    for (const g of manifest.groups) if (g.status === GROUP_STATUS.BLOCKED && g.error === reason) g.waitingDecision = group.id;
+    this._blockWaiting(manifest, group);
     return { ok: true };
   }
 
@@ -956,6 +1063,7 @@ export class BatchOrchestrator {
     const group = manifest.groups.find((g) => g.id === groupId);
     if (!group) throw new Error(`批次里没有组 ${groupId}`);
     if (!pendingDecisionGroups(manifest).includes(group)) throw new Error(`组 ${groupId} 当前状态为 ${group.status}，不在待拍板清单里`);
+    if (action === 'accept' && group.deferred?.kind === 'branch' && !group.deferred.parked?.length) throw new Error(`组 ${groupId} 因分支问题没有执行，没有可接受的改动，请填写分支后重跑或放弃`);
     if (action === 'accept' && group.status !== GROUP_STATUS.DEFERRED) throw new Error(`组 ${groupId} 因前置组待拍板而未执行，没有可接受的改动，只能重跑或放弃`);
     group.decisions = [...(group.decisions || []), { action, note, at: new Date().toISOString() }];
 
@@ -1008,6 +1116,7 @@ export class BatchOrchestrator {
     };
     try {
       if (action === 'accept') {
+        recheckReadyRepos(manifest.branchPlan);
         const r = await this._acceptParked(manifest, group, note, controller.signal);
         if (!r.ok) return backToDecisions(`接受失败（已复原工作区，仍在待拍板清单）：${r.error}`);
       } else {
@@ -1034,6 +1143,12 @@ export class BatchOrchestrator {
     // 解除等待本组的下游组；本组新提交涉及的仓库需要重新推送
     for (const g of manifest.groups) {
       if (g.status === GROUP_STATUS.BLOCKED && g.waitingDecision === group.id) { g.status = GROUP_STATUS.QUEUED; g.error = null; delete g.waitingDecision; }
+    }
+    // 意见里可能换了分支：剩余的组按新分支重新核对修复版本，对不上的同样待拍板
+    if (action === 'rerun') {
+      const waiting = manifest.groups.filter((g) => g.status === GROUP_STATUS.QUEUED);
+      const bad = this._findVersionMismatch({ groups: waiting, issuesMeta: manifest.issuesMeta }, manifest.branchPlan);
+      for (const g of waiting) if (bad.has(g.id)) this._holdForBranch(manifest, g, bad.get(g.id));
     }
     for (const c of group.commits || []) delete manifest.publish.repos?.[c.repoId];
     if (manifest.publish) manifest.publish.status = PUBLISH_STATUS.PENDING;
@@ -1098,9 +1213,21 @@ export class BatchOrchestrator {
     const analysisDir = path.join(batchDirOf(manifest.cwd, manifest.batchId), 'groups', group.id, 'analysis');
     fs.mkdirSync(analysisDir, { recursive: true });
     const d = group.deferred || {};
+    // 意见里可以补指定分支（「仓库名: 分支」）；仍确定不了就退回待拍板，不调用模型
+    const blocked = await this._refreshBranches(manifest, manifest.repos, { extraText: note, signal: ctx.controller.signal })
+      // 意见里写明了分支即人工已确认；没写时重新核对修复版本
+      || (!this._notesBranch(manifest, note) && this._findVersionMismatch({ groups: [group], issuesMeta: manifest.issuesMeta }, manifest.branchPlan).get(group.id))
+      || '';
+    if (blocked) {
+      const result = { ok: false, status: 'awaiting-approval', error: `目标分支无法确定：${blocked}`, runDir: null, postResult: null, branchBlocked: blocked };
+      this._applyGroupResult(manifest, group, result, null);
+      return result;
+    }
     const parkedLines = (d.parked || []).map((p) => `- ${p.repo}：${p.patchFile}（${p.files.length} 个文件）`);
     const task = [
-      buildGroupTask(manifest.commonRequirements, groupIssues, { groupId: group.id, batchId: manifest.batchId, analysisDir }),
+      buildGroupTask(manifest.commonRequirements, groupIssues, {
+        groupId: group.id, batchId: manifest.batchId, analysisDir, branchText: describeBranchPlan(manifest.branchPlan), facts: manifest.facts,
+      }),
       '',
       '## 人工拍板重跑说明',
       `【拍板意见】${note || '（未填写，按上次未通过原因修正）'}`,
@@ -1123,12 +1250,14 @@ export class BatchOrchestrator {
       scheduleId: manifest.scheduleId,
       scheduleName: `${manifest.scheduleName || `批次 ${manifest.batchId.slice(-6)}`} · ${group.id} · 拍板重跑`,
       resume: null,
+      handoff: this._inheritLocate(manifest, group, note),
       batch: {
         batchId: manifest.batchId,
         groupId: group.id,
         whitelistKeys: group.keys,
         priorTouchedFiles: manifest.touchedFiles,
         commitOnly: true,
+        branchPlan: manifest.branchPlan,
         attemptId: `${group.id}-${group.runIds.length + 1}`,
       },
       batchLockToken: lock.lockToken,
@@ -1138,11 +1267,35 @@ export class BatchOrchestrator {
     return jobResult;
   }
 
+  /** 拍板重跑沿用本组之前的定位结论，不重复定位；没有可用结论或意见要求重新定位时返回 null */
+  _inheritLocate(manifest, group, note) {
+    if (/重新定位|定位(?:错|不对|有误|不准)/.test(note)) return null;
+    for (const rid of [...group.runIds].reverse()) {
+      const runDir = path.join(manifest.cwd, '.orcha', 'runs', rid);
+      let run;
+      try { run = JSON.parse(fs.readFileSync(path.join(runDir, 'run.json'), 'utf8')); } catch { continue; }
+      if (!run.ctx?.steps?.locate?.output) continue;
+      const handoff = buildHandoffPayload(run, runDir, { note });
+      return handoff.skipLocate ? { ...handoff, targetKeys: [...group.keys] } : null;
+    }
+    return null;
+  }
+
+  /** 收集本组定位步列出的事实，供后续组直接使用 */
+  _collectFacts(manifest, runDir) {
+    try {
+      const run = JSON.parse(fs.readFileSync(path.join(runDir, 'run.json'), 'utf8'));
+      const added = Object.values(run.ctx?.steps || {}).flatMap((s) => extractFacts(s?.output));
+      manifest.facts = mergeFacts(manifest.facts, added);
+    } catch { /* 没有运行记录时没有可收集的事实 */ }
+  }
+
   /** 解析一组 Job 的结果：记录 runId、提交 hash、改动文件与三态单号处置，并判定组状态（主循环与拍板重跑共用） */
   _applyGroupResult(manifest, group, jobResult, isolatedMap = null) {
     if (jobResult.runDir) {
       const rid = path.basename(jobResult.runDir);
       if (!group.runIds.includes(rid)) group.runIds.push(rid);
+      this._collectFacts(manifest, jobResult.runDir);
     }
     group.postResult = jobResult.postResult || null;
 
@@ -1220,7 +1373,8 @@ export class BatchOrchestrator {
         group.checkpoint = { at: new Date().toISOString(), noChangeEvidence: '本组所有单子均已明确标注未修复或已关闭，无需代码提交' };
       } else {
         group.status = GROUP_STATUS.AWAITING_APPROVAL;
-        group.error = '本组未产生代码提交且缺少无需修复的明确依据，已暂停待核对';
+        const why = group.keys.filter((k) => group.issueOutcomes[k]?.status === 'flagged').map((k) => `${k} ${group.issueOutcomes[k].reason}`);
+        group.error = why.length ? `本组没有代码提交，需人工拍板：${why.join('；')}` : '本组未产生代码提交且缺少无需修复的明确依据，已暂停待核对';
       }
     }
   }
@@ -1310,6 +1464,7 @@ export class BatchOrchestrator {
             runDir: doneJob.runDir || rawResult?.runDir || null,
             postResult: rawResult?.postResult || null,
             stopReason: rawResult?.stopReason || null,
+            branchBlocked: rawResult?.branchBlocked || '',
           });
         },
       });
@@ -1469,7 +1624,6 @@ export class BatchOrchestrator {
       pushTargets.push({ id: repoId, dir, name: repoMeta?.name || list[0].repo, branch: G.getCurrentBranch(dir), batchCommits });
     }
 
-    let pushedAll = true;
     let pushFailed = false;
     if (manifest.post?.push && pushTargets.length) {
       const pr = await pushBatchRepos(pushTargets, {
@@ -1478,7 +1632,6 @@ export class BatchOrchestrator {
         signal,
       });
       manifest.publish.repos = pr.repos;
-      pushedAll = pr.allPushed;
       pushFailed = Object.values(pr.repos).some((r) => r.status === 'failed' || r.status === 'uncertain');
       saveBatchManifest(manifest);
     }
@@ -1513,10 +1666,15 @@ export class BatchOrchestrator {
             return `### ${c.repo} (${c.commit.slice(0, 8)})\n${d.slice(0, 4000)}`;
           }).join('\n\n');
           const service = [...new Set(g.commits.map((c) => `${c.repo} ${G.getCurrentBranch(c.origDir || c.dir) || c.branch || '(分离HEAD)'}`))].join('\n');
+          // 本组提交所在分支与推送的分支不同时（中途换过分支），以远端是否已有该提交为准
+          const pushed = !!manifest.post.push && g.commits.every((c) => {
+            const pr = manifest.publish.repos[c.repoId];
+            return pr?.pushed && (!c.branch || c.branch === pr.branch || manifest.branchMode === 'isolated' || G.isOnRemote(c.origDir || c.dir, c.commit));
+          });
           // 只有明确已修复的单子才回写（无 outcome 的单不默认按已修复发布）
           for (const k of g.keys) {
             if (g.issueOutcomes?.[k]?.status !== 'fixed') continue;
-            issueContexts.push({ key: k, commits: g.commits, summary: groupSummary, verification, diff: diffParts, service });
+            issueContexts.push({ key: k, commits: g.commits, summary: groupSummary, verification, diff: diffParts, service, pushed });
           }
         }
 
@@ -1531,11 +1689,14 @@ export class BatchOrchestrator {
             return r.out;
           };
           const jr = await publishBatchJira({
-            batchDir, conf, issueContexts, pushedAll, draft,
+            batchDir, conf, issueContexts, pushRequested: !!manifest.post.push, draft,
             existingJiraPublish: manifest.publish.jira, signal,
           });
           manifest.publish.jira = jr.jira;
           jiraOk = jr.status === 'complete';
+          const waiting = Object.values(jr.jira).filter((x) => x.awaitingPush).map((x) => x.key);
+          manifest.publish.notes = manifest.publish.notes.filter((n) => !n.startsWith('[未推送]'));
+          if (waiting.length) manifest.publish.notes.push(`[未推送] ${waiting.join('、')} 的代码未推送到远端，Jira 只回写了内容，状态没有流转`);
         }
 
         // 需拍板的单子：不回写不流转，只加评论提醒人工确认（写请求不重试；已评论的不再重复，结果不确定的补发布时重试）；
